@@ -73,6 +73,8 @@ pub fn reject_kolibri_1_1(g: &Gguf) -> Result<()> {
             "kolibri1.attention.indexer.top_k",
             "kolibri1.attention.indexer.types",
             "kolibri1.attention.kv_source_map",
+            "kolibri1.attention.indexer.candidate_block_size",
+            "kolibri1.attention.indexer.candidate_top_k_blocks",
             "kolibri1.leading_dense_block_count",
         ]
         .iter()
