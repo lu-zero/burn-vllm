@@ -64,6 +64,25 @@ use std::time::Instant;
 
 pub use model_loader::Qwen35Config as Config;
 
+/// Kolibri 1.1 GGUFs report `general.architecture=kolibri1` (the converter uses
+/// no distinct 1.1 arch string), but carry 1.1-only metadata. Refuse them by
+/// name so a 1.1 file is never silently treated as 1.0.
+pub fn reject_kolibri_1_1(g: &Gguf) -> Result<()> {
+    if g.architecture()? == "kolibri1"
+        && [
+            "kolibri1.attention.indexer.top_k",
+            "kolibri1.attention.indexer.types",
+            "kolibri1.attention.kv_source_map",
+            "kolibri1.leading_dense_block_count",
+        ]
+        .iter()
+        .any(|k| g.meta.contains_key(*k))
+    {
+        bail!("kolibri1_1 is not supported (GGUF reports arch kolibri1; detected 1.1 marker KVs)");
+    }
+    Ok(())
+}
+
 enum GdnProj {
     /// Concatenated `[qkv | z | alpha | beta]` projection in a single weight matrix.
     Fused(QWeight),
@@ -508,6 +527,7 @@ fn upload_f32(gpu: &Gpu, session: &mut TensorSession<'_>, name: &str) -> Result<
 
 impl Model {
     pub fn load(gpu: Gpu, gguf: Gguf, opts: &LoadOptions) -> Result<Self> {
+        reject_kolibri_1_1(&gguf)?;
         let cfg = Config::from_gguf(&gguf)?;
         ensure!(cfg.topk <= MOE_MAXM, "topk {} > {MOE_MAXM}", cfg.topk);
         let t0 = Instant::now();
