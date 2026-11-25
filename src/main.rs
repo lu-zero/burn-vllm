@@ -1,4 +1,5 @@
 mod cpu_moe;
+mod fused;
 mod generate;
 mod gpu;
 mod inkling2;
