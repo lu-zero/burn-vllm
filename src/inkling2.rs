@@ -10,6 +10,116 @@ use model_loader::{GgmlType, Gguf, TensorInfo};
 
 pub use model_loader::Inkling2Config as Config;
 
+// ---------------------------------------------------------------------------
+// LoopCD decoding (arXiv:2610.02185)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopCdMode {
+    Off,
+    Hidden,
+    Logits,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LoopCd {
+    mode: LoopCdMode,
+    /// Guidance strength ω; the upper bound when `adaptive` is set.
+    omega: f32,
+    adaptive: bool,
+    /// Zero-based loop pass used as the weak reference (0 = first pass).
+    ref_pass: usize,
+}
+
+impl LoopCd {
+    fn from_env() -> Self {
+        let mode = match std::env::var("LOOPCD").ok().as_deref() {
+            Some("hidden") => LoopCdMode::Hidden,
+            Some("logits") => LoopCdMode::Logits,
+            _ => LoopCdMode::Off,
+        };
+        // The paper's generation window is ω ∈ [0.2, 0.3]; larger values compound errors.
+        let omega = std::env::var("LOOPCD_OMEGA")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.25);
+        let adaptive = std::env::var_os("LOOPCD_ADAPTIVE").is_some();
+        let ref_pass = std::env::var("LOOPCD_REF_PASS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        Self {
+            mode,
+            omega,
+            adaptive,
+            ref_pass,
+        }
+    }
+
+    /// Effective strength for this token. Adaptive scaling needs the unguided logits, so it
+    /// is only used by `Logits` mode (Hidden has no extra output pass to read them from).
+    fn strength(&self, logits: &[f32]) -> f32 {
+        if !self.adaptive {
+            return self.omega;
+        }
+        let (mut first, mut second) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &v in logits {
+            if v > first {
+                second = first;
+                first = v;
+            } else if v > second {
+                second = v;
+            }
+        }
+        if !second.is_finite() {
+            return 0.0;
+        }
+        // ω = ω_max [1 - (p_(1) - p_(2))], Eq. (4). A softmax shift keeps exp in range.
+        let mut sum = 0.0f32;
+        for &v in logits {
+            sum += (v - first).exp();
+        }
+        let p1 = 1.0 / sum;
+        let p2 = (second - first).exp() / sum;
+        (self.omega * (1.0 - (p1 - p2))).clamp(0.0, self.omega)
+    }
+}
+
+/// `strong + w * (strong - weak)` — continue the direction recurrence took from the weak
+/// state. A zero strength returns the strong vector unchanged (no rounding drift).
+fn extrapolate(strong: &[f32], weak: &[f32], w: f32) -> Vec<f32> {
+    assert_eq!(
+        strong.len(),
+        weak.len(),
+        "LoopCD reference and final states have different lengths"
+    );
+    if w == 0.0 {
+        return strong.to_vec();
+    }
+    strong
+        .iter()
+        .zip(weak)
+        .map(|(&s, &r)| s + w * (s - r))
+        .collect()
+}
+
+/// Softcap and drop padding tokens, exactly as the unguided path always did.
+fn finish_logits(logits: &[f32], cfg: &Config) -> Vec<f32> {
+    logits
+        .iter()
+        .take(cfg.vocab_unpadded)
+        .map(|&v| {
+            if cfg.softcap != 0.0 {
+                cfg.softcap * (v / cfg.softcap).tanh()
+            } else {
+                v
+            }
+        })
+        .collect()
+}
+
+
 /// Validate the global and per-layer tensor inventory of an Inkling-2 checkpoint.
 pub fn validate(g: &Gguf) -> Result<()> {
     model_loader::validate_inkling2(g)?;
