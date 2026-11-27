@@ -2,6 +2,8 @@ mod cpu_moe;
 mod embed;
 mod generate;
 mod gpu;
+mod hy4;
+mod hy4_tensors;
 mod imageproc;
 mod inkling2;
 mod kernels;
@@ -177,6 +179,14 @@ fn main() -> Result<()> {
     enable_kernel_cache();
     let model_path = args.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into());
     let gguf = lm_loader::Gguf::open(&model_path)?;
+    // Hy4-flash is P1 only: parse config and validate the shard-1 tensor inventory.
+    if gguf.architecture()? == "hy_v4_flash" {
+        let cfg = hy4::Config::from_gguf(&gguf)?;
+        eprintln!("{}", cfg.summary());
+        hy4::validate(&gguf)?;
+        eprintln!("hy4: shard-1 tensor inventory OK");
+        return Ok(());
+    }
     // Inkling-2 runs entirely on the CPU path with native quantized dots; creating a GPU
     // device here would fail on hosts without CUDA/wgpu before we ever reach the model.
     if gguf.architecture()? == "inkling2_loop" {
