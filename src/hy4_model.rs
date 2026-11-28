@@ -26,6 +26,13 @@ fn q8dot_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("HY4_NO_Q8DOT").is_none())
 }
 
+/// Batch compatible projections into one Rayon dispatch. Default ON; `HY4_NO_MV_MANY`
+/// restores the original one-dispatch-per-tensor path for A/B checks.
+fn mv_many_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("HY4_NO_MV_MANY").is_none())
+}
+
 /// Dot one weight row with `x`, using the quantized path for Q8_0 rows when enabled.
 /// `qx` is the per-32 activation quantization of `x` (unused by scalar backends).
 fn q8dot_row(ty: GgmlType, row: &[u8], x: &[f32], qx: &QuantX) -> Option<f32> {
@@ -144,6 +151,74 @@ fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
     }
 }
 
+/// Per-tensor plan for `matvec_many`: row geometry plus the optional Q8_0 activation
+/// quantization. Reproduces `matvec`'s per-row math exactly.
+struct MatvecPlan {
+    cols: usize,
+    rows: usize,
+    rb: usize,
+    qx: Option<QuantX>,
+}
+
+/// Matvec several tensors in ONE Rayon dispatch over (tensor, row), then split the
+/// concatenated output back into per-tensor vectors. `xs[i]` belongs to `weights[i]`;
+/// callers pass the same slice repeatedly for projections sharing an activation.
+///
+/// Each row uses the same dequant/dot and element order as `matvec`, so results are
+/// bit-identical to issuing separate dispatches.
+fn matvec_many(weights: &[(&TensorInfo, &[u8])], xs: &[&[f32]]) -> Vec<Vec<f32>> {
+    assert_eq!(
+        weights.len(),
+        xs.len(),
+        "matvec_many: weights/xs length mismatch"
+    );
+    let mut plans = Vec::with_capacity(weights.len());
+    let mut starts = Vec::with_capacity(weights.len() + 1);
+    starts.push(0usize);
+    for (&(t, _), &x) in weights.iter().zip(xs) {
+        ensure_dims(t, x.len());
+        let cols = t.dims[0] as usize;
+        plans.push(MatvecPlan {
+            cols,
+            rows: t.dims[1] as usize,
+            rb: t.ty.row_bytes(cols),
+            qx: (t.ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0)
+                .then(|| QuantX::from_f32(x)),
+        });
+        starts.push(starts.last().copied().unwrap() + plans.last().unwrap().rows);
+    }
+    let total = *starts.last().unwrap();
+    let scratch_cols = plans.iter().map(|p| p.cols).max().unwrap_or(0);
+    // Write into a preallocated flat output instead of collecting: one Rayon dispatch,
+    // one output allocation, no per-row intermediate Vec.
+    let mut values = vec![0.0f32; total];
+    values
+        .par_iter_mut()
+        .enumerate()
+        .for_each_init(
+            || vec![0.0f32; scratch_cols],
+            |scratch, (idx, dst)| {
+                let ti = starts.partition_point(|&s| s <= idx) - 1;
+                let r = idx - starts[ti];
+                let plan = &plans[ti];
+                let (t, raw) = weights[ti];
+                let row = &raw[r * plan.rb..(r + 1) * plan.rb];
+                let x = xs[ti];
+                *dst = match &plan.qx {
+                    Some(qx) => dot_q8(t.ty, row, qx, x),
+                    None => {
+                        let scratch = &mut scratch[..plan.cols];
+                        dequant(t.ty, row, scratch);
+                        scratch.iter().zip(x).map(|(a, b)| a * b).sum()
+                    }
+                };
+            },
+        );
+    (0..weights.len())
+        .map(|i| values[starts[i]..starts[i + 1]].to_vec())
+        .collect()
+}
+
 /// Expert slice of a 3-D [cols, rows, experts] weight.
 ///
 /// Q4_K/Q5_K/Q6_K rows use ggml's Q8_K kernel with BF16-truncated activations,
@@ -227,6 +302,60 @@ fn experts_matvec(t: &TensorInfo, raw: &[u8], experts: &[usize], xs: &[Vec<f32>]
     (0..experts.len())
         .map(|ei| values[ei * rows..(ei + 1) * rows].to_vec())
         .collect()
+}
+
+/// Compute two expert projections sharing one activation in a SINGLE Rayon dispatch
+/// over (tensor, expert, row). Row order and per-row math match two consecutive
+/// `experts_matvec` calls exactly, so down/routed_up stay untouched.
+fn experts_matvec_pair(
+    ta: &TensorInfo,
+    ra: &[u8],
+    tb: &TensorInfo,
+    rb: &[u8],
+    experts: &[usize],
+    x: &[f32],
+) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    ensure_dims(ta, x.len());
+    ensure_dims(tb, x.len());
+    let cols = ta.dims[0] as usize;
+    let rows_a = ta.dims[1] as usize;
+    let rows_b = tb.dims[1] as usize;
+    let ra_bytes = ta.ty.row_bytes(cols);
+    let rb_bytes = tb.ty.row_bytes(cols);
+    let per_a = rows_a * ra_bytes;
+    let per_b = rows_b * rb_bytes;
+    let split = experts.len() * rows_a;
+    let mut values = vec![0.0f32; split + experts.len() * rows_b];
+    values
+        .par_iter_mut()
+        .enumerate()
+        .for_each_init(
+            || vec![0.0f32; cols],
+            |scratch, (idx, dst)| {
+                let (first, local) = if idx < split {
+                    (true, idx)
+                } else {
+                    (false, idx - split)
+                };
+                let (t, raw, row_bytes, rows, per) = if first {
+                    (ta, ra, ra_bytes, rows_a, per_a)
+                } else {
+                    (tb, rb, rb_bytes, rows_b, per_b)
+                };
+                let ei = local / rows;
+                let r = local % rows;
+                let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
+                dequant(t.ty, &base[r * row_bytes..(r + 1) * row_bytes], scratch);
+                *dst = scratch.iter().zip(x).map(|(a, b)| a * b).sum();
+            },
+        );
+    let a = (0..experts.len())
+        .map(|ei| values[ei * rows_a..(ei + 1) * rows_a].to_vec())
+        .collect();
+    let b = (0..experts.len())
+        .map(|ei| values[split + ei * rows_b..split + (ei + 1) * rows_b].to_vec())
+        .collect();
+    (a, b)
 }
 
 fn mv(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
@@ -390,8 +519,18 @@ impl<'a> Model<'a> {
                 dump("attn_norm", &cur);
             }
 
-            // MLA q path.
-            let qa = mv(g, &format!("{b}attn_q_a.weight"), &cur)?;
+            // MLA q/kv compressions share `cur`: one dispatch for both.
+            let (qa, kva) = if mv_many_enabled() {
+                let (qat, qaraw) = tensor(g, &format!("{b}attn_q_a.weight"))?;
+                let (kvt, kvraw) = tensor(g, &format!("{b}attn_kv_a_mqa.weight"))?;
+                let mut outs = matvec_many(&[(qat, qaraw), (kvt, kvraw)], &[&cur, &cur]).into_iter();
+                (outs.next().unwrap(), outs.next().unwrap())
+            } else {
+                (
+                    mv(g, &format!("{b}attn_q_a.weight"), &cur)?,
+                    mv(g, &format!("{b}attn_kv_a_mqa.weight"), &cur)?,
+                )
+            };
             let qan = f32_vec(g, &format!("{b}attn_q_a_norm.weight"))?;
             let qr = rms_norm(&qa, &qan, cfg.eps);
             if il == 0 {
@@ -415,7 +554,6 @@ impl<'a> Model<'a> {
             }
 
             // MLA kv path: compressed [512] + rope tail [64].
-            let kva = mv(g, &format!("{b}attn_kv_a_mqa.weight"), &cur)?;
             let kvn = f32_vec(g, &format!("{b}attn_kv_a_norm.weight"))?;
             let mut kv = vec![0.0f32; cfg.kv_lora_rank];
             kv.copy_from_slice(&kva[..cfg.kv_lora_rank]);
@@ -678,8 +816,17 @@ fn hc_ffn(g: &Gguf, b: &str, streams: &[f32], cfg: &Config) -> Result<(Vec<f32>,
 }
 
 fn dense_ffn(g: &Gguf, b: &str, x: &[f32]) -> Result<Vec<f32>> {
-    let up = mv(g, &format!("{b}ffn_up.weight"), x)?;
-    let gate = mv(g, &format!("{b}ffn_gate.weight"), x)?;
+    let (up, gate) = if mv_many_enabled() {
+        let (ut, uraw) = tensor(g, &format!("{b}ffn_up.weight"))?;
+        let (gt, graw) = tensor(g, &format!("{b}ffn_gate.weight"))?;
+        let mut outs = matvec_many(&[(ut, uraw), (gt, graw)], &[x, x]).into_iter();
+        (outs.next().unwrap(), outs.next().unwrap())
+    } else {
+        (
+            mv(g, &format!("{b}ffn_up.weight"), x)?,
+            mv(g, &format!("{b}ffn_gate.weight"), x)?,
+        )
+    };
     let act: Vec<f32> = gate
         .iter()
         .zip(&up)
@@ -709,14 +856,20 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
         dump("moe_routed_l1", &routed);
         dump("ffn_norm_l1", x);
     }
-    // One dispatch per projection across all selected experts, then a sequential
-    // activation/accumulation pass. Keeps 64-way row parallelism with 3 dispatches/layer.
+    // One dispatch for up+gate across all selected experts (two before batching), then
+    // a sequential activation/accumulation pass. Down stays its own dispatch.
     let ids: Vec<usize> = sel.iter().map(|&(_, e)| e).collect();
-    let xs = vec![routed.clone(); ids.len()];
     let (ut, uraw) = tensor(g, &format!("{b}ffn_up_exps.weight"))?;
     let (gt, graw) = tensor(g, &format!("{b}ffn_gate_exps.weight"))?;
-    let ups = experts_matvec(ut, uraw, &ids, &xs);
-    let gates = experts_matvec(gt, graw, &ids, &xs);
+    let (ups, gates) = if mv_many_enabled() {
+        experts_matvec_pair(ut, uraw, gt, graw, &ids, &routed)
+    } else {
+        let xs = vec![routed.clone(); ids.len()];
+        (
+            experts_matvec(ut, uraw, &ids, &xs),
+            experts_matvec(gt, graw, &ids, &xs),
+        )
+    };
     let acts: Vec<Vec<f32>> = gates
         .iter()
         .zip(&ups)
@@ -749,8 +902,18 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
         }
     }
     let mut out = mv(g, &format!("{b}ffn_routed_up.weight"), &summed)?;
-    let sg = mv(g, &format!("{b}ffn_gate_shexp.weight"), x)?;
-    let su = mv(g, &format!("{b}ffn_up_shexp.weight"), x)?;
+    // Shared gate/up take the same ffn-normed input: one dispatch for both.
+    let (sg, su) = if mv_many_enabled() {
+        let (st, sraw) = tensor(g, &format!("{b}ffn_gate_shexp.weight"))?;
+        let (sut, suraw) = tensor(g, &format!("{b}ffn_up_shexp.weight"))?;
+        let mut outs = matvec_many(&[(st, sraw), (sut, suraw)], &[x, x]).into_iter();
+        (outs.next().unwrap(), outs.next().unwrap())
+    } else {
+        (
+            mv(g, &format!("{b}ffn_gate_shexp.weight"), x)?,
+            mv(g, &format!("{b}ffn_up_shexp.weight"), x)?,
+        )
+    };
     let sa: Vec<f32> = sg
         .iter()
         .zip(&su)
@@ -777,6 +940,65 @@ mod tests {
             assert_eq!(g.to_bits(), v.to_bits() & 0xffff_0000);
         }
         assert_ne!(got[3].to_bits(), f32::from_bits(0x3f80_ffff).to_bits());
+    }
+
+    fn info(name: &str, ty: GgmlType, dims: Vec<u64>) -> TensorInfo {
+        TensorInfo {
+            name: name.into(),
+            dims,
+            ty,
+            offset: 0,
+            nbytes: 0,
+        }
+    }
+
+    fn assert_bits(got: &[f32], want: &[f32]) {
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!(g.to_bits(), w.to_bits());
+        }
+    }
+
+    #[test]
+    fn matvec_many_is_bit_identical_to_separate_dispatches() {
+        let x: Vec<f32> = (0..32).map(|i| (i as f32 - 8.0) * 0.125).collect();
+        let f32_raw: Vec<u8> = (0..32 * 3)
+            .flat_map(|i| ((i as f32) * 0.01).to_le_bytes())
+            .collect();
+        let mut q8_raw = Vec::new();
+        for r in 0..2 {
+            q8_raw.extend_from_slice(&half::f16::from_f32(0.125).to_le_bytes());
+            for j in 0..32 {
+                q8_raw.push((j as i8).wrapping_sub(16).wrapping_add(r as i8) as u8);
+            }
+        }
+        let t1 = info("f32", GgmlType::F32, vec![32, 3]);
+        let t2 = info("q8_0", GgmlType::Q8_0, vec![32, 2]);
+        let got = matvec_many(&[(&t1, &f32_raw), (&t2, &q8_raw)], &[&x, &x]);
+        assert_bits(&got[0], &matvec(&t1, &f32_raw, &x));
+        assert_bits(&got[1], &matvec(&t2, &q8_raw, &x));
+    }
+
+    #[test]
+    fn experts_matvec_pair_is_bit_identical_to_separate_dispatches() {
+        let x: Vec<f32> = (0..32).map(|i| (i as f32 - 16.0) * 0.0625).collect();
+        let up_raw: Vec<u8> = (0..4 * 3 * 32)
+            .flat_map(|i| ((i as f32) * 0.002).to_le_bytes())
+            .collect();
+        let gate_raw: Vec<u8> = (0..4 * 2 * 32)
+            .flat_map(|i| ((i as f32) * -0.003).to_le_bytes())
+            .collect();
+        let tu = info("up", GgmlType::F32, vec![32, 3, 4]);
+        let tg = info("gate", GgmlType::F32, vec![32, 2, 4]);
+        let ids = [3usize, 1usize];
+        let xs = vec![x.clone(); 2];
+        let (ups, gates) = experts_matvec_pair(&tu, &up_raw, &tg, &gate_raw, &ids, &x);
+        for (got, want) in ups.iter().zip(experts_matvec(&tu, &up_raw, &ids, &xs)) {
+            assert_bits(got, &want);
+        }
+        for (got, want) in gates.iter().zip(experts_matvec(&tg, &gate_raw, &ids, &xs)) {
+            assert_bits(got, &want);
+        }
     }
 
     #[test]
