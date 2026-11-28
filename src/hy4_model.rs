@@ -205,6 +205,30 @@ fn ensure_dims(t: &TensorInfo, cols: usize) {
     assert_eq!(t.dims[0] as usize, cols, "{}: cols mismatch", t.name);
 }
 
+/// Compute one matvec per expert in a SINGLE Rayon dispatch over (expert, row).
+fn experts_matvec(t: &TensorInfo, raw: &[u8], experts: &[usize], xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let cols = t.dims[0] as usize;
+    let rows = t.dims[1] as usize;
+    let rb = t.ty.row_bytes(cols);
+    let per = rows * rb;
+    let values: Vec<f32> = (0..experts.len() * rows)
+        .into_par_iter()
+        .map_init(
+            || vec![0.0f32; cols],
+            |scratch, idx| {
+                let ei = idx / rows;
+                let r = idx % rows;
+                let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
+                dequant(t.ty, &base[r * rb..(r + 1) * rb], scratch);
+                scratch.iter().zip(&xs[ei]).map(|(a, b)| a * b).sum()
+            },
+        )
+        .collect();
+    (0..experts.len())
+        .map(|ei| values[ei * rows..(ei + 1) * rows].to_vec())
+        .collect()
+}
+
 fn mv(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
     let (t, raw) = tensor(g, name)?;
     Ok(matvec(t, raw, x))
@@ -685,31 +709,46 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
         dump("moe_routed_l1", &routed);
         dump("ffn_norm_l1", x);
     }
-    let mut out = vec![0.0f32; cfg.hidden];
-    for (idx, &(_, e)) in sel.iter().enumerate() {
-        let up = emv(g, &format!("{b}ffn_up_exps.weight"), e, &routed)?;
-        let gate = emv(g, &format!("{b}ffn_gate_exps.weight"), e, &routed)?;
-        let act: Vec<f32> = gate
-            .iter()
-            .zip(&up)
-            .map(|(&g, &u)| {
-                let g = g.min(10.0);
-                let u = u.clamp(-10.0, 10.0);
-                g / (1.0 + (-g).exp()) * u
-            })
-            .collect();
-        let down = emv(g, &format!("{b}ffn_down_exps.weight"), e, &act)?;
-        if il == 1 {
-            dump(&format!("moe_up_l1_e{e}"), &up);
-            dump(&format!("moe_gate_l1_e{e}"), &gate);
-            dump(&format!("moe_situ_l1_e{e}"), &act);
-            dump(&format!("moe_down_l1_e{e}"), &down);
-        }
-        let latent = mv(g, &format!("{b}ffn_routed_up.weight"), &down)?;
-        for (o, &v) in out.iter_mut().zip(&latent) {
-            *o += weights[idx] * v;
+    // One dispatch per projection across all selected experts, then a sequential
+    // activation/accumulation pass. Keeps 64-way row parallelism with 3 dispatches/layer.
+    let ids: Vec<usize> = sel.iter().map(|&(_, e)| e).collect();
+    let xs = vec![routed.clone(); ids.len()];
+    let (ut, uraw) = tensor(g, &format!("{b}ffn_up_exps.weight"))?;
+    let (gt, graw) = tensor(g, &format!("{b}ffn_gate_exps.weight"))?;
+    let ups = experts_matvec(ut, uraw, &ids, &xs);
+    let gates = experts_matvec(gt, graw, &ids, &xs);
+    let acts: Vec<Vec<f32>> = gates
+        .iter()
+        .zip(&ups)
+        .map(|(gate, up)| {
+            gate.iter()
+                .zip(up)
+                .map(|(&g, &u)| {
+                    let g = g.min(10.0);
+                    let u = u.clamp(-10.0, 10.0);
+                    g / (1.0 + (-g).exp()) * u
+                })
+                .collect()
+        })
+        .collect();
+    let (dt, draw) = tensor(g, &format!("{b}ffn_down_exps.weight"))?;
+    let downs = experts_matvec(dt, draw, &ids, &acts);
+    if il == 1 {
+        for (idx, &(_, e)) in sel.iter().enumerate() {
+            dump(&format!("moe_up_l1_e{e}"), &ups[idx]);
+            dump(&format!("moe_gate_l1_e{e}"), &gates[idx]);
+            dump(&format!("moe_situ_l1_e{e}"), &acts[idx]);
+            dump(&format!("moe_down_l1_e{e}"), &downs[idx]);
         }
     }
+    // routed_up is linear: apply once to the weighted sum of expert outputs.
+    let mut summed = vec![0.0f32; downs[0].len()];
+    for (idx, d) in downs.iter().enumerate() {
+        for (s, &v) in summed.iter_mut().zip(d) {
+            *s += weights[idx] * v;
+        }
+    }
+    let mut out = mv(g, &format!("{b}ffn_routed_up.weight"), &summed)?;
     let sg = mv(g, &format!("{b}ffn_gate_shexp.weight"), x)?;
     let su = mv(g, &format!("{b}ffn_up_shexp.weight"), x)?;
     let sa: Vec<f32> = sg
