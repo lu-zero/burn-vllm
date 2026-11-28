@@ -32,11 +32,12 @@ fn q8dot_row(ty: GgmlType, row: &[u8], x: &[f32], qx: &QuantX) -> Option<f32> {
     (ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0).then(|| dot_q8(ty, row, qx, x))
 }
 
-/// Route K-quant expert rows through ggml's Q8_K dot kernels. Enabled by default;
-/// `HY4_NO_Q8K` restores the exact dequantize-then-f32-dot path for A/B checks.
+/// Route K-quant expert rows through ggml's Q8_K dot kernels. Opt-in: the truncated-BF16
+/// scheme matches the oracle on some prompts but drifts on others, so the exact dequantize
+/// path stays the default until the remaining difference is understood.
 fn q8k_wire_enabled() -> bool {
-    std::env::var_os("HY4_NO_Q8K").is_none()
-        || std::env::var_os("HY4_Q8K_WIRE").is_some_and(|v| v == "1")
+    std::env::var_os("HY4_Q8K_WIRE").is_some_and(|v| v == "1")
+        && std::env::var_os("HY4_NO_Q8K").is_none()
 }
 
 /// ggml's `ggml_cpu_bf16_to_vec_dot_type` widens BF16 activations to f32 by
