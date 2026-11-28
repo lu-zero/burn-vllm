@@ -9,6 +9,7 @@ mod hy4_tensors;
 mod inkling2;
 mod kernels;
 mod model;
+mod q8k;
 mod quant;
 mod radix;
 mod sampler;
