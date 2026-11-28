@@ -32,6 +32,43 @@ fn q8dot_row(ty: GgmlType, row: &[u8], x: &[f32], qx: &QuantX) -> Option<f32> {
     (ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0).then(|| dot_q8(ty, row, qx, x))
 }
 
+/// Fuse dequantization with the dot product for rows that do not take the Q8_0
+/// quantized path. Opt out with `HY4_NO_FUSED=1` to restore the old
+/// dequantize-into-heap-scratch-then-dot path for A/B checks.
+fn fused_dot_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("HY4_NO_FUSED").is_none())
+}
+
+/// Dot one weight row against `x` without heap scratch.
+///
+/// `dequant` fills a fixed-size stack buffer with up to 256 elements at a time
+/// (a whole GGML block for quantized formats, a 256-element slice for the
+/// one-element formats), and the products are accumulated in strict element
+/// order. The result is bit-identical to dequantizing the whole row and summing
+/// `w[j] * x[j]` with `Iterator::sum`.
+fn row_dot_fused(ty: GgmlType, row: &[u8], cols: usize, x: &[f32]) -> f32 {
+    let (be, bb) = ty.block();
+    assert!(be <= 256 && cols % be == 0 && x.len() == cols);
+    // Keep the per-call work large enough that the one-element formats (F32,
+    // F16, BF16) do not pay a `dequant` call per element.
+    let blocks_per_call = if be == 1 { 256 } else { 1 };
+    let nblocks = cols / be;
+    let mut block = [0.0f32; 256];
+    let mut sum = 0.0f32;
+    let mut b = 0;
+    while b < nblocks {
+        let nb = blocks_per_call.min(nblocks - b);
+        let w = &mut block[..nb * be];
+        dequant(ty, &row[b * bb..(b + nb) * bb], w);
+        for j in 0..nb * be {
+            sum += w[j] * x[b * be + j];
+        }
+        b += nb;
+    }
+    sum
+}
+
 /// Route K-quant expert rows through ggml's Q8_K dot kernels. Opt-in: the truncated-BF16
 /// scheme matches the oracle on some prompts but drifts on others, so the exact dequantize
 /// path stays the default until the remaining difference is understood.
@@ -117,8 +154,8 @@ fn tensor<'a>(g: &'a Gguf, name: &str) -> Result<(&'a TensorInfo, &'a [u8])> {
 /// Matvec: `out[r] = sum_j w[r,j] * x[j]`.
 ///
 /// Q8_0 rows go through `dot_q8` with per-32 quantized activations, so the dequantized
-/// scratch row disappears and the optimized backends can fuse the dot. Every other
-/// format keeps the exact dequantize-then-f32-dot path.
+/// scratch row disappears and the optimized backends can fuse the dot. Other formats
+/// use the allocation-free fused dot, which keeps the exact element order.
 fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
     ensure_dims(t, x.len());
     let cols = t.dims[0] as usize;
@@ -129,6 +166,11 @@ fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
         (0..rows)
             .into_par_iter()
             .map(|r| dot_q8(t.ty, &raw[r * rb..(r + 1) * rb], &qx, x))
+            .collect()
+    } else if fused_dot_enabled() {
+        (0..rows)
+            .into_par_iter()
+            .map(|r| row_dot_fused(t.ty, &raw[r * rb..(r + 1) * rb], cols, x))
             .collect()
     } else {
         (0..rows)
@@ -187,6 +229,11 @@ fn expert_matvec(t: &TensorInfo, raw: &[u8], e: usize, x: &[f32]) -> Vec<f32> {
                 sum
             })
             .collect()
+    } else if fused_dot_enabled() {
+        (0..rows)
+            .into_par_iter()
+            .map(|r| row_dot_fused(t.ty, &base[r * rb..(r + 1) * rb], cols, x))
+            .collect()
     } else {
         (0..rows)
             .into_par_iter()
@@ -211,19 +258,31 @@ fn experts_matvec(t: &TensorInfo, raw: &[u8], experts: &[usize], xs: &[Vec<f32>]
     let rows = t.dims[1] as usize;
     let rb = t.ty.row_bytes(cols);
     let per = rows * rb;
-    let values: Vec<f32> = (0..experts.len() * rows)
-        .into_par_iter()
-        .map_init(
-            || vec![0.0f32; cols],
-            |scratch, idx| {
+    let values: Vec<f32> = if fused_dot_enabled() {
+        (0..experts.len() * rows)
+            .into_par_iter()
+            .map(|idx| {
                 let ei = idx / rows;
                 let r = idx % rows;
                 let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
-                dequant(t.ty, &base[r * rb..(r + 1) * rb], scratch);
-                scratch.iter().zip(&xs[ei]).map(|(a, b)| a * b).sum()
-            },
-        )
-        .collect();
+                row_dot_fused(t.ty, &base[r * rb..(r + 1) * rb], cols, &xs[ei])
+            })
+            .collect()
+    } else {
+        (0..experts.len() * rows)
+            .into_par_iter()
+            .map_init(
+                || vec![0.0f32; cols],
+                |scratch, idx| {
+                    let ei = idx / rows;
+                    let r = idx % rows;
+                    let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
+                    dequant(t.ty, &base[r * rb..(r + 1) * rb], scratch);
+                    scratch.iter().zip(&xs[ei]).map(|(a, b)| a * b).sum()
+                },
+            )
+            .collect()
+    };
     (0..experts.len())
         .map(|ei| values[ei * rows..(ei + 1) * rows].to_vec())
         .collect()
@@ -465,8 +524,12 @@ impl<'a> Model<'a> {
                 for r in 0..kr {
                     let row = &base[r * krb..(r + 1) * krb];
                     qabsorbed[h * kr + r] = q8dot_row(kt.ty, row, x, &qx).unwrap_or_else(|| {
-                        dequant(kt.ty, row, &mut scratch);
-                        scratch.iter().zip(x).map(|(a, b)| a * b).sum()
+                        if fused_dot_enabled() {
+                            row_dot_fused(kt.ty, row, kc, x)
+                        } else {
+                            dequant(kt.ty, row, &mut scratch);
+                            scratch.iter().zip(x).map(|(a, b)| a * b).sum()
+                        }
                     });
                 }
             }
@@ -545,8 +608,12 @@ impl<'a> Model<'a> {
                 for r in 0..vr {
                     let row = &base[r * vrb..(r + 1) * vrb];
                     decompressed[h * vr + r] = q8dot_row(vt.ty, row, x, &qx).unwrap_or_else(|| {
-                        dequant(vt.ty, row, &mut scratch);
-                        scratch.iter().zip(x).map(|(a, b)| a * b).sum()
+                        if fused_dot_enabled() {
+                            row_dot_fused(vt.ty, row, vc, x)
+                        } else {
+                            dequant(vt.ty, row, &mut scratch);
+                            scratch.iter().zip(x).map(|(a, b)| a * b).sum()
+                        }
                     });
                 }
             }
@@ -766,6 +833,49 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fused_dot_matches_dequant_then_dot_bit_exactly() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let types = [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::Bf16,
+            GgmlType::Q8_0,
+            GgmlType::Q5_1,
+            GgmlType::Q3K,
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+            GgmlType::Q6K,
+            GgmlType::Mxfp4,
+            GgmlType::Nvfp4,
+            GgmlType::Iq4Nl,
+            GgmlType::Iq2Xxs,
+            GgmlType::Iq2Xs,
+            GgmlType::Iq2S,
+            GgmlType::Iq3S,
+            GgmlType::Iq3Xxs,
+        ];
+        for ty in types {
+            let (be, bb) = ty.block();
+            let cols = 1024;
+            let row: Vec<u8> = (0..cols / be * bb).map(|_| next() as u8).collect();
+            let x: Vec<f32> = (0..cols)
+                .map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) - 0.5)
+                .collect();
+            let mut w = vec![0.0f32; cols];
+            dequant(ty, &row, &mut w);
+            let expected: f32 = w.iter().zip(&x).map(|(a, b)| a * b).sum();
+            let got = row_dot_fused(ty, &row, cols, &x);
+            assert_eq!(got.to_bits(), expected.to_bits(), "{ty:?} differs");
+        }
+    }
 
     #[test]
     fn bf16_truncate_matches_ggml_widening() {
