@@ -8,6 +8,7 @@ mod kernels;
 mod kolibri;
 mod model;
 mod olala;
+mod q8k;
 mod quant;
 mod radix;
 mod sampler;
