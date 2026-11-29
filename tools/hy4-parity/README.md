@@ -84,7 +84,9 @@ HY4_DUMP=/tmp/opencode/rust-dumps HY4_DUMP_POS=0 HY4_PROMPT_IDS=12433 \
 Q8_K caveat: llama.cpp's `ggml_cpu_bf16_to_vec_dot_type` truncates BF16
 (bits `<< 16`) before `quantize_row_q8_K`; our `q8k` module byte-compares
 against ggml's reference block memory (including the fp16 `d` representation).
-The remaining Hy4 MoE divergence is not explained by `d` representation alone.
+The K-quant dots are currently NOT wired into the batched expert path
+(`HY4_Q8K_WIRE` only affects the legacy `expert_matvec`/`emv` helpers), so they
+do not influence any chain in this harness.
 
 ## Offline check
 
@@ -94,4 +96,22 @@ BIN=/path/to/burn-vllm MODEL="$MODEL" sh tools/hy4-parity/check_parity.sh
 
 `MODEL` defaults to the path above; `TIMEOUT` (seconds, default 600) caps each
 of the five runs. The script prints one `MATCH`/`MISMATCH` line per chain and
-exits nonzero if any chain differs or a run fails.
+exits nonzero if any chain differs or a run fails. It accepts `GOLDEN=...` to
+check a different chain file.
+
+## Known-divergent regression baselines
+
+`known-divergent.txt` records the current (incorrect) output for five additional
+probes that differ from the oracle. A `MATCH` against it means the behavior has
+not changed — it does **not** mean parity. Use it to catch regressions across
+all 13 known chains:
+
+```sh
+GOLDEN=tools/hy4-parity/known-divergent.txt BIN=/path/to/burn-vllm \
+    MODEL="$MODEL" sh tools/hy4-parity/check_parity.sh
+```
+
+Root cause of those five divergences: the oracle produces different greedy
+answers for the same step depending on whether the token is in a prefill batch
+or decoded singly; our exact-dequant matvec tracks the batch regime. See PR #21
+for the logit-margin evidence.

@@ -66,10 +66,10 @@ while IFS='|' read -r prompt ids expected; do
 done <"$golden"
 
 if [ "$checked" -eq 0 ]; then
-    die "no golden chains found in $golden"
+    die "no chains found in $golden"
 fi
 if [ "$failed" -ne 0 ]; then
-    printf '%d of %d golden chains FAILED\n' "$failed" "$checked" >&2
+    printf '%d of %d chains FAILED\n' "$failed" "$checked" >&2
     exit 1
 fi
-printf 'All %d golden chains MATCH.\n' "$checked"
+printf 'All %d chains MATCH.\n' "$checked"
