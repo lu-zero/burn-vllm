@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod tensors;
+pub mod tpa;
 pub mod util;
 
 pub use config::{OlalaConfig, parse_layer_types};
