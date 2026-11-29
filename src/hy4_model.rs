@@ -192,28 +192,25 @@ fn matvec_many(weights: &[(&TensorInfo, &[u8])], xs: &[&[f32]]) -> Vec<Vec<f32>>
     // Write into a preallocated flat output instead of collecting: one Rayon dispatch,
     // one output allocation, no per-row intermediate Vec.
     let mut values = vec![0.0f32; total];
-    values
-        .par_iter_mut()
-        .enumerate()
-        .for_each_init(
-            || vec![0.0f32; scratch_cols],
-            |scratch, (idx, dst)| {
-                let ti = starts.partition_point(|&s| s <= idx) - 1;
-                let r = idx - starts[ti];
-                let plan = &plans[ti];
-                let (t, raw) = weights[ti];
-                let row = &raw[r * plan.rb..(r + 1) * plan.rb];
-                let x = xs[ti];
-                *dst = match &plan.qx {
-                    Some(qx) => dot_q8(t.ty, row, qx, x),
-                    None => {
-                        let scratch = &mut scratch[..plan.cols];
-                        dequant(t.ty, row, scratch);
-                        scratch.iter().zip(x).map(|(a, b)| a * b).sum()
-                    }
-                };
-            },
-        );
+    values.par_iter_mut().enumerate().for_each_init(
+        || vec![0.0f32; scratch_cols],
+        |scratch, (idx, dst)| {
+            let ti = starts.partition_point(|&s| s <= idx) - 1;
+            let r = idx - starts[ti];
+            let plan = &plans[ti];
+            let (t, raw) = weights[ti];
+            let row = &raw[r * plan.rb..(r + 1) * plan.rb];
+            let x = xs[ti];
+            *dst = match &plan.qx {
+                Some(qx) => dot_q8(t.ty, row, qx, x),
+                None => {
+                    let scratch = &mut scratch[..plan.cols];
+                    dequant(t.ty, row, scratch);
+                    scratch.iter().zip(x).map(|(a, b)| a * b).sum()
+                }
+            };
+        },
+    );
     (0..weights.len())
         .map(|i| values[starts[i]..starts[i + 1]].to_vec())
         .collect()
@@ -326,29 +323,26 @@ fn experts_matvec_pair(
     let per_b = rows_b * rb_bytes;
     let split = experts.len() * rows_a;
     let mut values = vec![0.0f32; split + experts.len() * rows_b];
-    values
-        .par_iter_mut()
-        .enumerate()
-        .for_each_init(
-            || vec![0.0f32; cols],
-            |scratch, (idx, dst)| {
-                let (first, local) = if idx < split {
-                    (true, idx)
-                } else {
-                    (false, idx - split)
-                };
-                let (t, raw, row_bytes, rows, per) = if first {
-                    (ta, ra, ra_bytes, rows_a, per_a)
-                } else {
-                    (tb, rb, rb_bytes, rows_b, per_b)
-                };
-                let ei = local / rows;
-                let r = local % rows;
-                let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
-                dequant(t.ty, &base[r * row_bytes..(r + 1) * row_bytes], scratch);
-                *dst = scratch.iter().zip(x).map(|(a, b)| a * b).sum();
-            },
-        );
+    values.par_iter_mut().enumerate().for_each_init(
+        || vec![0.0f32; cols],
+        |scratch, (idx, dst)| {
+            let (first, local) = if idx < split {
+                (true, idx)
+            } else {
+                (false, idx - split)
+            };
+            let (t, raw, row_bytes, rows, per) = if first {
+                (ta, ra, ra_bytes, rows_a, per_a)
+            } else {
+                (tb, rb, rb_bytes, rows_b, per_b)
+            };
+            let ei = local / rows;
+            let r = local % rows;
+            let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
+            dequant(t.ty, &base[r * row_bytes..(r + 1) * row_bytes], scratch);
+            *dst = scratch.iter().zip(x).map(|(a, b)| a * b).sum();
+        },
+    );
     let a = (0..experts.len())
         .map(|ei| values[ei * rows_a..(ei + 1) * rows_a].to_vec())
         .collect();
@@ -523,7 +517,8 @@ impl<'a> Model<'a> {
             let (qa, kva) = if mv_many_enabled() {
                 let (qat, qaraw) = tensor(g, &format!("{b}attn_q_a.weight"))?;
                 let (kvt, kvraw) = tensor(g, &format!("{b}attn_kv_a_mqa.weight"))?;
-                let mut outs = matvec_many(&[(qat, qaraw), (kvt, kvraw)], &[&cur, &cur]).into_iter();
+                let mut outs =
+                    matvec_many(&[(qat, qaraw), (kvt, kvraw)], &[&cur, &cur]).into_iter();
                 (outs.next().unwrap(), outs.next().unwrap())
             } else {
                 (
