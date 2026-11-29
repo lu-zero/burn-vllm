@@ -163,8 +163,8 @@ fn main() -> Result<()> {
     let model_path = args.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into());
     let gguf = model_loader::Gguf::open(&model_path)
         .or_else(|_| model_loader::Gguf::open_allow_split(&model_path))?;
-    // Olala is P1 only: parse config and validate the tensor inventory, then stop before
-    // the GPU is created (the forward pass is P2).
+    // Olala CPU forward: greedy decode with explicit prompt IDs. Like Hy4, this runs
+    // before a GPU device is created (the whole architecture is CPU-only).
     if gguf.architecture()? == "olala" {
         let cfg = olala::OlalaConfig::from_gguf(&gguf)?;
         eprintln!("{}", cfg.summary());
@@ -173,7 +173,55 @@ fn main() -> Result<()> {
             "olala: tensor inventory OK ({} tensors)",
             gguf.tensors.len()
         );
-        eprintln!("Olala forward not implemented yet (P2)");
+        let prompt: Vec<u32> = match std::env::var("OLALA_PROMPT_IDS") {
+            Ok(v) => v
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+                .collect(),
+            Err(_) => {
+                let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
+                tok.encode(args.prompts[0].as_str())?
+            }
+        };
+        if prompt.is_empty() {
+            bail!("olala: empty prompt (check OLALA_PROMPT_IDS)");
+        }
+        if std::env::var_os("OLALA_DEBUG").is_some() {
+            eprintln!("olala prompt ids: {prompt:?}");
+        }
+        let model = olala::model::Model::new(&gguf)?;
+        let mut st = olala::state::OlalaState::new(model.config());
+        let started = Instant::now();
+        let mut logits = Vec::new();
+        for &t in &prompt {
+            logits = model.forward(&mut st, t)?;
+        }
+        eprintln!(
+            "olala: prefill {} tokens in {:.2}s ({:.2} tok/s)",
+            prompt.len(),
+            started.elapsed().as_secs_f64(),
+            prompt.len() as f64 / started.elapsed().as_secs_f64().max(1e-6)
+        );
+        let decode = Instant::now();
+        for _ in 0..args.n {
+            let next = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0);
+            print!("{} ", next);
+            std::io::stdout().flush().ok();
+            logits = model.forward(&mut st, next)?;
+        }
+        println!();
+        let secs = decode.elapsed().as_secs_f64();
+        eprintln!(
+            "olala: {} tokens in {:.2}s ({:.2} tok/s)",
+            args.n,
+            secs,
+            args.n as f64 / secs.max(1e-6)
+        );
         return Ok(());
     }
     // Inkling-2 runs entirely on the CPU path with native quantized dots; creating a GPU
