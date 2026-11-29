@@ -5,6 +5,7 @@ pub mod geodesic;
 pub mod mamba;
 pub mod model;
 pub mod moe;
+pub mod q8dots;
 pub mod state;
 pub mod tensors;
 pub mod tpa;
