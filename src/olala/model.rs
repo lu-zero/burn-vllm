@@ -9,22 +9,21 @@
 //! followed by the f32 hidden of the first two tokens.
 //!
 //! Parity status: BF16 is strict-oracle-exact (logit cos >= 0.9998, argmax
-//! [11, 0], 32/32 greedy tokens). The Q8_0-safe2 variant drifts because the
-//! oracle's quantized-weight dots use ggml's 8-bit activation quantization with
-//! fp16 block scales and a different accumulation order, while our shared
-//! `util::matvec2` dequantizes to f32 and accumulates sequentially. The first
-//! visible effects are near-tied expert-order swaps at layer 7, an expert-set
-//! difference at layer 18, and a token-1 argmax flip 0 -> 1. The q8 tests are
-//! therefore diagnostics, not gates; exact dequant is kept because it is the
-//! only path with broad parity.
+//! [11, 0], 32/32 greedy tokens). Q8_0-safe2 drifts on the exact-dequant path
+//! because ggml quantizes activations into 8-bit blocks before the dot.
+//! `OLALA_Q8_DOTS=1` enables ggml-style activation quantization + integer dots
+//! (default OFF, so the exact path stays byte-identical): worst hidden cosine
+//! improves from 0.9952 to 0.9992 and token-0 logit cosine from 0.9947 to
+//! 0.9993, but the near-tied token-1 argmax still flips 0 -> 1, so the q8
+//! greedy chain is not yet exact. See `olala::q8dots` for A/B variants.
 
 use crate::{
     gguf::{Gguf, TensorInfo},
     olala::{
-        OlalaConfig, geodesic::geodesic, mamba::mamba_forward, moe::moe_forward, state::OlalaState,
-        tpa::tpa_forward, util,
+        OlalaConfig, geodesic::geodesic, mamba::mamba_forward, moe::moe_forward, q8dots,
+        state::OlalaState, tpa::tpa_forward, util,
     },
-    quant,
+    quant::{self, GgmlType},
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -235,6 +234,20 @@ fn matvec2_reuse(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Result<Vec<f32>> {
     ensure!(cols % be == 0, "olala: output.weight row width {cols}");
     let rb = t.ty.row_bytes(cols);
     ensure!(raw.len() >= rows * rb, "olala: output.weight truncated");
+    if q8dots::enabled() && q8dots::head_mode().enabled() {
+        let y = match t.ty {
+            GgmlType::Q8_0 if q8dots::q8_0_enabled() => {
+                Some(q8dots::matvec_q8_0(raw, cols, rows, x, q8dots::head_mode()))
+            }
+            GgmlType::Q6K if q8dots::q6_k_enabled() => {
+                Some(q8dots::matvec_q6_k(raw, cols, rows, x))
+            }
+            _ => None,
+        };
+        if let Some(y) = y {
+            return Ok(y.map_err(anyhow::Error::msg)?);
+        }
+    }
     let mut w = vec![0.0f32; cols];
     let mut out = Vec::with_capacity(rows);
     for r in 0..rows {
@@ -398,6 +411,19 @@ mod tests {
             }
             assert_eq!(st.pos, 2);
             assert_eq!(st.tokens, vec![9707, 1879]);
+            if let Ok(path) = std::env::var("OLALA_LOGITS_OUT") {
+                let mut bytes =
+                    Vec::with_capacity(8 + 4 * ours.iter().map(Vec::len).sum::<usize>());
+                bytes.extend_from_slice(&(ours.len() as i32).to_le_bytes());
+                bytes.extend_from_slice(&(v as i32).to_le_bytes());
+                for row in &ours {
+                    for &v in row {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                std::fs::write(path, bytes).unwrap();
+            }
+            let mut bad = Vec::new();
             for t in 0..n {
                 let a = &want[t * v..(t + 1) * v];
                 let b = &ours[t];
@@ -407,13 +433,22 @@ mod tests {
                     argmax(a),
                     argmax(b)
                 );
-                if strict {
-                    assert!(cos >= 0.999, "{ref_path} token {t} cos {cos} < 0.999");
-                    assert_eq!(argmax(a), argmax(b), "{ref_path} token {t} argmax");
-                    assert_eq!(argmax(b), if t == 0 { 11 } else { 0 });
+                if strict || q8dots::enabled() {
+                    if cos < 0.999 {
+                        bad.push(format!("{ref_path} token {t} cos {cos} < 0.999"));
+                    }
+                    if argmax(a) != argmax(b) {
+                        bad.push(format!("{ref_path} token {t} argmax mismatch"));
+                    }
+                    if argmax(b) != if t == 0 { 11 } else { 0 } {
+                        bad.push(format!(
+                            "{ref_path} token {t} unexpected argmax {}",
+                            argmax(b)
+                        ));
+                    }
                 } else {
-                    // Diagnostic only: q8_0 quantized-weight dots currently drift
-                    // (see module docs). Recorded, not treated as a passing gate.
+                    // Diagnostic only: exact-dequant q8_0 dots drift; with
+                    // OLALA_Q8_DOTS=1 this becomes a strict parity gate.
                     eprintln!(
                         "known q8 divergence at token {t}: cos {cos:.7} argmax {} / {}",
                         argmax(a),
@@ -421,6 +456,7 @@ mod tests {
                     );
                 }
             }
+            assert!(bad.is_empty(), "{}", bad.join("; "));
             checked = true;
         }
         checked
@@ -489,7 +525,7 @@ mod tests {
             "{tag} worst block hidden cos {:.7} at block {} token {}",
             worst.0, worst.1, worst.2
         );
-        if strict {
+        if strict || q8dots::enabled() {
             assert!(worst.0 >= 0.997, "{tag} block hidden cos {worst:?} < 0.997");
         } else {
             eprintln!("known q8 hidden divergence: worst cos {:.7}", worst.0);

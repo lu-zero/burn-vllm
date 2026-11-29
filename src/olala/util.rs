@@ -11,7 +11,8 @@
 
 use crate::{
     gguf::{Gguf, TensorInfo},
-    quant,
+    olala::q8dots,
+    quant::{self, GgmlType},
 };
 use anyhow::{Result, ensure};
 
@@ -32,6 +33,91 @@ fn check_row(t: &TensorInfo, cols: usize) -> Result<()> {
         t.name
     );
     Ok(())
+}
+
+/// With `OLALA_Q8_DOTS=1`, route a quantized weight through ggml's
+/// 8-bit-activation dot instead of exact f32 dequantization. F32/F16/BF16 and
+/// all other weights always take the exact path; when the gate is off this
+/// helper returns `None` before touching any bytes.
+fn q8_dot_row(
+    t: &TensorInfo,
+    raw: &[u8],
+    cols: usize,
+    rows: usize,
+    x: &[f32],
+) -> Result<Option<Vec<f32>>> {
+    if !q8dots::enabled() {
+        return Ok(None);
+    }
+    if let Ok(max) = std::env::var("OLALA_Q8_DOTS_MAX_LAYER")
+        && let Some(rest) = t.name.strip_prefix("blk.")
+        && let Some(n) = rest.split('.').next().and_then(|s| s.parse::<usize>().ok())
+        && n > max.parse::<usize>().unwrap_or(usize::MAX)
+    {
+        return Ok(None);
+    }
+    // Diagnostics: keep the MoE router/latent bottleneck on exact f32 dequant.
+    if std::env::var("OLALA_Q8_DOTS_ROUTER_EXACT").is_ok()
+        && (t.name.contains("ffn_gate_inp") || t.name.contains("ffn_latent_down"))
+    {
+        return Ok(None);
+    }
+    let mut mode = q8dots::mode();
+    // Diagnostics: force the NEON dot for one projection family while the rest
+    // of the 2-D weights keep the selected mode.
+    if let Ok(split) = std::env::var("OLALA_Q8_DOTS_SPLIT") {
+        let family = match split.as_str() {
+            "mamba" => t.name.contains("ssm_") || t.name.contains("attn_output"),
+            "tpa" => t.name.contains("attn_") && !t.name.contains("attn_output"),
+            "moe" => t.name.contains("ffn_"),
+            _ => false,
+        };
+        if family {
+            mode = q8dots::Q8Dots::Neon;
+        }
+    }
+    let y = match t.ty {
+        GgmlType::Q8_0 if q8dots::q8_0_enabled() => q8dots::matvec_q8_0(raw, cols, rows, x, mode),
+        GgmlType::Q6K if q8dots::q6_k_enabled() => q8dots::matvec_q6_k(raw, cols, rows, x),
+        _ => return Ok(None),
+    }
+    .map_err(anyhow::Error::msg)?;
+    Ok(Some(y))
+}
+
+fn q8_dot_expert(
+    t: &TensorInfo,
+    raw: &[u8],
+    cols: usize,
+    rows: usize,
+    expert: usize,
+    x: &[f32],
+) -> Result<Option<Vec<f32>>> {
+    if !q8dots::enabled() {
+        return Ok(None);
+    }
+    if let Ok(max) = std::env::var("OLALA_Q8_DOTS_MAX_LAYER")
+        && let Some(rest) = t.name.strip_prefix("blk.")
+        && let Some(n) = rest.split('.').next().and_then(|s| s.parse::<usize>().ok())
+        && n > max.parse::<usize>().unwrap_or(usize::MAX)
+    {
+        return Ok(None);
+    }
+    let mode = q8dots::expert_mode();
+    if !mode.enabled() {
+        return Ok(None);
+    }
+    let y = match t.ty {
+        GgmlType::Q8_0 if q8dots::q8_0_enabled() => {
+            q8dots::matvec_q8_0_expert(raw, cols, rows, expert, x, mode)
+        }
+        GgmlType::Q6K if q8dots::q6_k_enabled() => {
+            q8dots::matvec_q6_k_expert(raw, cols, rows, expert, x)
+        }
+        _ => return Ok(None),
+    }
+    .map_err(anyhow::Error::msg)?;
+    Ok(Some(y))
 }
 
 /// Dequantize one contiguous row (`dims[0]` elements) of a tensor, where `row`
@@ -85,6 +171,9 @@ pub fn matvec2(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
     check_row(t, cols)?;
     let rb = t.ty.row_bytes(cols);
     let raw = g.bytes(t);
+    if let Some(y) = q8_dot_row(t, raw, cols, rows, x)? {
+        return Ok(y);
+    }
     let mut out = Vec::with_capacity(rows);
     for r in 0..rows {
         let mut w = vec![0.0f32; cols];
@@ -116,6 +205,9 @@ pub fn matvec3(g: &Gguf, name: &str, expert: usize, x: &[f32]) -> Result<Vec<f32
     check_row(t, cols)?;
     let rb = t.ty.row_bytes(cols);
     let raw = g.bytes(t);
+    if let Some(y) = q8_dot_expert(t, raw, cols, rows, expert, x)? {
+        return Ok(y);
+    }
     let base = expert * rows * rb;
     let mut out = Vec::with_capacity(rows);
     for r in 0..rows {

@@ -566,12 +566,11 @@ mod tests {
             Some(vals)
         }
 
-        let x = read_dump(
-            "/tmp/opencode/olala-dump-ref/m_00_00_in.bin",
-            [1536, 2, 1, 1],
-        );
+        let dump_dir = std::env::var("OLALA_M_DUMP_DIR")
+            .unwrap_or_else(|_| "/tmp/opencode/olala-dump-ref".into());
+        let x = read_dump(&format!("{dump_dir}/m_00_00_in.bin"), [1536, 2, 1, 1]);
         let y_ref = read_dump(
-            "/tmp/opencode/olala-dump-ref/m_00_06_kernel_out.bin",
+            &format!("{dump_dir}/m_00_06_kernel_out.bin"),
             [64, 48, 2, 1],
         );
         let (Some(x), Some(y_ref)) = (x, y_ref) else {
