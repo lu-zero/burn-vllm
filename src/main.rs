@@ -192,10 +192,16 @@ fn main() -> Result<()> {
         };
         let model = hy4_model::Model::new(&gguf, cfg, shard2)?;
         let mut st = hy4_model::State::new(model.config());
-        let mut logits = Vec::new();
-        for &t in &prompt {
-            logits = model.forward(&mut st, t)?;
-        }
+        // Batched prompt prefill is opt-in: the default path is unchanged.
+        let mut logits = if hy4_model::prefill_batch_enabled() {
+            model.forward_prompt_batch(&mut st, &prompt)?
+        } else {
+            let mut l = Vec::new();
+            for &t in &prompt {
+                l = model.forward(&mut st, t)?;
+            }
+            l
+        };
         for _ in 0..args.n {
             let next = logits
                 .iter()
