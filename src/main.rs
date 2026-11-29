@@ -1,6 +1,5 @@
 mod cpu_moe;
 mod embed;
-mod fused;
 mod generate;
 mod gpu;
 mod imageproc;
@@ -9,7 +8,6 @@ mod kernels;
 mod kolibri;
 mod model;
 mod olala;
-mod olmicro;
 mod quant;
 mod radix;
 mod sampler;
@@ -29,8 +27,7 @@ const DEFAULT_MODEL: &str = "/home/theo/.cache/huggingface/hub/models--unsloth--
 /// Qwen3.5-35B-A3B (qwen35moe GGUF) on CubeCL: generate from the command line.
 #[derive(Args, Debug)]
 struct Cli {
-    /// GGUF file (qwen35moe) or an HF Olmicro safetensors checkpoint/directory.
-    /// Default: the Qwen3.5-35B-A3B MXFP4 snapshot in the HF cache.
+    /// GGUF file (qwen35moe). Default: the Qwen3.5-35B-A3B MXFP4 snapshot in the HF cache.
     #[arg(long)]
     model: Option<PathBuf>,
     /// Runtime: cuda, wgpu or cpu (default: cuda if built, else wgpu, else cpu).
@@ -180,12 +177,69 @@ fn main() -> Result<()> {
     env_logger::init();
     enable_kernel_cache();
     let model_path = args.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into());
-    // Olmicro checkpoints are HF safetensors, not GGUF, and run on the CPU path.
-    if olmicro::is_checkpoint(&model_path) {
-        return run_olmicro(&args, &model_path);
-    }
     let gguf = lm_loader::Gguf::open(&model_path)
         .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?;
+    // Olala CPU forward: greedy decode with explicit prompt IDs. Like Hy4, this runs
+    // before a GPU device is created (the whole architecture is CPU-only).
+    if gguf.architecture()? == "olala" {
+        let cfg = olala::OlalaConfig::from_gguf(&gguf)?;
+        eprintln!("{}", cfg.summary());
+        olala::validate(&gguf)?;
+        eprintln!(
+            "olala: tensor inventory OK ({} tensors)",
+            gguf.tensors.len()
+        );
+        let prompt: Vec<u32> = match std::env::var("OLALA_PROMPT_IDS") {
+            Ok(v) => v
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+                .collect(),
+            Err(_) => {
+                let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
+                tok.encode(args.prompts[0].as_str())?
+            }
+        };
+        if prompt.is_empty() {
+            bail!("olala: empty prompt (check OLALA_PROMPT_IDS)");
+        }
+        if std::env::var_os("OLALA_DEBUG").is_some() {
+            eprintln!("olala prompt ids: {prompt:?}");
+        }
+        let model = olala::model::Model::new(&gguf)?;
+        let mut st = olala::state::OlalaState::new(model.config());
+        let started = Instant::now();
+        let mut logits = Vec::new();
+        for &t in &prompt {
+            logits = model.forward(&mut st, t)?;
+        }
+        eprintln!(
+            "olala: prefill {} tokens in {:.2}s ({:.2} tok/s)",
+            prompt.len(),
+            started.elapsed().as_secs_f64(),
+            prompt.len() as f64 / started.elapsed().as_secs_f64().max(1e-6)
+        );
+        let decode = Instant::now();
+        for _ in 0..args.n {
+            let next = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0);
+            print!("{} ", next);
+            std::io::stdout().flush().ok();
+            logits = model.forward(&mut st, next)?;
+        }
+        println!();
+        let secs = decode.elapsed().as_secs_f64();
+        eprintln!(
+            "olala: {} tokens in {:.2}s ({:.2} tok/s)",
+            args.n,
+            secs,
+            args.n as f64 / secs.max(1e-6)
+        );
+        return Ok(());
+    }
     // Inkling-2 runs entirely on the CPU path with native quantized dots; creating a GPU
     // device here would fail on hosts without CUDA/wgpu before we ever reach the model.
     if gguf.architecture()? == "inkling2_loop" {
@@ -413,64 +467,6 @@ fn main() -> Result<()> {
         model.cache_sequence(&st);
         model.release_state(st);
     }
-    Ok(())
-}
-
-/// Olmicro (HF safetensors) on the CPU path: no GPU device is created, so this works on
-/// hosts without CUDA/wgpu. The model is a base LM, so the prompt is fed verbatim.
-fn run_olmicro(args: &Cli, path: &std::path::Path) -> Result<()> {
-    let (model, cfg) = olmicro::load(path)?;
-    let dir = olmicro::checkpoint_dir(path);
-    let tok = tokenizer::Tokenizer::from_hf_json_with_eos(
-        dir.join("tokenizer.json"),
-        cfg.eos.unwrap_or_default(),
-    )?;
-    let text = args.prompts[0].clone();
-    let prompt = match std::env::var("OLMICRO_PROMPT_IDS") {
-        Ok(v) => v
-            .split(',')
-            .filter_map(|s| s.trim().parse::<u32>().ok())
-            .collect::<Vec<_>>(),
-        Err(_) => tok.encode(&text)?,
-    };
-    eprintln!(
-        "olmicro: {} layers ({}/{} linear/attention), {} heads, {} head dim, {} vocab, prompt {} tokens",
-        cfg.n_layers,
-        cfg.layer_types
-            .iter()
-            .filter(|k| **k == lm_loader::OlmicroLayer::Linear)
-            .count(),
-        cfg.layer_types
-            .iter()
-            .filter(|k| **k == lm_loader::OlmicroLayer::Full)
-            .count(),
-        cfg.n_heads,
-        cfg.head_dim,
-        cfg.vocab,
-        prompt.len()
-    );
-    let mut st = olmicro::State::new(&cfg);
-    let started = Instant::now();
-    let mut generated = 0usize;
-    // Base model: greedy by default, sampling only when --temp is given.
-    olmicro::generate(
-        &model,
-        &mut st,
-        &prompt,
-        args.n,
-        args.temp.unwrap_or(0.0),
-        |id| {
-            print!("{}", String::from_utf8_lossy(&tok.token_bytes(id)));
-            std::io::stdout().flush().ok();
-            generated += 1;
-        },
-    )?;
-    println!();
-    let secs = started.elapsed().as_secs_f64();
-    eprintln!(
-        "olmicro: {generated} tokens in {secs:.2}s ({:.2} tok/s)",
-        generated as f64 / secs.max(1e-6)
-    );
     Ok(())
 }
 

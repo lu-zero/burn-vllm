@@ -3,7 +3,9 @@
 pub mod config;
 pub mod geodesic;
 pub mod mamba;
+pub mod model;
 pub mod moe;
+pub mod state;
 pub mod tensors;
 pub mod tpa;
 pub mod util;
