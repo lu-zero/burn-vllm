@@ -8,6 +8,7 @@ mod inkling2;
 mod kernels;
 mod kolibri;
 mod model;
+mod olala;
 mod olmicro;
 mod quant;
 mod radix;
@@ -183,7 +184,8 @@ fn main() -> Result<()> {
     if olmicro::is_checkpoint(&model_path) {
         return run_olmicro(&args, &model_path);
     }
-    let gguf = lm_loader::Gguf::open(&model_path)?;
+    let gguf = lm_loader::Gguf::open(&model_path)
+        .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?;
     // Inkling-2 runs entirely on the CPU path with native quantized dots; creating a GPU
     // device here would fail on hosts without CUDA/wgpu before we ever reach the model.
     if gguf.architecture()? == "inkling2_loop" {
