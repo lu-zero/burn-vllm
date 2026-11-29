@@ -3,6 +3,8 @@
 //! The forward pass itself is not implemented here yet (P2).
 
 pub mod config;
+pub mod geodesic;
+pub mod moe;
 pub mod tensors;
 pub mod tpa;
 pub mod util;
