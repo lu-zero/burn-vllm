@@ -5,6 +5,7 @@ mod inkling2;
 mod kernels;
 mod model;
 mod olala;
+mod q8k;
 mod quant;
 mod radix;
 mod sampler;
