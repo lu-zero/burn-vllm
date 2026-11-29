@@ -464,19 +464,18 @@ mod tests {
 
     #[test]
     fn pinned_bf16_logits_match_reference() {
-        assert!(
-            check_logits(PINNED_BF16, REF_LOGITS_BF16, true),
-            "skipping: bf16 GGUF or logits reference not installed"
-        );
+        // Skip cleanly on hosts without the pinned GGUF/oracle files (e.g. CI).
+        if !check_logits(PINNED_BF16, REF_LOGITS_BF16, true) {
+            eprintln!("skipping: bf16 GGUF or logits reference not installed");
+        }
     }
 
     /// Diagnostic, not a parity gate: see module docs for the q8_0 drift investigation.
     #[test]
     fn pinned_q8_logits_known_divergence() {
-        assert!(
-            check_logits(PINNED_Q8, REF_LOGITS_Q8, false),
-            "skipping: q8 GGUF or logits reference not installed"
-        );
+        if !check_logits(PINNED_Q8, REF_LOGITS_Q8, false) {
+            eprintln!("skipping: q8 GGUF or logits reference not installed");
+        }
     }
 
     fn check_hidden(model_path: &str, dump_ref: &str, tag: &str, strict: bool) -> bool {
@@ -540,19 +539,17 @@ mod tests {
 
     #[test]
     fn pinned_bf16_block_hidden_match_oracle_dump() {
-        assert!(
-            check_hidden(PINNED_BF16, DUMP_REF_BF16, "bf16", true),
-            "skipping: bf16 GGUF or oracle block dumps not installed"
-        );
+        if !check_hidden(PINNED_BF16, DUMP_REF_BF16, "bf16", true) {
+            eprintln!("skipping: bf16 GGUF or oracle block dumps not installed");
+        }
     }
 
     /// Diagnostic, not a parity gate: see module docs for the q8_0 drift investigation.
     #[test]
     fn pinned_q8_block_hidden_known_divergence() {
-        assert!(
-            check_hidden(PINNED_Q8, DUMP_REF_Q8, "q8", false),
-            "skipping: q8 GGUF or oracle block dumps not installed"
-        );
+        if !check_hidden(PINNED_Q8, DUMP_REF_Q8, "q8", false) {
+            eprintln!("skipping: q8 GGUF or oracle block dumps not installed");
+        }
     }
 
     /// Slow state-carry check; run with `OLALA_GREEDY_TEST=1 cargo test`.
