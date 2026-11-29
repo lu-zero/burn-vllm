@@ -1,0 +1,175 @@
+//! Shared GGUF weight helpers for the Olala CPU forward lanes.
+//!
+//! Convention: GGUF `dims[0]` is contiguous, so a 2-D tensor with `dims = [cols,
+//! rows]` is row-major with `rows` output rows of `cols` elements. 3-D expert stacks
+//! have `dims = [cols, rows, n_expert]`; expert `e` occupies rows `e*rows..(e+1)*rows`.
+//! All dots are exact f32 dequant followed by a **single** f32 accumulator per output
+//! row, matching the summation order used by the reference CPU port.
+
+// Public helpers for the P2 mixer/MoE lanes; the P1 binary itself only validates.
+#![allow(dead_code)]
+
+use crate::{
+    gguf::{Gguf, TensorInfo},
+    quant,
+};
+use anyhow::{Result, ensure};
+
+/// Dot of a dequantized row with `x`, accumulating into one f32 (no pairwise sum).
+fn dot_exact(w: &[f32], x: &[f32]) -> f32 {
+    let mut acc = 0.0f32;
+    for (&a, &b) in w.iter().zip(x) {
+        acc += a * b;
+    }
+    acc
+}
+
+fn check_row(t: &TensorInfo, cols: usize) -> Result<()> {
+    let (be, _) = t.ty.block();
+    ensure!(
+        cols > 0 && cols % be == 0,
+        "olala: {} row width {cols} is not a multiple of {be}",
+        t.name
+    );
+    Ok(())
+}
+
+/// Dequantize one contiguous row (`dims[0]` elements) of a tensor, where `row`
+/// is flattened over `dims[1..]`.
+pub fn dequant_row(g: &Gguf, name: &str, row: usize) -> Result<Vec<f32>> {
+    let t = g.tensor(name)?;
+    ensure!(t.dims.len() >= 2, "olala: {name} is not a row matrix");
+    let cols = t.dims[0] as usize;
+    let rows: usize = t.dims[1..]
+        .iter()
+        .try_fold(1usize, |acc, d| acc.checked_mul(*d as usize))
+        .ok_or_else(|| anyhow::anyhow!("olala: {name} row count overflow"))?;
+    ensure!(
+        row < rows,
+        "olala: row {row} out of range for {name} ({rows} rows)"
+    );
+    check_row(t, cols)?;
+    let rb = t.ty.row_bytes(cols);
+    let start = row * rb;
+    let mut out = vec![0.0f32; cols];
+    quant::dequant(t.ty, &g.bytes(t)[start..start + rb], &mut out);
+    Ok(out)
+}
+
+/// Dequantize an entire tensor to f32 (all dims flattened in GGUF order).
+pub fn f32_vec(g: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let t = g.tensor(name)?;
+    let n = t.numel() as usize;
+    check_row(t, t.dims[0] as usize)?;
+    let mut out = vec![0.0f32; n];
+    quant::dequant(t.ty, g.bytes(t), &mut out);
+    Ok(out)
+}
+
+/// `y = W x` for a 2-D GGUF tensor (`rows = dims[1]`, `cols = dims[0]`).
+pub fn matvec2(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
+    let t = g.tensor(name)?;
+    ensure!(
+        t.dims.len() == 2,
+        "olala: {name}: expected a 2-D weight, got dims {:?}",
+        t.dims
+    );
+    let cols = t.dims[0] as usize;
+    let rows = t.dims[1] as usize;
+    ensure!(
+        cols == x.len(),
+        "olala: {name}: {} cols vs {} input",
+        cols,
+        x.len()
+    );
+    check_row(t, cols)?;
+    let rb = t.ty.row_bytes(cols);
+    let raw = g.bytes(t);
+    let mut out = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let mut w = vec![0.0f32; cols];
+        quant::dequant(t.ty, &raw[r * rb..(r + 1) * rb], &mut w);
+        out.push(dot_exact(&w, x));
+    }
+    Ok(out)
+}
+
+/// `y = W[e] x` for a 3-D expert stack (`dims = [cols, rows, n_expert]`).
+pub fn matvec3(g: &Gguf, name: &str, expert: usize, x: &[f32]) -> Result<Vec<f32>> {
+    let t = g.tensor(name)?;
+    ensure!(
+        t.dims.len() == 3,
+        "olala: {name}: expected a 3-D expert weight, got dims {:?}",
+        t.dims
+    );
+    let cols = t.dims[0] as usize;
+    let rows = t.dims[1] as usize;
+    ensure!(
+        expert < t.dims[2] as usize,
+        "olala: expert {expert} out of range for {name}"
+    );
+    ensure!(
+        cols == x.len(),
+        "olala: {name}: {cols} cols vs {} input",
+        x.len()
+    );
+    check_row(t, cols)?;
+    let rb = t.ty.row_bytes(cols);
+    let raw = g.bytes(t);
+    let base = expert * rows * rb;
+    let mut out = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let mut w = vec![0.0f32; cols];
+        let start = base + r * rb;
+        quant::dequant(t.ty, &raw[start..start + rb], &mut w);
+        out.push(dot_exact(&w, x));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::GgmlType;
+    use std::path::Path;
+
+    #[test]
+    fn dot_uses_one_accumulator() {
+        assert_eq!(dot_exact(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]), 32.0);
+        assert_eq!(dot_exact(&[], &[]), 0.0);
+    }
+
+    #[test]
+    fn pinned_gguf_weight_helpers_agree() {
+        let path = Path::new("/mnt/models/olala-v1-mini/Olala-v1.0-mini-7A1B-bf16.gguf");
+        if !path.exists() {
+            eprintln!("skipping: olala bf16 GGUF not present");
+            return;
+        }
+        let g = Gguf::open(path).unwrap();
+        let t = g.tensor("blk.0.ffn_gate_inp.weight").unwrap();
+        assert_eq!(t.ty, GgmlType::F32);
+        assert_eq!(t.dims, vec![1536, 256]);
+        let x = vec![0.5f32; 1536];
+        let y = matvec2(&g, "blk.0.ffn_gate_inp.weight", &x).unwrap();
+        assert_eq!(y.len(), 256);
+        let w = f32_vec(&g, "blk.0.ffn_gate_inp.weight").unwrap();
+        for r in [0, 7, 255] {
+            assert_eq!(y[r], dot_exact(&w[r * 1536..(r + 1) * 1536], &x));
+        }
+        // 3-D indexing: expert 0 starts at byte 0 and expert 1 after `rows * rb`.
+        let up = g.tensor("blk.0.ffn_up_exps.weight").unwrap();
+        assert_eq!(up.dims, vec![384, 768, 256]);
+        let x = vec![1.0f32; 384];
+        let y0 = matvec3(&g, "blk.0.ffn_up_exps.weight", 0, &x).unwrap();
+        let y1 = matvec3(&g, "blk.0.ffn_up_exps.weight", 1, &x).unwrap();
+        assert_eq!(y0.len(), 768);
+        assert_eq!(y1.len(), 768);
+        assert_eq!(
+            dequant_row(&g, "blk.0.ffn_up_exps.weight", 0)
+                .unwrap()
+                .len(),
+            384
+        );
+    }
+}
