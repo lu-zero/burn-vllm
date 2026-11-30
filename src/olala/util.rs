@@ -632,6 +632,135 @@ fn matvec3_impl(g: &Gguf, name: &str, expert: usize, x: &[f32], fast: bool) -> R
     Ok(out)
 }
 
+/// One row of a batched dispatch. Mirrors `matvec2_impl`'s kernel selection:
+/// fused (fast or scalar) when supported, otherwise dequant-to-scratch +
+/// `dot_exact`. `scratch` must be at least `cols` long.
+fn batch_dot_row(ty: GgmlType, src: &[u8], x: &[f32], fast: bool, scratch: &mut [f32]) -> f32 {
+    if fused_enabled() && fused_supported(ty) {
+        if fast {
+            fused_dot_fast(ty, src, x)
+        } else {
+            fused_dot(ty, src, x)
+        }
+    } else {
+        let cols = x.len();
+        quant::dequant(ty, src, &mut scratch[..cols]);
+        dot_exact(&scratch[..cols], x)
+    }
+}
+
+/// Batch several 2-D matvecs that share the same input into ONE Rayon dispatch.
+/// Returns `None` when the experimental `OLALA_Q8_DOTS` path is active (its
+/// per-tensor handling is not batched), so callers fall back to `matvec2`.
+/// Row order, per-row kernel selection and collection order match `matvec2`
+/// exactly, so results are bit-identical to separate calls.
+pub fn matvec2_many(g: &Gguf, names: &[&str], x: &[f32]) -> Result<Option<Vec<Vec<f32>>>> {
+    if names.is_empty() || q8dots::enabled() {
+        return Ok(None);
+    }
+    let fast = fast_active();
+    let mut plans = Vec::with_capacity(names.len());
+    let mut starts = Vec::with_capacity(names.len() + 1);
+    starts.push(0usize);
+    let mut total = 0usize;
+    let mut max_cols = 0usize;
+    for name in names {
+        let t = g.tensor(name)?;
+        ensure!(
+            t.dims.len() == 2,
+            "olala: {name}: expected a 2-D weight, got dims {:?}",
+            t.dims
+        );
+        let cols = t.dims[0] as usize;
+        let rows = t.dims[1] as usize;
+        ensure!(cols == x.len(), "olala: {name}: {cols} cols vs {}", x.len());
+        check_row(t, cols)?;
+        let rb = t.ty.row_bytes(cols);
+        plans.push((t.ty, g.bytes(t), cols, rows, rb));
+        total += rows;
+        starts.push(total);
+        max_cols = max_cols.max(cols);
+    }
+
+    let values: Vec<f32> = (0..total)
+        .into_par_iter()
+        .with_min_len(rayon_min_len())
+        .map_init(
+            || vec![0.0f32; max_cols],
+            |scratch, global| {
+                let i = starts.partition_point(|&s| s <= global) - 1;
+                let (ty, raw, _cols, _rows, rb) = &plans[i];
+                let r = global - starts[i];
+                let src = &raw[r * rb..(r + 1) * rb];
+                batch_dot_row(*ty, src, x, fast, scratch)
+            },
+        )
+        .collect();
+
+    let outs = starts
+        .windows(2)
+        .map(|w| values[w[0]..w[1]].to_vec())
+        .collect::<Vec<_>>();
+    Ok(Some(outs))
+}
+
+/// Batch `matvec3` over several experts of one 3-D stack in ONE Rayon dispatch.
+/// `xs[ei]` is the input for `experts[ei]` (pass the same slice repeatedly when
+/// every expert shares one input). Returns `None` when `OLALA_Q8_DOTS` is
+/// active. Results are bit-identical to separate `matvec3` calls.
+pub fn matvec3_many(
+    g: &Gguf,
+    name: &str,
+    experts: &[usize],
+    xs: &[&[f32]],
+) -> Result<Option<Vec<Vec<f32>>>> {
+    if experts.is_empty() || q8dots::enabled() {
+        return Ok(None);
+    }
+    ensure!(
+        xs.len() == experts.len(),
+        "olala: experts/xs length mismatch"
+    );
+    let t = g.tensor(name)?;
+    ensure!(
+        t.dims.len() == 3,
+        "olala: {name}: expected a 3-D weight, got dims {:?}",
+        t.dims
+    );
+    let cols = t.dims[0] as usize;
+    let rows = t.dims[1] as usize;
+    let n_exp = t.dims[2] as usize;
+    let rb = t.ty.row_bytes(cols);
+    let per = rows * rb;
+    let raw = g.bytes(t);
+    for (&e, xi) in experts.iter().zip(xs) {
+        ensure!(e < n_exp, "olala: expert {e} out of range for {name}");
+        ensure!(xi.len() == cols, "olala: {name}: {cols} cols vs input");
+    }
+    check_row(t, cols)?;
+    let fast = fast_active();
+    let total = experts.len() * rows;
+    let values: Vec<f32> = (0..total)
+        .into_par_iter()
+        .with_min_len(rayon_min_len())
+        .map_init(
+            || vec![0.0f32; cols],
+            |scratch, global| {
+                let ei = global / rows;
+                let r = global % rows;
+                let base = experts[ei] * per;
+                let src = &raw[base + r * rb..base + (r + 1) * rb];
+                batch_dot_row(t.ty, src, xs[ei], fast, scratch)
+            },
+        )
+        .collect();
+    Ok(Some(
+        (0..experts.len())
+            .map(|ei| values[ei * rows..(ei + 1) * rows].to_vec())
+            .collect(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
