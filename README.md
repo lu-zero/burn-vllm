@@ -50,6 +50,7 @@ message and stream deltas) and the answer in `content`; the `<think>` tags are n
 | File | Contents |
 |---|---|
 | `crates/burn-vllm-loader` | backend-neutral mmap GGUF (v2/v3) reader, GGML block layouts, f32 dequantizer, strict error & session validation |
+| `docs/kernel-specs.md` | backend-neutral kernel specs (inputs/outputs, reduction order, numeric contracts, negative controls) |
 | `src/quant.rs` | CubeCL GPU repacking into 4-byte-aligned kernel layouts (re-exporting `GgmlType` and dequant from `burn-vllm-loader`) |
 | `src/kernels.rs` | CubeCL kernels: quantized matmul / dequant, RMSNorm, GDN conv + recurrence, RoPE + gated attention, MoE routing / grouped experts / combine |
 | `src/gpu.rs` | buffers, launch wrappers, dequant + burn tiled GEMM for prefill |
