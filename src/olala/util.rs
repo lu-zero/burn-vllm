@@ -45,6 +45,21 @@ fn dot_exact(w: &[f32], x: &[f32]) -> f32 {
 /// restores the old path for A/B checks; `OLALA_FUSED_DOTS=0` does the same.
 static FUSED_DOTS: OnceLock<bool> = OnceLock::new();
 
+/// Rayon minimum task length for row-parallel matvecs. 16 measured ~11% faster
+/// than 8 on aarch64 (fewer, coarser tasks: less crossbeam pin/steal per token);
+/// `OLALA_MIN_LEN` overrides it for experiments.
+static MIN_LEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+pub fn rayon_min_len() -> usize {
+    *MIN_LEN.get_or_init(|| {
+        std::env::var("OLALA_MIN_LEN")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(16)
+    })
+}
+
 pub fn fused_enabled() -> bool {
     *FUSED_DOTS.get_or_init(|| {
         std::env::var("OLALA_FUSED_DOTS").as_deref() != Ok("0")
@@ -542,7 +557,7 @@ fn matvec2_impl(g: &Gguf, name: &str, x: &[f32], fast: bool) -> Result<Vec<f32>>
         // several rows without changing the output order or the dot order.
         return Ok((0..rows)
             .into_par_iter()
-            .with_min_len(8)
+            .with_min_len(rayon_min_len())
             .map(|r| dot(t.ty, &raw[r * rb..(r + 1) * rb], x))
             .collect());
     }
@@ -596,7 +611,7 @@ fn matvec3_impl(g: &Gguf, name: &str, expert: usize, x: &[f32], fast: bool) -> R
         let dot = if fast { fused_dot_fast } else { fused_dot };
         return Ok((0..rows)
             .into_par_iter()
-            .with_min_len(8)
+            .with_min_len(rayon_min_len())
             .map(|r| {
                 let start = base + r * rb;
                 dot(t.ty, &raw[start..start + rb], x)
