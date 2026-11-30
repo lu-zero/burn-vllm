@@ -5,7 +5,11 @@ pub mod error;
 pub mod ggml;
 pub mod gguf;
 pub mod iq_grids;
+pub mod models;
 
 pub use error::{Error, LayoutError, ParseError, Result, ValidationError, ValueKind};
 pub use ggml::{BlockLayout, GgmlType, dequant, dequant_to_vec, ksign, q3k_scale};
 pub use gguf::{Gguf, TensorInfo, TensorSession, Value};
+pub use models::{
+    Inkling2Config, LlamaConfig, Qwen35Config, validate_inkling2, validate_llama, validate_qwen35,
+};

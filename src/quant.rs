@@ -17,7 +17,6 @@
 use half::f16;
 use model_loader::iq_grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID};
 pub use model_loader::{GgmlType, dequant, ksign, q3k_scale};
-use half::f16;
 use rayon::prelude::*;
 
 /// The comptime format id the CubeCL kernels dispatch on.
