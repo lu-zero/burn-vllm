@@ -6,9 +6,10 @@
 //! All dots are exact f32 dequant followed by a **single** f32 accumulator per output
 //! row, matching the summation order used by the reference CPU port.
 //!
-//! `OLALA_FUSED_DOTS=1` (off by default) fuses dequant into that accumulator for
-//! F32/F16/BF16/Q8_0/Q6_K, skipping the dequant-to-scratch round trip without
-//! changing any rounding or summation order. All other types keep the old path.
+//! Fused dequant+dot is the default for F32/F16/BF16/Q8_0/Q6_K: it skips the
+//! dequant-to-scratch round trip without changing any rounding or summation
+//! order. Set `OLALA_NO_FUSED_DOTS=1` for A/B against the old path. All other
+//! types keep the old path.
 
 // Public helpers for the P2 mixer/MoE lanes; the P1 binary itself only validates.
 #![allow(dead_code)]
@@ -32,12 +33,16 @@ fn dot_exact(w: &[f32], x: &[f32]) -> f32 {
     acc
 }
 
-/// Opt-in fused dequant+dot path (`OLALA_FUSED_DOTS=1`, default OFF). When off,
-/// every matvec keeps the original dequant-to-scratch + sequential dot path.
+/// Bit-identical fused dequant+dot path, ON by default because it is both faster
+/// and proven identical to dequant-to-scratch + sequential dot. `OLALA_NO_FUSED_DOTS=1`
+/// restores the old path for A/B checks; `OLALA_FUSED_DOTS=0` does the same.
 static FUSED_DOTS: OnceLock<bool> = OnceLock::new();
 
 pub fn fused_enabled() -> bool {
-    *FUSED_DOTS.get_or_init(|| std::env::var("OLALA_FUSED_DOTS").as_deref() == Ok("1"))
+    *FUSED_DOTS.get_or_init(|| {
+        std::env::var("OLALA_FUSED_DOTS").as_deref() != Ok("0")
+            && std::env::var_os("OLALA_NO_FUSED_DOTS").is_none()
+    })
 }
 
 /// Types with a bit-identical fused kernel. Everything else keeps the exact
