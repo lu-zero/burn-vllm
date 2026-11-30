@@ -15,7 +15,7 @@
 
 use crate::{
     gguf::Gguf,
-    olala::{config::OlalaConfig, util::f32_vec, util::matvec2},
+    olala::{config::OlalaConfig, util::f32_vec, util::matvec2, util::matvec2_many},
 };
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
@@ -93,8 +93,25 @@ pub fn mamba_forward(
     );
 
     let p = format!("blk.{layer}.");
-    let ps = matvec2(g, &format!("{p}ssm_in.weight"), x)?;
-    let pd = matvec2(g, &format!("{p}ssm_in_dyn.weight"), x)?;
+    // Both projections read the same `x`; one Rayon dispatch covers both.
+    let (ps, pd) = match matvec2_many(
+        g,
+        &[
+            &format!("{p}ssm_in.weight"),
+            &format!("{p}ssm_in_dyn.weight"),
+        ],
+        x,
+    )? {
+        Some(mut outs) => {
+            let pd = outs.pop().expect("olala: missing ssm_in_dyn");
+            let ps = outs.pop().expect("olala: missing ssm_in");
+            (ps, pd)
+        }
+        None => (
+            matvec2(g, &format!("{p}ssm_in.weight"), x)?,
+            matvec2(g, &format!("{p}ssm_in_dyn.weight"), x)?,
+        ),
+    };
     ensure!(
         ps.len() == h * (2 * d_v + 3) && pd.len() == 2 * g_count * r * d_qk + n_ang,
         "olala: unexpected Mamba projection sizes {} / {}",
