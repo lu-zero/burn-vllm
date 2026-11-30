@@ -13,10 +13,10 @@
 //! types keep the old path.
 //!
 //! The default AArch64 fused path uses one four-wide f32 accumulator over K
-//! with a horizontal sum at the end. It changes the reduction order (so it is
-//! **not** bit-identical to the reference) but passes all BF16 oracle gates.
-//! `OLALA_NO_FAST_DOTS=1` restores the bit-exact scalar path for A/B.
-//! Q6_K keeps the exact scalar kernel.
+//! with a horizontal sum at the end (including Q6_K). It changes the reduction
+//! order (so it is **not** bit-identical to the reference) but passes all BF16
+//! oracle gates. `OLALA_NO_FAST_DOTS=1` restores the bit-exact scalar path for
+//! A/B.
 
 // Public helpers for the P2 mixer/MoE lanes; the P1 binary itself only validates.
 #![allow(dead_code)]
@@ -167,7 +167,7 @@ pub fn fused_dot_fast(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     {
         match ty {
-            GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0 => {
+            GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0 | GgmlType::Q6K => {
                 fused_dot_neon(ty, src, x)
             }
             _ => fused_dot(ty, src, x),
@@ -187,6 +187,64 @@ pub fn fused_dot_fast(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
 fn neon_sum(acc: std::arch::aarch64::float32x4_t) -> f32 {
     use std::arch::aarch64::vaddvq_f32;
     unsafe { vaddvq_f32(acc) }
+}
+
+/// Decode 16 consecutive Q6_K elements into four f32x4 words and FMA them into
+/// `acc`. `ql` holds the 16 packed 4-bit lows/highs, `qh` the matching 16 high
+/// bits, `x` 16 activations and `scale` is `d * sc` for this half-block.
+///
+/// ggml's decode order for one quarter is
+/// `((ql & 0xF) | ((qh >> 2k & 3) << 4)) - 32` (or the high nibble of `ql`), so
+/// each element stays in an i8 and widens losslessly to f32 before the scale.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn q6k_16(
+    acc: &mut std::arch::aarch64::float32x4_t,
+    ql: *const u8,
+    qh: *const u8,
+    x: *const f32,
+    scale: f32,
+    high_nibble: bool,
+    hshift: u32,
+) {
+    use std::arch::aarch64::{
+        vandq_u8, vcvtq_f32_s32, vdupq_n_f32, vdupq_n_u8, vfmaq_f32, vget_high_s16, vget_low_s8,
+        vget_low_s16, vld1q_f32, vld1q_u8, vmovl_s8, vmovl_s16, vmulq_f32, vorrq_u8,
+        vreinterpretq_s8_u8, vshlq_n_u8, vshrq_n_u8, vsubq_u8,
+    };
+
+    unsafe {
+        let nib = vandq_u8(
+            if high_nibble {
+                vshrq_n_u8(vld1q_u8(ql), 4)
+            } else {
+                vld1q_u8(ql)
+            },
+            vdupq_n_u8(0x0F),
+        );
+        // `vshrq_n_u8` needs an immediate; the four quarters only use 0/2/4/6.
+        let h = vld1q_u8(qh);
+        let shifted = match hshift {
+            0 => h,
+            2 => vshrq_n_u8(h, 2),
+            4 => vshrq_n_u8(h, 4),
+            _ => vshrq_n_u8(h, 6),
+        };
+        let hb = vshlq_n_u8(vandq_u8(shifted, vdupq_n_u8(3)), 4);
+        let q = vreinterpretq_s8_u8(vsubq_u8(vorrq_u8(nib, hb), vdupq_n_u8(32)));
+        let lo = vmovl_s8(vget_low_s8(q));
+        let hi = vmovl_s8(std::arch::aarch64::vget_high_s8(q));
+        let sv = vdupq_n_f32(scale);
+        let w = [
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo))), sv),
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo))), sv),
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))), sv),
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi))), sv),
+        ];
+        for (i, wi) in w.into_iter().enumerate() {
+            *acc = vfmaq_f32(*acc, wi, vld1q_f32(x.add(4 * i)));
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -276,6 +334,44 @@ fn fused_dot_neon(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
                         acc = vfmaq_f32(acc, w1, vld1q_f32(xs.as_ptr().add(j + 4)));
                         acc = vfmaq_f32(acc, w2, vld1q_f32(xs.as_ptr().add(j + 8)));
                         acc = vfmaq_f32(acc, w3, vld1q_f32(xs.as_ptr().add(j + 12)));
+                    }
+                }
+                neon_sum(acc)
+            }
+            GgmlType::Q6K => {
+                // 210-byte blocks: ql[128] (packed 4-bit), qh[64] (high 2 bits),
+                // sc[16] (i8 scales), d (f16). The scalar kernel decodes in ggml
+                // order l, l+32, l+64, l+96 into a 256-f32 scratch row and then
+                // walks it; here every 16-element half is decoded straight into
+                // f32x4 words and FMAs into the same four-wide accumulator. The
+                // scale of a 16-element half is constant (`d * sc`), matching
+                // the scalar `(d * sc) * q` rounding.
+                for (blk, xs) in src.chunks_exact(210).zip(x.chunks_exact(256)) {
+                    let ql = blk.as_ptr();
+                    let qh = blk.as_ptr().add(128);
+                    let sc = blk.as_ptr().add(192);
+                    let d = f16::from_le_bytes([blk[208], blk[209]]).to_f32();
+                    for n in 0..2usize {
+                        for k in 0..4usize {
+                            // k = 0,2 use ql[64n .. 64n+32]; k = 1,3 use
+                            // ql[64n+32 .. 64n+64]. The nibble (low for k<2,
+                            // high for k>=2) is chosen inside `q6k_16`.
+                            let qbase = ql.add(64 * n + 32 * (k % 2));
+                            let hbase = qh.add(32 * n);
+                            let xbase = xs.as_ptr().add(128 * n + 32 * k);
+                            for half in 0..2usize {
+                                let scale = d * *sc.add(8 * n + 2 * k + half) as i8 as f32;
+                                q6k_16(
+                                    &mut acc,
+                                    qbase.add(16 * half),
+                                    hbase.add(16 * half),
+                                    xbase.add(16 * half),
+                                    scale,
+                                    k >= 2,
+                                    2 * k as u32,
+                                );
+                            }
+                        }
                     }
                 }
                 neon_sum(acc)
@@ -776,6 +872,88 @@ mod tests {
             eprintln!("FAST {ty:?}: cos {cos:.10} max_abs {max_abs:.3e}");
             assert!(cos >= 0.999, "{ty:?} fast dot drift: cos {cos}");
         }
+    }
+
+    /// Q6_K gets a four-wide NEON accumulator in the fast path. Report cosine
+    /// and max-abs over a vector of row dots (a single scalar cosine would
+    /// always be 1); the reduction order differs, so do not assert bit equality.
+    #[test]
+    fn fast_q6k_dot_agrees_with_scalar() {
+        fn agreement(scalar: &[f32], fast: &[f32]) -> (f64, f64) {
+            let dot: f64 = scalar
+                .iter()
+                .zip(fast)
+                .map(|(&a, &b)| a as f64 * b as f64)
+                .sum();
+            let sa: f64 = scalar.iter().map(|&v| v as f64 * v as f64).sum();
+            let sb: f64 = fast.iter().map(|&v| v as f64 * v as f64).sum();
+            let cos = dot / (sa * sb).sqrt().max(1e-30);
+            let max_abs = scalar
+                .iter()
+                .zip(fast)
+                .fold(0.0f64, |m, (&a, &b)| m.max((a - b).abs() as f64));
+            (cos, max_abs)
+        }
+
+        let x: Vec<f32> = (0..256)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.0712304)
+            .collect();
+
+        // Synthetic blocks: random bytes with a finite f16 `d`, like the other
+        // fast-dot tests. Non-binary-fraction activations make the two reduction
+        // orders actually differ.
+        let mut scalar = Vec::new();
+        let mut fast = Vec::new();
+        for r in 0..64usize {
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64.wrapping_add(r as u64);
+            let mut raw = vec![0u8; 210];
+            for b in &mut raw {
+                *b = lcg_byte(&mut seed);
+            }
+            let d = half::f16::from_f32(0.00513725);
+            raw[208..210].copy_from_slice(&d.to_le_bytes());
+            scalar.push(fused_dot(GgmlType::Q6K, &raw, &x));
+            fast.push(fused_dot_fast(GgmlType::Q6K, &raw, &x));
+        }
+        let (cos, max_abs) = agreement(&scalar, &fast);
+        eprintln!("FAST Q6K synthetic: cos {cos:.10} max_abs {max_abs:.3e}");
+        assert!(cos >= 0.999, "synthetic Q6K fast dot drift: cos {cos}");
+
+        // Real Q6_K weights from the pinned export, if installed.
+        let path = Path::new("/mnt/models/olala-v1-mini/Olala-v1.0-mini-7A1B-q6_k.gguf");
+        if !path.exists() {
+            eprintln!("skipping: pinned Q6_K GGUF {path:?} not present");
+            return;
+        }
+        let g = Gguf::open(path).unwrap();
+        let Some(t) = g
+            .tensors
+            .values()
+            .find(|t| t.ty == GgmlType::Q6K && t.dims.len() >= 2 && t.dims[0] as usize % 256 == 0)
+        else {
+            eprintln!("skipping: no Q6_K row matrix in pinned GGUF");
+            return;
+        };
+        let cols = t.dims[0] as usize;
+        let raw = g.bytes(t);
+        let rb = t.ty.row_bytes(cols);
+        let rows = t.dims[1..].iter().fold(1usize, |a, d| a * *d as usize);
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 19) as f32 - 9.0) * 0.125).collect();
+        let mut scalar = Vec::new();
+        let mut fast = Vec::new();
+        for r in (0..rows).step_by((rows / 64).max(1)).take(64) {
+            let row = &raw[r * rb..(r + 1) * rb];
+            scalar.push(fused_dot(GgmlType::Q6K, row, &x));
+            fast.push(fused_dot_fast(GgmlType::Q6K, row, &x));
+        }
+        let (cos, max_abs) = agreement(&scalar, &fast);
+        eprintln!(
+            "FAST Q6K pinned {} rows ({}x{}): cos {cos:.10} max_abs {max_abs:.3e}",
+            scalar.len(),
+            rows,
+            cols
+        );
+        assert!(cos >= 0.999, "pinned Q6K fast dot drift: cos {cos}");
     }
 
     #[test]
