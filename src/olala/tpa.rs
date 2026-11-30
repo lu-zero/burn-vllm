@@ -21,6 +21,7 @@ use crate::{
     },
 };
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 
 /// State for one differential-TPA (V) layer.
 pub struct TpaState {
@@ -109,6 +110,69 @@ fn softmax(scores: &[f32]) -> Vec<f32> {
         *p /= sum;
     }
     out
+}
+
+/// Attention output for one query head. Each head reads only its own `qs`
+/// slice and one shared K/V cell per position, so heads are independent.
+/// Score accumulation, softcap, softmax and output accumulation are kept in
+/// the same order as the original serial loop (bit-identical results).
+fn attention_head(
+    head: usize,
+    group: usize,
+    dh: usize,
+    scale: f32,
+    cap: f32,
+    qs: &[f32],
+    keys: &[Vec<f32>],
+    vals: &[Vec<f32>],
+) -> Vec<f32> {
+    let hn_i = head / group;
+    let qbase = head * dh;
+    let kbase = hn_i * dh;
+    let mut scores = Vec::with_capacity(keys.len());
+    for kc in keys {
+        let mut s = 0.0f32;
+        for d in 0..dh {
+            s += qs[qbase + d] * kc[kbase + d];
+        }
+        scores.push(softcap(s * scale, cap));
+    }
+    let probs = softmax(&scores);
+    let mut out = vec![0.0f32; dh];
+    for (c, &w) in probs.iter().enumerate() {
+        if w == 0.0 {
+            continue;
+        }
+        let vc = &vals[c];
+        for d in 0..dh {
+            out[d] += w * vc[kbase + d];
+        }
+    }
+    out
+}
+
+/// Causal attention over all heads. Heads are computed in parallel; collecting
+/// into a `Vec<Vec<f32>>` preserves head order regardless of scheduling, then
+/// each head's values are copied into its disjoint output slab.
+fn parallel_attention(
+    h: usize,
+    group: usize,
+    dh: usize,
+    cap: f32,
+    qs: &[f32],
+    keys: &[Vec<f32>],
+    vals: &[Vec<f32>],
+) -> Vec<f32> {
+    let scale = 1.0 / dh as f32;
+    let per_head: Vec<Vec<f32>> = (0..h)
+        .into_par_iter()
+        .map(|head| attention_head(head, group, dh, scale, cap, qs, keys, vals))
+        .collect();
+    let mut attn = vec![0.0f32; h * dh];
+    for (head, out) in per_head.into_iter().enumerate() {
+        attn[head * dh..(head + 1) * dh].copy_from_slice(&out);
+    }
+    attn
 }
 
 /// Run one differential-TPA V-layer mixer step for a single token.
@@ -285,33 +349,7 @@ pub fn tpa_forward(
     // Causal attention over cached cells. Score scale is 1/head_dim, NOT
     // 1/sqrt(head_dim); there is no sliding-window mask (the window only caps
     // the log above). Softcap is applied after scaling.
-    let n_cells = state.keys.len();
-    let scale = 1.0 / dh as f32;
-    let mut attn = vec![0.0f32; h * dh];
-    for head in 0..h {
-        let hn_i = head / group;
-        let qbase = head * dh;
-        let kbase = hn_i * dh;
-        let mut scores = Vec::with_capacity(n_cells);
-        for c in 0..n_cells {
-            let kc = &state.keys[c];
-            let mut s = 0.0f32;
-            for d in 0..dh {
-                s += qs[qbase + d] * kc[kbase + d];
-            }
-            scores.push(softcap(s * scale, cfg.softcap));
-        }
-        let probs = softmax(&scores);
-        for (c, &w) in probs.iter().enumerate() {
-            if w == 0.0 {
-                continue;
-            }
-            let vc = &state.vals[c];
-            for d in 0..dh {
-                attn[qbase + d] += w * vc[kbase + d];
-            }
-        }
-    }
+    let attn = parallel_attention(h, group, dh, cfg.softcap, &qs, &state.keys, &state.vals);
 
     // Differential combine per noise head: 3 signal slabs - sigmoid(lambda) *
     // the 4th (noise) slab, followed by the block-level stable SiLU gate.
@@ -412,6 +450,86 @@ mod tests {
         assert!((p[0] - e.2 / sum).abs() < 1e-6);
         assert!((p[0] + p[1] + p[2] - 1.0).abs() < 1e-6);
         assert!(softmax(&[]).is_empty());
+    }
+
+    /// The parallel path must reproduce the old serial head loop exactly, for
+    /// any Rayon schedule: identical score order, softcap/softmax and output
+    /// accumulation order (compared with `f32::to_bits`, not a tolerance).
+    #[test]
+    fn parallel_attention_matches_serial_bitwise() {
+        let (h, hn, dh, cells) = (48usize, 12usize, 16usize, 7usize);
+        let group = h / hn;
+        let cap = 150.0f32;
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 11) as f32 / (1u64 << 42) as f32) * 2.0 - 1.0
+        };
+        let qs: Vec<f32> = (0..h * dh).map(|_| next().abs() * 300.0).collect();
+        let mut keys = Vec::new();
+        let mut vals = Vec::new();
+        for c in 0..cells {
+            let mut k = vec![0.0f32; hn * dh];
+            let mut v = vec![0.0f32; hn * dh];
+            for i in 0..hn * dh {
+                k[i] = next() * 300.0;
+                v[i] = next();
+            }
+            if c == 3 {
+                // Opposite-sign cell: softcap saturates and its softmax weight
+                // underflows to exactly zero (exercising the `w == 0` skip).
+                for x in &mut k {
+                    *x = -1e6;
+                }
+            }
+            keys.push(k);
+            vals.push(v);
+        }
+
+        // Serial transcription of the original loop.
+        let scale = 1.0 / dh as f32;
+        let mut want = vec![0.0f32; h * dh];
+        for head in 0..h {
+            let qbase = head * dh;
+            let kbase = (head / group) * dh;
+            let mut scores = Vec::with_capacity(cells);
+            for c in 0..cells {
+                let mut s = 0.0f32;
+                for d in 0..dh {
+                    s += qs[qbase + d] * keys[c][kbase + d];
+                }
+                scores.push(softcap(s * scale, cap));
+            }
+            let probs = softmax(&scores);
+            for (c, &w) in probs.iter().enumerate() {
+                if w == 0.0 {
+                    continue;
+                }
+                for d in 0..dh {
+                    want[qbase + d] += w * vals[c][kbase + d];
+                }
+            }
+        }
+
+        for threads in [1, 3, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let got = pool.install(|| parallel_attention(h, group, dh, cap, &qs, &keys, &vals));
+            assert_eq!(got.len(), want.len());
+            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "threads={threads} head={} d={}: got {a}, want {b}",
+                    i / dh,
+                    i % dh
+                );
+            }
+        }
     }
 
     #[test]
