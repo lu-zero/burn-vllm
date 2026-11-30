@@ -5,6 +5,10 @@
 //! have `dims = [cols, rows, n_expert]`; expert `e` occupies rows `e*rows..(e+1)*rows`.
 //! All dots are exact f32 dequant followed by a **single** f32 accumulator per output
 //! row, matching the summation order used by the reference CPU port.
+//!
+//! `OLALA_FUSED_DOTS=1` (off by default) fuses dequant into that accumulator for
+//! F32/F16/BF16/Q8_0/Q6_K, skipping the dequant-to-scratch round trip without
+//! changing any rounding or summation order. All other types keep the old path.
 
 // Public helpers for the P2 mixer/MoE lanes; the P1 binary itself only validates.
 #![allow(dead_code)]
@@ -15,13 +19,101 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use lm_loader::{Gguf, TensorInfo};
+use half::f16;
 use rayon::prelude::*;
+use std::sync::OnceLock;
 
 /// Dot of a dequantized row with `x`, accumulating into one f32 (no pairwise sum).
 fn dot_exact(w: &[f32], x: &[f32]) -> f32 {
     let mut acc = 0.0f32;
     for (&a, &b) in w.iter().zip(x) {
         acc += a * b;
+    }
+    acc
+}
+
+/// Opt-in fused dequant+dot path (`OLALA_FUSED_DOTS=1`, default OFF). When off,
+/// every matvec keeps the original dequant-to-scratch + sequential dot path.
+static FUSED_DOTS: OnceLock<bool> = OnceLock::new();
+
+pub fn fused_enabled() -> bool {
+    *FUSED_DOTS.get_or_init(|| std::env::var("OLALA_FUSED_DOTS").as_deref() == Ok("1"))
+}
+
+/// Types with a bit-identical fused kernel. Everything else keeps the exact
+/// `quant::dequant` + `dot_exact` path even when the gate is on.
+pub(crate) fn fused_supported(ty: GgmlType) -> bool {
+    matches!(
+        ty,
+        GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0 | GgmlType::Q6K
+    )
+}
+
+/// `dot_exact(dequant(ty, src), x)` without materializing the dequantized row.
+///
+/// Each weight is decoded with exactly the expression used by `quant::dequant`
+/// and accumulated into one sequential f32, in the same element order, so the
+/// result is bit-identical (including Q8_0's `d * q` and Q6_K's `d * sc * q`
+/// intermediate roundings). No SIMD: a lane-wise sum would change the order.
+pub fn fused_dot(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
+    let mut acc = 0.0f32;
+    match ty {
+        GgmlType::F32 => {
+            for (c, &b) in src.chunks_exact(4).zip(x) {
+                acc += f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * b;
+            }
+        }
+        GgmlType::F16 => {
+            for (c, &b) in src.chunks_exact(2).zip(x) {
+                acc += f16::from_le_bytes([c[0], c[1]]).to_f32() * b;
+            }
+        }
+        GgmlType::Bf16 => {
+            for (c, &b) in src.chunks_exact(2).zip(x) {
+                acc += f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16) * b;
+            }
+        }
+        GgmlType::Q8_0 => {
+            for (blk, xs) in src.chunks_exact(34).zip(x.chunks_exact(32)) {
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                for j in 0..32 {
+                    acc += (d * (blk[2 + j] as i8) as f32) * xs[j];
+                }
+            }
+        }
+        GgmlType::Q6K => {
+            for (blk, xs) in src.chunks_exact(210).zip(x.chunks_exact(256)) {
+                // ggml's decode order is l, l+32, l+64, l+96 but the reference
+                // dot walks the resulting row sequentially. A stack block keeps
+                // both orders without a heap allocation or a second pass over x.
+                let mut w = [0.0f32; 256];
+                let ql = &blk[0..128];
+                let qh = &blk[128..192];
+                let sc = &blk[192..208];
+                let d = f16::from_le_bytes([blk[208], blk[209]]).to_f32();
+                for n in 0..2 {
+                    for l in 0..32 {
+                        let is = l / 16;
+                        let h = qh[32 * n + l];
+                        let sc = &sc[8 * n..];
+                        let base = 64 * n + l;
+                        let off = 128 * n;
+                        let q1 = ((ql[base] & 0xF) | ((h & 3) << 4)) as i32 - 32;
+                        let q2 = ((ql[base + 32] & 0xF) | (((h >> 2) & 3) << 4)) as i32 - 32;
+                        let q3 = ((ql[base] >> 4) | (((h >> 4) & 3) << 4)) as i32 - 32;
+                        let q4 = ((ql[base + 32] >> 4) | (((h >> 6) & 3) << 4)) as i32 - 32;
+                        w[off + l] = d * (sc[is] as i8) as f32 * q1 as f32;
+                        w[off + l + 32] = d * (sc[is + 2] as i8) as f32 * q2 as f32;
+                        w[off + l + 64] = d * (sc[is + 4] as i8) as f32 * q3 as f32;
+                        w[off + l + 96] = d * (sc[is + 6] as i8) as f32 * q4 as f32;
+                    }
+                }
+                for (&a, &b) in w.iter().zip(xs) {
+                    acc += a * b;
+                }
+            }
+        }
+        _ => unreachable!("fused_dot: unsupported type {ty:?}"),
     }
     acc
 }
@@ -175,6 +267,15 @@ pub fn matvec2(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
     if let Some(y) = q8_dot_row(t, raw, cols, rows, x)? {
         return Ok(y);
     }
+    if fused_enabled() && fused_supported(t.ty) {
+        // No scratch round trip; `with_min_len` amortizes Rayon scheduling over
+        // several rows without changing the output order or the dot order.
+        return Ok((0..rows)
+            .into_par_iter()
+            .with_min_len(8)
+            .map(|r| fused_dot(t.ty, &raw[r * rb..(r + 1) * rb], x))
+            .collect());
+    }
     // One scratch row per Rayon worker, reused across the rows it processes.
     // `dequant` overwrites every element of a row, so reuse cannot carry stale
     // values between iterations; each row still gets its own single f32 dot.
@@ -217,6 +318,16 @@ pub fn matvec3(g: &Gguf, name: &str, expert: usize, x: &[f32]) -> Result<Vec<f32
         return Ok(y);
     }
     let base = expert * rows * rb;
+    if fused_enabled() && fused_supported(t.ty) {
+        return Ok((0..rows)
+            .into_par_iter()
+            .with_min_len(8)
+            .map(|r| {
+                let start = base + r * rb;
+                fused_dot(t.ty, &raw[start..start + rb], x)
+            })
+            .collect());
+    }
     let out: Vec<f32> = (0..rows)
         .into_par_iter()
         .map_init(
@@ -314,6 +425,136 @@ mod tests {
             checked = true;
         }
         assert!(checked, "no pinned GGUF with an exact weight row installed");
+    }
+
+    /// Reference: the exact pre-fused path, one dequantized row + one accumulator.
+    fn dequant_dot(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
+        let mut w = vec![0.0f32; x.len()];
+        quant::dequant(ty, row, &mut w);
+        dot_exact(&w, x)
+    }
+
+    fn assert_fused_bits(ty: GgmlType, row: &[u8], x: &[f32], tag: &str) {
+        let want = dequant_dot(ty, row, x);
+        let got = fused_dot(ty, row, x);
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "{tag}: {ty:?} fused dot differs: {got} != {want}"
+        );
+    }
+
+    fn lcg_byte(s: &mut u64) -> u8 {
+        *s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*s >> 56) as u8
+    }
+
+    #[test]
+    fn fused_dot_matches_dequant_dot_synthetic() {
+        let types = [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::Bf16,
+            GgmlType::Q8_0,
+            GgmlType::Q6K,
+        ];
+        let cols = 256;
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.0625)
+            .collect();
+        for (ti, ty) in types.iter().enumerate() {
+            for variant in 0..3 {
+                let rb = ty.row_bytes(cols);
+                let mut seed = 0x9E37_79B9_7F4A_7C15u64
+                    .wrapping_add((ti as u64) << 32)
+                    .wrapping_add(variant);
+                let mut raw = vec![0u8; rb];
+                for b in &mut raw {
+                    *b = lcg_byte(&mut seed);
+                }
+                // Keep scales finite so the comparison exercises normal f32 rounding.
+                let (_, bb) = ty.block();
+                match ty {
+                    GgmlType::F32 => {
+                        for (c, &v) in raw.chunks_exact_mut(4).zip(&x) {
+                            c.copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    GgmlType::F16 | GgmlType::Bf16 => {
+                        for (j, c) in raw.chunks_exact_mut(2).enumerate() {
+                            let v = ((j % 29) as f32 - 14.0) * 0.25;
+                            let bits = if *ty == GgmlType::F16 {
+                                half::f16::from_f32(v).to_le_bytes()
+                            } else {
+                                ((v.to_bits() >> 16) as u16).to_le_bytes()
+                            };
+                            c.copy_from_slice(&bits);
+                        }
+                    }
+                    GgmlType::Q8_0 => {
+                        for b in raw.chunks_exact_mut(bb) {
+                            let d = half::f16::from_f32(((ti as f32) + 1.0) * 0.0078125);
+                            b[..2].copy_from_slice(&d.to_le_bytes());
+                        }
+                    }
+                    GgmlType::Q6K => {
+                        for b in raw.chunks_exact_mut(bb) {
+                            let d = half::f16::from_f32(((ti as f32) + 1.0) * 0.00390625);
+                            b[208..210].copy_from_slice(&d.to_le_bytes());
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                assert_fused_bits(*ty, &raw, &x, &format!("synthetic variant {variant}"));
+            }
+        }
+    }
+
+    #[test]
+    fn fused_dot_matches_dequant_dot_pinned_gguf() {
+        let paths = [
+            "/mnt/models/olala-v1-mini/Olala-v1.0-mini-7A1B-bf16.gguf",
+            "/mnt/models/olala-v1-mini/Olala-v1.0-mini-7A1B-q6_k.gguf",
+            "/mnt/models/olala-v1-mini/Olala-v1.0-mini-7A1B-q8_0-safe2.gguf",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for path in paths {
+            let path = Path::new(path);
+            if !path.exists() {
+                eprintln!("skipping: pinned GGUF {path:?} not present");
+                continue;
+            }
+            let g = Gguf::open(path).unwrap();
+            for t in g.tensors.values() {
+                if t.dims.len() < 2 || !fused_supported(t.ty) || !seen.insert(t.ty) {
+                    continue;
+                }
+                let cols = t.dims[0] as usize;
+                let rows = t.dims[1] as usize;
+                let rb = t.ty.row_bytes(cols);
+                let raw = g.bytes(t);
+                let x: Vec<f32> = (0..cols).map(|i| ((i % 19) as f32 - 9.0) * 0.125).collect();
+                for r in [0usize, rows / 2, rows - 1] {
+                    assert_fused_bits(
+                        t.ty,
+                        &raw[r * rb..(r + 1) * rb],
+                        &x,
+                        &format!("pinned {} row {r}", t.name),
+                    );
+                }
+            }
+        }
+        if seen.is_empty() {
+            eprintln!("skipping: no pinned GGUF installed");
+            return;
+        }
+        // F16 is not used by the pinned Olala exports; it is covered synthetically.
+        assert!(
+            seen.len() >= 4,
+            "pinned GGUFs lack fused weight types: {seen:?}"
+        );
     }
 
     #[test]
