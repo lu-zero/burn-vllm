@@ -1,0 +1,10 @@
+[package]
+name = "model-loader"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Backend-neutral mmap GGUF (v2/v3) loader, GGML block layout validation, and f32 dequantization"
+
+[dependencies]
+half = "2.7.1"
+memmap2 = "0.9.12"

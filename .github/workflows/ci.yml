@@ -18,13 +18,14 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
       - uses: rui314/setup-mold@v1
       - run: cargo fmt --all --check
-      - run: cargo check --locked --all-targets
+      - run: cargo check --locked --workspace --all-targets
       - run: cargo check --locked --no-default-features
+      - run: cargo test --locked -p model-loader
       - run: cargo test --locked --bin burn-vllm

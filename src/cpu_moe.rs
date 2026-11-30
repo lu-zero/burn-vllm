@@ -288,7 +288,7 @@ pub(crate) fn dot_scalar(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
         // Remaining formats (BF16, IQ*): dequantize the row, then plain f32 dot.
         GgmlType::Bf16 | GgmlType::Iq3S | GgmlType::Iq3Xxs | GgmlType::Iq2S => {
             let mut tmp = vec![0.0f32; x.len()];
-            crate::quant::dequant(ty, src, &mut tmp);
+            crate::quant::dequant(ty, src, &mut tmp).expect("validated row buffer");
             sum = tmp.iter().zip(x).map(|(a, b)| a * b).sum();
         }
         GgmlType::Q4K
@@ -299,7 +299,7 @@ pub(crate) fn dot_scalar(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
         | GgmlType::Iq2Xs
         | GgmlType::Iq4Nl => {
             let mut tmp = vec![0.0f32; x.len()];
-            crate::quant::dequant(ty, src, &mut tmp);
+            crate::quant::dequant(ty, src, &mut tmp).expect("validated row buffer");
             sum = tmp.iter().zip(x).map(|(a, b)| a * b).sum();
         }
     }
@@ -871,7 +871,7 @@ mod avx2 {
     /// IQ3_S: 8 grid pairs per 32-block expanded to signed i8, then an int8 dot.
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_iq3s_q8(src: &[u8], qx: &QuantX) -> f32 {
-        use crate::iq_grids::IQ3S_GRID;
+        use model_loader::iq_grids::IQ3S_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 110);
@@ -912,7 +912,7 @@ mod avx2 {
     /// IQ3_XXS: like IQ3_S but signs come from 7-bit indices into ksigns.
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_iq3xxs_q8(src: &[u8], qx: &QuantX) -> f32 {
-        use crate::iq_grids::IQ3XXS_GRID;
+        use model_loader::iq_grids::IQ3XXS_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 98);
@@ -1024,9 +1024,9 @@ pub fn run_experts_cpu_decode(
     if m == 0 {
         return;
     }
-    let gate_row_bytes = gate_ty.row_bytes(hidden);
-    let up_row_bytes = up_ty.row_bytes(hidden);
-    let down_row_bytes = down_ty.row_bytes(inter);
+    let gate_row_bytes = gate_ty.row_bytes(hidden).expect("validated gate row width");
+    let up_row_bytes = up_ty.row_bytes(hidden).expect("validated up row width");
+    let down_row_bytes = down_ty.row_bytes(inter).expect("validated down row width");
     struct DecodeScratch {
         qx0: QuantX,
         acts: Vec<f32>,
@@ -1171,9 +1171,9 @@ pub fn run_experts_cpu(
         run_experts_cpu_decode(gate_ty, up_ty, down_ty, djobs, x, hidden, inter, out);
         return;
     }
-    let gate_row_bytes = gate_ty.row_bytes(hidden);
-    let up_row_bytes = up_ty.row_bytes(hidden);
-    let down_row_bytes = down_ty.row_bytes(inter);
+    let gate_row_bytes = gate_ty.row_bytes(hidden).expect("validated gate row width");
+    let up_row_bytes = up_ty.row_bytes(hidden).expect("validated up row width");
+    let down_row_bytes = down_ty.row_bytes(inter).expect("validated down row width");
 
     struct MultiScratch {
         qxs: Vec<QuantX>,

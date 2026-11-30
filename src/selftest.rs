@@ -2,12 +2,12 @@
 //! every quant format the model uses.
 
 use crate::cpu_moe::{self, CpuExpertJob};
-use crate::gguf::Gguf;
 use crate::gpu::{Buf, Gpu, QWeight};
 use crate::kernels::{MOE_DESC, MOE_MAXM};
 use crate::quant::{self, GgmlType};
 use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, RadixTree};
 use anyhow::{Result, ensure};
+use model_loader::Gguf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -90,7 +90,7 @@ pub fn bench(gpu: &Gpu, g: &Gguf) -> Result<()> {
         println!("{:<40} {:>9.1} GB/s", "", w.bytes() as f64 / us / 1e3);
         // Native dot on the same mmap'd rows, for A/B against the device kernel.
         let raw = g.bytes(t);
-        let rb = t.ty.row_bytes(w.k);
+        let rb = t.ty.row_bytes(w.k)?;
         let xn = rng.vec(w.k);
         time(&format!("  cpu_moe::dot {label} m=1"), 200, &mut || {
             let sum: f32 = (0..w.n)
@@ -233,7 +233,10 @@ pub fn bench(gpu: &Gpu, g: &Gguf) -> Result<()> {
         "blk.0.ffn_up_exps.weight",
         "blk.0.ffn_down_exps.weight",
     ];
-    let ts: Vec<_> = names.iter().map(|n| g.tensor(n)).collect::<Result<_>>()?;
+    let ts: Vec<_> = names
+        .iter()
+        .map(|n| g.tensor(n))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut e = 0usize;
     let repack_all = |e: usize| -> Vec<quant::Packed> {
         ts.iter()
@@ -352,7 +355,7 @@ fn slice<'a>(
 ) -> Result<(GgmlType, usize, &'a [u8])> {
     let t = g.tensor(name)?;
     let k = t.dims[0] as usize;
-    let row_bytes = t.ty.row_bytes(k);
+    let row_bytes = t.ty.row_bytes(k)?;
     let base = match e {
         Some(e) => e * (t.dims[1] as usize) * row_bytes,
         None => 0,
@@ -419,7 +422,7 @@ pub fn run(gpu: &Gpu, g: &Gguf) -> Result<()> {
         }
         let (ty, k, raw) = slice(g, name, e, rows)?;
         let mut wf = vec![0f32; rows * k];
-        quant::dequant(ty, raw, &mut wf);
+        quant::dequant(ty, raw, &mut wf)?;
         let w = qweight(gpu, ty, raw, rows, k);
         check(
             &format!("{label} dequant"),
@@ -430,7 +433,7 @@ pub fn run(gpu: &Gpu, g: &Gguf) -> Result<()> {
         {
             let x = rng.vec(k);
             let want = cpu_matmul(&wf, &x, rows, k, 1);
-            let rb = ty.row_bytes(k);
+            let rb = ty.row_bytes(k)?;
             let got: Vec<f32> = (0..rows)
                 .map(|r| cpu_moe::dot(ty, &raw[r * rb..(r + 1) * rb], &x))
                 .collect();
@@ -522,8 +525,8 @@ fn moe_test(gpu: &Gpu, g: &Gguf, rng: &mut Rng) -> Result<()> {
         let uw = qweight(gpu, ut.ty, g.bytes(ut), n, k);
         let mut g_cpu = vec![0f32; n * k];
         let mut u_cpu = vec![0f32; n * k];
-        quant::dequant(gt.ty, g.bytes(gt), &mut g_cpu);
-        quant::dequant(ut.ty, g.bytes(ut), &mut u_cpu);
+        quant::dequant(gt.ty, g.bytes(gt), &mut g_cpu)?;
+        quant::dequant(ut.ty, g.bytes(ut), &mut u_cpu)?;
         for m in [1usize, 2, 3] {
             let x = rng.vec(m * k);
             let xb = gpu.upload_f32(&x);
@@ -560,7 +563,7 @@ fn moe_test(gpu: &Gpu, g: &Gguf, rng: &mut Rng) -> Result<()> {
             "ffn_down_exps.weight",
         ] {
             let (ty, _) = load(name, 0)?;
-            let f = ty.gpu_fmt();
+            let f = quant::gpu_fmt(ty);
             let numel = inter * hidden;
             let w0p = quant::fmt::w0_words(f, numel);
             let w1p = if matches!(f, quant::fmt::Q8_0 | quant::fmt::MXFP4) {
@@ -569,7 +572,7 @@ fn moe_test(gpu: &Gpu, g: &Gguf, rng: &mut Rng) -> Result<()> {
                 0
             };
             let w0 = gpu.zeros(w0p * slots);
-            let w1 = match ty.codebook() {
+            let w1 = match quant::codebook(ty) {
                 Some(cb) => gpu.upload_u32(&cb),
                 None => gpu.zeros((w1p * slots).max(1)),
             };
@@ -582,7 +585,7 @@ fn moe_test(gpu: &Gpu, g: &Gguf, rng: &mut Rng) -> Result<()> {
                     gpu.write_at(&w1, (i + 1) * w1p, p.w1);
                 }
                 let mut wf = vec![0f32; numel];
-                quant::dequant(ty, &raw, &mut wf);
+                quant::dequant(ty, &raw, &mut wf)?;
                 per_expert.push(wf);
             }
             pools.push((f, w0, w1));

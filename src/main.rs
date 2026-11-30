@@ -1,9 +1,7 @@
 mod cpu_moe;
 mod generate;
-mod gguf;
 mod gpu;
 mod inkling2;
-mod iq_grids;
 mod kernels;
 mod model;
 mod quant;
@@ -162,10 +160,10 @@ fn main() -> Result<()> {
     env_logger::init();
     enable_kernel_cache();
     let model_path = args.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into());
-    let gguf = gguf::Gguf::open(&model_path)?;
+    let gguf = model_loader::Gguf::open(&model_path)?;
     // Inkling-2 runs entirely on the CPU path with native quantized dots; creating a GPU
     // device here would fail on hosts without CUDA/wgpu before we ever reach the model.
-    if gguf.meta_str("general.architecture")? == "inkling2_loop" {
+    if gguf.architecture()? == "inkling2_loop" {
         let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
         let text = if args.raw {
             args.prompts[0].clone()

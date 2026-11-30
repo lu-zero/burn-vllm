@@ -52,12 +52,12 @@ impl Prof {
 }
 
 use crate::cpu_moe::{self, CpuDecodeJob, CpuExpertJob};
-use crate::gguf::{Gguf, TensorInfo, Value};
 use crate::gpu::{Buf, Gpu, QWeight};
 use crate::kernels::{MOE_DESC, MOE_MAXM};
 use crate::quant::{self, fmt};
 use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, RadixTree};
 use anyhow::{Context, Result, bail, ensure};
+use model_loader::{Gguf, TensorInfo, TensorSession, ValidationError, Value};
 use rayon::prelude::*;
 use std::sync::Arc;
 use std::time::Instant;
@@ -93,17 +93,14 @@ pub struct Config {
 
 impl Config {
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
-        let arch = g.meta_str("general.architecture")?;
+        g.require_model_file()?;
+        let arch = g.require_architecture(&["qwen35", "qwen35moe", "inkling2_loop"])?;
         let moe = arch == "qwen35moe";
         // Inkling-2 can be tabulated and its config parsed, but its forward pass is not
         // implemented yet. Parsing it here lets loaders fail later on a specific missing
         // tensor rather than rejecting the whole file up front.
         let inkling2 = arch == "inkling2_loop";
-        ensure!(
-            moe || arch == "qwen35" || inkling2,
-            "unsupported architecture {arch} (want qwen35, qwen35moe or inkling2_loop)"
-        );
-        let k = |s: &str| g.meta_u64(&format!("{arch}.{s}")).map(|v| v as usize);
+        let k = |s: &str| -> Result<usize> { Ok(g.meta_usize(&format!("{arch}.{s}"))?) };
         // Inkling-2 stores head counts as one entry per layer; all layers agree on them,
         // so the first entry is the scalar the rest of the config expects.
         let head_count = |s: &str| -> Result<usize> {
@@ -117,7 +114,7 @@ impl Config {
                 .with_context(|| format!("missing {arch}.{s}[0]"))?;
             Ok(v as usize)
         };
-        let vocab = g.tensor("token_embd.weight")?.dims[1] as usize;
+        let vocab = g.tensor_with_rank("token_embd.weight", 2)?.dims[1] as usize;
         let c = Self {
             n_layers: k("block_count")? - k("nextn_predict_layers").unwrap_or(0),
             hidden: k("embedding_length")?,
@@ -251,9 +248,9 @@ impl ExpertTensor {
     fn new(gpu: &Gpu, info: &TensorInfo, n_experts: usize, slots: usize) -> Self {
         // Codebook formats keep one shared codebook in w1 (indexed absolutely by the
         // kernels), so w1 is not slot-pooled.
-        let codebook = info.ty.codebook();
+        let codebook = quant::codebook(info.ty);
         let per_numel = (info.numel() as usize) / n_experts;
-        let f = info.ty.gpu_fmt();
+        let f = quant::gpu_fmt(info.ty);
         let w0_per = fmt::w0_words(f, per_numel);
         let w1_per = if matches!(f, fmt::Q8_0 | fmt::MXFP4) {
             fmt::w1_words(f, per_numel)
@@ -565,10 +562,9 @@ pub struct State {
     conv_snap: Vec<Option<Buf>>,
 }
 
-fn upload_weight(gpu: &Gpu, g: &Gguf, name: &str) -> Result<QWeight> {
-    let t = g.tensor(name)?;
-    ensure!(t.dims.len() == 2, "{name}: expected 2-D, got {:?}", t.dims);
-    let p = quant::repack(t.ty, g.bytes(t));
+fn upload_weight(gpu: &Gpu, session: &mut TensorSession<'_>, name: &str) -> Result<QWeight> {
+    let t = session.take_with_rank(name, 2)?;
+    let p = quant::repack(t.ty, session.gguf().bytes(t));
     Ok(QWeight {
         fmt: p.fmt,
         k: t.dims[0] as usize,
@@ -580,16 +576,18 @@ fn upload_weight(gpu: &Gpu, g: &Gguf, name: &str) -> Result<QWeight> {
 
 /// Concatenate multiple `[n_i, k]` weights vertically into a single `[sum(n_i), k]` `QWeight`
 /// when they share the same quant type, `k`, and scale-word alignment.
-fn try_upload_concat_weights(gpu: &Gpu, g: &Gguf, names: &[&str]) -> Result<Option<QWeight>> {
+fn try_upload_concat_weights(
+    gpu: &Gpu,
+    session: &mut TensorSession<'_>,
+    names: &[&str],
+) -> Result<Option<QWeight>> {
     let mut infos = Vec::with_capacity(names.len());
     for &name in names {
-        let t = g.tensor(name)?;
-        ensure!(t.dims.len() == 2, "{name}: expected 2-D, got {:?}", t.dims);
-        infos.push(t);
+        infos.push(session.take_with_rank(name, 2)?);
     }
     let ty = infos[0].ty;
     let k = infos[0].dims[0] as usize;
-    let f = ty.gpu_fmt();
+    let f = quant::gpu_fmt(ty);
     if infos.iter().any(|t| t.ty != ty || t.dims[0] as usize != k) {
         return Ok(None);
     }
@@ -609,7 +607,7 @@ fn try_upload_concat_weights(gpu: &Gpu, g: &Gguf, names: &[&str]) -> Result<Opti
     let mut total_n = 0usize;
     let has_per_block_w1 = matches!(f, fmt::Q8_0 | fmt::MXFP4);
     for t in infos {
-        let p = quant::repack(t.ty, g.bytes(t));
+        let p = quant::repack(t.ty, session.gguf().bytes(t));
         w0.extend_from_slice(&p.w0);
         if has_per_block_w1 {
             w1.extend_from_slice(&p.w1);
@@ -627,15 +625,12 @@ fn try_upload_concat_weights(gpu: &Gpu, g: &Gguf, names: &[&str]) -> Result<Opti
     }))
 }
 
-fn f32_tensor(g: &Gguf, name: &str) -> Result<Vec<f32>> {
-    let t = g.tensor(name)?;
-    let mut v = vec![0f32; t.numel() as usize];
-    quant::dequant(t.ty, g.bytes(t), &mut v);
-    Ok(v)
+fn f32_tensor(session: &mut TensorSession<'_>, name: &str) -> Result<Vec<f32>> {
+    Ok(session.take_f32(name)?)
 }
 
-fn upload_f32(gpu: &Gpu, g: &Gguf, name: &str) -> Result<Buf> {
-    Ok(gpu.upload_f32(&f32_tensor(g, name)?))
+fn upload_f32(gpu: &Gpu, session: &mut TensorSession<'_>, name: &str) -> Result<Buf> {
+    Ok(gpu.upload_f32(&f32_tensor(session, name)?))
 }
 
 impl Model {
@@ -711,6 +706,7 @@ impl Model {
         );
 
         let gpu_ref = &gpu;
+        let mut session = g.session();
         let mut layers = Vec::with_capacity(cfg.n_layers);
         let mut moes = Vec::new();
         let mut denses = Vec::new();
@@ -723,53 +719,75 @@ impl Model {
                         let qn = blk(i, "attn_q.weight");
                         let kn = blk(i, "attn_k.weight");
                         let vn = blk(i, "attn_v.weight");
-                        let proj = match try_upload_concat_weights(gpu_ref, g, &[&qn, &kn, &vn])? {
+                        let proj = match try_upload_concat_weights(
+                            gpu_ref,
+                            &mut session,
+                            &[&qn, &kn, &vn],
+                        )? {
                             Some(fused) => AttnProj::Fused(fused),
                             None => AttnProj::Split {
-                                q: upload_weight(gpu_ref, g, &qn)?,
-                                k: upload_weight(gpu_ref, g, &kn)?,
-                                v: upload_weight(gpu_ref, g, &vn)?,
+                                q: upload_weight(gpu_ref, &mut session, &qn)?,
+                                k: upload_weight(gpu_ref, &mut session, &kn)?,
+                                v: upload_weight(gpu_ref, &mut session, &vn)?,
                             },
                         };
                         Mixer::Attn(AttnW {
                             proj,
-                            o: upload_weight(gpu_ref, g, &blk(i, "attn_output.weight"))?,
-                            q_norm: upload_f32(gpu_ref, g, &blk(i, "attn_q_norm.weight"))?,
-                            k_norm: upload_f32(gpu_ref, g, &blk(i, "attn_k_norm.weight"))?,
+                            o: upload_weight(gpu_ref, &mut session, &blk(i, "attn_output.weight"))?,
+                            q_norm: upload_f32(
+                                gpu_ref,
+                                &mut session,
+                                &blk(i, "attn_q_norm.weight"),
+                            )?,
+                            k_norm: upload_f32(
+                                gpu_ref,
+                                &mut session,
+                                &blk(i, "attn_k_norm.weight"),
+                            )?,
                         })
                     } else {
                         let qkvn = blk(i, "attn_qkv.weight");
                         let zn = blk(i, "attn_gate.weight");
                         let an = blk(i, "ssm_alpha.weight");
                         let bn = blk(i, "ssm_beta.weight");
-                        let proj =
-                            match try_upload_concat_weights(gpu_ref, g, &[&qkvn, &zn, &an, &bn])? {
-                                Some(fused) => GdnProj::Fused(fused),
-                                None => GdnProj::Split {
-                                    qkv: upload_weight(gpu_ref, g, &qkvn)?,
-                                    z: upload_weight(gpu_ref, g, &zn)?,
-                                    alpha: upload_weight(gpu_ref, g, &an)?,
-                                    beta: upload_weight(gpu_ref, g, &bn)?,
-                                },
-                            };
+                        let proj = match try_upload_concat_weights(
+                            gpu_ref,
+                            &mut session,
+                            &[&qkvn, &zn, &an, &bn],
+                        )? {
+                            Some(fused) => GdnProj::Fused(fused),
+                            None => GdnProj::Split {
+                                qkv: upload_weight(gpu_ref, &mut session, &qkvn)?,
+                                z: upload_weight(gpu_ref, &mut session, &zn)?,
+                                alpha: upload_weight(gpu_ref, &mut session, &an)?,
+                                beta: upload_weight(gpu_ref, &mut session, &bn)?,
+                            },
+                        };
                         Mixer::Gdn(GdnW {
                             proj,
-                            out: upload_weight(gpu_ref, g, &blk(i, "ssm_out.weight"))?,
-                            conv_w: upload_f32(gpu_ref, g, &blk(i, "ssm_conv1d.weight"))?,
-                            ssm_a: upload_f32(gpu_ref, g, &blk(i, "ssm_a"))?,
-                            dt_bias: upload_f32(gpu_ref, g, &blk(i, "ssm_dt.bias"))?,
-                            norm: upload_f32(gpu_ref, g, &blk(i, "ssm_norm.weight"))?,
+                            out: upload_weight(gpu_ref, &mut session, &blk(i, "ssm_out.weight"))?,
+                            conv_w: upload_f32(
+                                gpu_ref,
+                                &mut session,
+                                &blk(i, "ssm_conv1d.weight"),
+                            )?,
+                            ssm_a: upload_f32(gpu_ref, &mut session, &blk(i, "ssm_a"))?,
+                            dt_bias: upload_f32(gpu_ref, &mut session, &blk(i, "ssm_dt.bias"))?,
+                            norm: upload_f32(gpu_ref, &mut session, &blk(i, "ssm_norm.weight"))?,
                         })
                     };
                     if cfg.n_experts == 0 {
                         denses.push(DenseW {
-                            gate: upload_weight(gpu_ref, g, &blk(i, "ffn_gate.weight"))?,
-                            up: upload_weight(gpu_ref, g, &blk(i, "ffn_up.weight"))?,
-                            down: upload_weight(gpu_ref, g, &blk(i, "ffn_down.weight"))?,
+                            gate: upload_weight(gpu_ref, &mut session, &blk(i, "ffn_gate.weight"))?,
+                            up: upload_weight(gpu_ref, &mut session, &blk(i, "ffn_up.weight"))?,
+                            down: upload_weight(gpu_ref, &mut session, &blk(i, "ffn_down.weight"))?,
                         });
                     } else {
-                        let mut router = f32_tensor(g, &blk(i, "ffn_gate_inp.weight"))?;
-                        router.extend(f32_tensor(g, &blk(i, "ffn_gate_inp_shexp.weight"))?);
+                        let mut router = f32_tensor(&mut session, &blk(i, "ffn_gate_inp.weight"))?;
+                        router.extend(f32_tensor(
+                            &mut session,
+                            &blk(i, "ffn_gate_inp_shexp.weight"),
+                        )?);
                         ensure!(
                             router.len() == (cfg.n_experts + 1) * cfg.hidden,
                             "router shape"
@@ -781,13 +799,18 @@ impl Model {
                             w0: gpu_ref.upload_u32(bytemuck::cast_slice(&router)),
                             w1: gpu_ref.upload_u32(&[0]),
                         };
-                        let gate_t = g.tensor(&blk(i, "ffn_gate_exps.weight"))?;
-                        let up_t = g.tensor(&blk(i, "ffn_up_exps.weight"))?;
-                        let down_t = g.tensor(&blk(i, "ffn_down_exps.weight"))?;
-                        ensure!(
-                            gate_t.ty == up_t.ty,
-                            "layer {i}: gate/up expert types differ"
-                        );
+                        let gate_t = session.take_with_rank(&blk(i, "ffn_gate_exps.weight"), 3)?;
+                        let up_name = blk(i, "ffn_up_exps.weight");
+                        let up_t = session.take_with_rank(&up_name, 3)?;
+                        let down_t = session.take_with_rank(&blk(i, "ffn_down_exps.weight"), 3)?;
+                        if gate_t.ty != up_t.ty {
+                            return Err(ValidationError::DtypeMismatch {
+                                name: up_name,
+                                expected: vec![gate_t.ty],
+                                actual: up_t.ty,
+                            }
+                            .into());
+                        }
                         let ne = cfg.n_experts;
                         let sl = if is_mtp { 0 } else { slots };
                         let experts = ExpertStore {
@@ -802,25 +825,53 @@ impl Model {
                         };
                         moes.push(MoeW {
                             router,
-                            gate_sh: upload_weight(gpu_ref, g, &blk(i, "ffn_gate_shexp.weight"))?,
-                            up_sh: upload_weight(gpu_ref, g, &blk(i, "ffn_up_shexp.weight"))?,
-                            down_sh: upload_weight(gpu_ref, g, &blk(i, "ffn_down_shexp.weight"))?,
+                            gate_sh: upload_weight(
+                                gpu_ref,
+                                &mut session,
+                                &blk(i, "ffn_gate_shexp.weight"),
+                            )?,
+                            up_sh: upload_weight(
+                                gpu_ref,
+                                &mut session,
+                                &blk(i, "ffn_up_shexp.weight"),
+                            )?,
+                            down_sh: upload_weight(
+                                gpu_ref,
+                                &mut session,
+                                &blk(i, "ffn_down_shexp.weight"),
+                            )?,
                             experts,
                         });
                     }
                     layers.push(Layer {
-                        attn_norm: upload_f32(gpu_ref, g, &blk(i, "attn_norm.weight"))?,
-                        post_norm: upload_f32(gpu_ref, g, &blk(i, "post_attention_norm.weight"))?,
+                        attn_norm: upload_f32(gpu_ref, &mut session, &blk(i, "attn_norm.weight"))?,
+                        post_norm: upload_f32(
+                            gpu_ref,
+                            &mut session,
+                            &blk(i, "post_attention_norm.weight"),
+                        )?,
                         mixer,
                     });
                     if is_mtp {
                         mtp = Some(MtpW {
-                            eh_proj: upload_weight(gpu_ref, g, &blk(i, "nextn.eh_proj.weight"))?,
-                            enorm: upload_f32(gpu_ref, g, &blk(i, "nextn.enorm.weight"))?,
-                            hnorm: upload_f32(gpu_ref, g, &blk(i, "nextn.hnorm.weight"))?,
+                            eh_proj: upload_weight(
+                                gpu_ref,
+                                &mut session,
+                                &blk(i, "nextn.eh_proj.weight"),
+                            )?,
+                            enorm: upload_f32(
+                                gpu_ref,
+                                &mut session,
+                                &blk(i, "nextn.enorm.weight"),
+                            )?,
+                            hnorm: upload_f32(
+                                gpu_ref,
+                                &mut session,
+                                &blk(i, "nextn.hnorm.weight"),
+                            )?,
                             head_norm: upload_f32(
                                 gpu_ref,
-                                g,
+                                &mut session,
                                 &blk(i, "nextn.shared_head_norm.weight"),
                             )?,
                         });
@@ -830,7 +881,7 @@ impl Model {
             })?;
         // Smaller dense Qwen3.5 checkpoints tie the LM head to the embedding table and
         // omit `output.weight`. Fall back to the embedding tensor in that case.
-        let head_name = if g.tensors.contains_key("output.weight") {
+        let head_name = if g.contains_tensor("output.weight") {
             "output.weight"
         } else {
             "token_embd.weight"
@@ -839,11 +890,12 @@ impl Model {
             gpu.client
                 .memory_persistent_allocation((), |_| -> Result<_> {
                     Ok((
-                        upload_f32(gpu_ref, g, "output_norm.weight")?,
-                        upload_weight(gpu_ref, g, head_name)?,
+                        upload_f32(gpu_ref, &mut session, "output_norm.weight")?,
+                        upload_weight(gpu_ref, &mut session, head_name)?,
                     ))
                 })?;
-        let embd = g.tensor("token_embd.weight")?.clone();
+        let embd = session.take_with_rank("token_embd.weight", 2)?.clone();
+        session.finish()?;
         let mut attn_idx = Vec::with_capacity(cfg.n_layers + cfg.n_mtp);
         let mut next_ai = 0usize;
         for i in 0..cfg.n_layers + cfg.n_mtp {
@@ -1080,12 +1132,17 @@ impl Model {
 
     fn embed(&self, tokens: &[u32]) -> Vec<f32> {
         let h = self.cfg.hidden;
-        let row_bytes = self.embd.ty.row_bytes(h);
+        let row_bytes = self
+            .embd
+            .ty
+            .row_bytes(h)
+            .expect("validated embedding row width");
         let all = self.gguf.bytes(&self.embd);
         let mut x = vec![0f32; tokens.len() * h];
         for (i, &t) in tokens.iter().enumerate() {
             let src = &all[t as usize * row_bytes..(t as usize + 1) * row_bytes];
-            quant::dequant(self.embd.ty, src, &mut x[i * h..(i + 1) * h]);
+            quant::dequant(self.embd.ty, src, &mut x[i * h..(i + 1) * h])
+                .expect("validated embedding row");
         }
         x
     }

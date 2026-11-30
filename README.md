@@ -49,8 +49,8 @@ message and stream deltas) and the answer in `content`; the `<think>` tags are n
 
 | File | Contents |
 |---|---|
-| `src/gguf.rs` | mmap GGUF reader |
-| `src/quant.rs` | ggml block formats: CPU dequant + repack into 4-byte-aligned GPU layouts |
+| `crates/burn-vllm-loader` | backend-neutral mmap GGUF (v2/v3) reader, GGML block layouts, f32 dequantizer, strict error & session validation |
+| `src/quant.rs` | CubeCL GPU repacking into 4-byte-aligned kernel layouts (re-exporting `GgmlType` and dequant from `burn-vllm-loader`) |
 | `src/kernels.rs` | CubeCL kernels: quantized matmul / dequant, RMSNorm, GDN conv + recurrence, RoPE + gated attention, MoE routing / grouped experts / combine |
 | `src/gpu.rs` | buffers, launch wrappers, dequant + burn tiled GEMM for prefill |
 | `src/model.rs` | Qwen3.5 MoE weights, expert residency, forward pass |

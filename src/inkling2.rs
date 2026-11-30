@@ -5,104 +5,170 @@
 //! NEON on aarch64), so decode measurements are meaningful without the CubeCL CPU backend.
 
 use crate::cpu_moe::{QuantX, dot_q8};
-use crate::gguf::{Gguf, TensorInfo};
-use crate::quant::GgmlType;
 use anyhow::{Result, ensure};
-
-/// Tensor dimensions in gguf order (`dims[0]` is the contiguous dimension).
-fn dims<'a>(g: &'a Gguf, name: &str, want: &[u64]) -> Result<&'a TensorInfo> {
-    let t = g.tensor(name)?;
-    ensure!(
-        t.dims.as_slice() == want,
-        "{name}: dims {:?}, expected {want:?}",
-        t.dims
-    );
-    Ok(t)
-}
+use model_loader::{GgmlType, Gguf, TensorInfo};
 
 /// Validate the global and per-layer tensor inventory of an Inkling-2 checkpoint.
 pub fn validate(g: &Gguf) -> Result<()> {
-    ensure!(
-        g.meta_str("general.architecture")? == "inkling2_loop",
-        "not an inkling2_loop GGUF"
-    );
-    let n_layers = g.meta_u64("inkling2_loop.block_count")? as usize;
-    let hidden = g.meta_u64("inkling2_loop.embedding_length")? as usize as u64;
-    let vocab = g.meta_u64("inkling2_loop.vocab_size")? as usize as u64;
-    let n_experts = g.meta_u64("inkling2_loop.expert_count")? as usize as u64;
+    g.require_model_file()?;
+    g.require_architecture(&["inkling2_loop"])?;
+    let cfg = Config::from_gguf(g)?;
+    let mut session = g.session();
 
-    dims(g, "token_embd.weight", &[hidden, vocab])?;
-    dims(g, "output.weight", &[hidden, vocab])?;
-    dims(g, "output_norm.weight", &[hidden])?;
+    let hidden = cfg.hidden as u64;
+    let vocab = cfg.vocab as u64;
+    let n_experts = cfg.n_experts as u64;
+    let q_dim = (cfg.n_head * cfg.head_dim) as u64;
+    let kv_dim = (cfg.n_head_kv * cfg.head_dim) as u64;
+    let rel_dim = (cfg.n_head * cfg.rel_len) as u64;
+    let conv = cfg.conv as u64;
+    let ff_exp = cfg.ff_exp as u64;
+    let conv_proj_dim = (cfg.n_head_kv * cfg.conv) as u64;
 
-    for i in 0..n_layers {
+    session.take_with_shape("token_embd.weight", &[hidden, vocab])?;
+    session.take_expect("token_embd_norm.weight", &[hidden], &[GgmlType::F32])?;
+    session.take_with_shape("output.weight", &[hidden, vocab])?;
+    session.take_expect("output_norm.weight", &[hidden], &[GgmlType::F32])?;
+    session.take_expect("output_res_query.weight", &[hidden], &[GgmlType::F32])?;
+
+    for i in 0..cfg.n_layers {
         let b = format!("blk.{i}.");
-        let has = |s: &str| g.tensors.contains_key(&format!("{b}{s}"));
-        dims(g, &format!("{b}attn_q.weight"), &[hidden, 3072])?;
-        dims(g, &format!("{b}attn_gate.weight"), &[hidden, 3072])?;
-        dims(g, &format!("{b}attn_k.weight"), &[hidden, 1024])?;
-        dims(g, &format!("{b}attn_v.weight"), &[hidden, 1024])?;
-        dims(g, &format!("{b}attn_output.weight"), &[3072, hidden])?;
-        dims(g, &format!("{b}attn_rel.weight"), &[hidden, 384])?;
-        dims(g, &format!("{b}attn_rel_bias.weight"), &[16, 1024])?;
-        dims(g, &format!("{b}attn_rel_clip.weight"), &[16, 24])?;
-        dims(g, &format!("{b}attn_sink_proj.weight"), &[hidden, 24])?;
-        dims(g, &format!("{b}attn_q_clip.weight"), &[128, 24])?;
-        dims(g, &format!("{b}attn_k_conv.weight"), &[4, 1024])?;
-        dims(g, &format!("{b}attn_v_conv.weight"), &[4, 1024])?;
-        dims(g, &format!("{b}attn_post_conv.weight"), &[4, hidden])?;
-        dims(g, &format!("{b}ffn_post_conv.weight"), &[4, hidden])?;
-        dims(g, &format!("{b}ffn_gate_inp.weight"), &[hidden, n_experts])?;
-        dims(g, &format!("{b}exp_probs_b.bias"), &[n_experts])?;
-        let gu = g.tensor(&format!("{b}ffn_gate_up_exps.weight"))?;
-        ensure!(
-            gu.dims.as_slice() == [hidden, 2 * 1152, n_experts],
-            "{b}ffn_gate_up_exps.weight: unexpected dims {:?}",
-            gu.dims
-        );
-        let down = g.tensor(&format!("{b}ffn_down_exps.weight"))?;
-        ensure!(
-            down.dims.as_slice() == [1152, hidden, n_experts],
-            "{b}ffn_down_exps.weight: unexpected dims {:?}",
-            down.dims
-        );
-        if i == 0 {
-            ensure!(
-                !has("attn_res_query.weight"),
-                "blk.0: unexpected attention residual query"
-            );
-        } else if i % 6 == 5 {
-            dims(g, &format!("{b}attn_res_query.weight"), &[hidden, 3])?;
-        } else {
-            dims(g, &format!("{b}attn_res_query.weight"), &[hidden])?;
+        session.take_with_shape(&format!("{b}attn_q.weight"), &[hidden, q_dim])?;
+        session.take_with_shape(&format!("{b}attn_gate.weight"), &[hidden, q_dim])?;
+        session.take_with_shape(&format!("{b}attn_k.weight"), &[hidden, kv_dim])?;
+        session.take_with_shape(&format!("{b}attn_v.weight"), &[hidden, kv_dim])?;
+        session.take_with_shape(&format!("{b}attn_output.weight"), &[q_dim, hidden])?;
+        session.take_with_shape(&format!("{b}attn_rel.weight"), &[hidden, rel_dim])?;
+        session.take_expect(
+            &format!("{b}attn_rel_bias.weight"),
+            &[cfg.rel_len as u64, cfg.rel_extent as u64],
+            &[GgmlType::F32],
+        )?;
+        session.take_expect(
+            &format!("{b}attn_rel_clip.weight"),
+            &[cfg.rel_len as u64, cfg.n_head as u64],
+            &[GgmlType::F32],
+        )?;
+        session.take_with_shape(
+            &format!("{b}attn_sink_proj.weight"),
+            &[hidden, cfg.n_head as u64],
+        )?;
+        session.take_expect(
+            &format!("{b}attn_q_clip.weight"),
+            &[cfg.head_dim as u64, cfg.n_head as u64],
+            &[GgmlType::F32],
+        )?;
+        session.take_expect(
+            &format!("{b}attn_k_conv.weight"),
+            &[conv, kv_dim],
+            &[GgmlType::F32],
+        )?;
+        session.take_expect(
+            &format!("{b}attn_v_conv.weight"),
+            &[conv, kv_dim],
+            &[GgmlType::F32],
+        )?;
+        session.take_expect(
+            &format!("{b}attn_post_conv.weight"),
+            &[conv, hidden],
+            &[GgmlType::F32],
+        )?;
+        session.take_expect(
+            &format!("{b}ffn_post_conv.weight"),
+            &[conv, hidden],
+            &[GgmlType::F32],
+        )?;
+        session.take_with_shape(&format!("{b}ffn_gate_inp.weight"), &[hidden, n_experts])?;
+        session.take_expect(
+            &format!("{b}exp_probs_b.bias"),
+            &[n_experts],
+            &[GgmlType::F32],
+        )?;
+        session.take_expect(&format!("{b}ffn_norm.weight"), &[hidden], &[GgmlType::F32])?;
+        session.take_with_shape(
+            &format!("{b}ffn_gate_up_exps.weight"),
+            &[hidden, 2 * ff_exp, n_experts],
+        )?;
+        session.take_with_shape(
+            &format!("{b}ffn_down_exps.weight"),
+            &[ff_exp, hidden, n_experts],
+        )?;
+        for scale_name in [
+            format!("{b}ffn_gate_up_exps.scale"),
+            format!("{b}ffn_down_exps.scale"),
+        ] {
+            if let Some(t) = session.take_optional(&scale_name) {
+                t.check_shape(&[n_experts])?;
+                t.check_dtype(GgmlType::F32)?;
+            }
         }
-        dims(g, &format!("{b}ffn_res_query.weight"), &[hidden])?;
-        if (6..18).contains(&i) {
-            for stream in ["q", "k", "v", "ffn"] {
-                dims(
-                    g,
-                    &format!("{b}loop_{stream}_ctrl_down.weight"),
-                    &[4608, 64],
-                )?;
-                dims(
-                    g,
-                    &format!("{b}loop_{stream}_ctrl_forget.weight"),
-                    &[64, hidden],
-                )?;
-                dims(
-                    g,
-                    &format!("{b}loop_{stream}_ctrl_gain.weight"),
-                    &[64, hidden],
+        if cfg.is_swa(i) {
+            session.take_expect(&format!("{b}attn_norm.weight"), &[hidden], &[GgmlType::F32])?;
+        } else {
+            for stream in ["q", "k", "v"] {
+                session.take_expect(
+                    &format!("{b}attn_{stream}_inp_norm.weight"),
+                    &[hidden],
+                    &[GgmlType::F32],
                 )?;
             }
-            dims(g, &format!("{b}loop_msg_query.weight"), &[hidden, 4])?;
+            session.take_with_shape(
+                &format!("{b}attn_k_conv_proj.weight"),
+                &[hidden, conv_proj_dim],
+            )?;
+            session.take_with_shape(
+                &format!("{b}attn_v_conv_proj.weight"),
+                &[hidden, conv_proj_dim],
+            )?;
+        }
+        if i == 0 {
+            session.forbid(&format!("{b}attn_res_query.weight"))?;
+        } else if i % cfg.block == cfg.block - 1 {
+            session.take_expect(
+                &format!("{b}attn_res_query.weight"),
+                &[hidden, 3],
+                &[GgmlType::F32],
+            )?;
         } else {
-            ensure!(
-                !has("loop_msg_query.weight"),
-                "{b}: unexpected loop controllers"
-            );
+            session.take_expect(
+                &format!("{b}attn_res_query.weight"),
+                &[hidden],
+                &[GgmlType::F32],
+            )?;
+        }
+        session.take_expect(
+            &format!("{b}ffn_res_query.weight"),
+            &[hidden],
+            &[GgmlType::F32],
+        )?;
+        if (cfg.loop_start..cfg.loop_end).contains(&i) {
+            for stream in ["q", "k", "v", "ffn"] {
+                session.take_expect(
+                    &format!("{b}loop_{stream}_ctrl_down.weight"),
+                    &[2 * hidden, cfg.gate_rank as u64],
+                    &[GgmlType::F32],
+                )?;
+                session.take_expect(
+                    &format!("{b}loop_{stream}_ctrl_forget.weight"),
+                    &[cfg.gate_rank as u64, hidden],
+                    &[GgmlType::F32],
+                )?;
+                session.take_expect(
+                    &format!("{b}loop_{stream}_ctrl_gain.weight"),
+                    &[cfg.gate_rank as u64, hidden],
+                    &[GgmlType::F32],
+                )?;
+            }
+            session.take_expect(
+                &format!("{b}loop_msg_query.weight"),
+                &[hidden, 4],
+                &[GgmlType::F32],
+            )?;
+        } else {
+            session.forbid(&format!("{b}loop_msg_query.weight"))?;
         }
     }
+    session.finish()?;
     Ok(())
 }
 
@@ -353,7 +419,7 @@ fn matvec_gguf(ty: GgmlType, raw: &[u8], rows: usize, cols: usize, x: &[f32]) ->
         let w: &[f32] = bytemuck::cast_slice(&raw[..rows * cols * 4]);
         return matvec_f32(w, rows, cols, x);
     }
-    let rb = ty.row_bytes(cols);
+    let rb = ty.row_bytes(cols).expect("validated matrix row width");
     if std::env::var_os("INKLING2_Q8_DOT").is_some() {
         // Faster but less accurate: per-32 Q8 activations. llama.cpp uses per-256 Q8_K
         // activations, so this shifts top logits enough to change greedy tokens.
@@ -370,7 +436,8 @@ fn matvec_gguf(ty: GgmlType, raw: &[u8], rows: usize, cols: usize, x: &[f32]) ->
         .map_init(
             || vec![0.0f32; cols], // one scratch buffer per worker, not per row
             |w, r| {
-                crate::quant::dequant(ty, &raw[r * rb..(r + 1) * rb], w);
+                crate::quant::dequant(ty, &raw[r * rb..(r + 1) * rb], w)
+                    .expect("validated matrix row");
                 w.iter().zip(x).map(|(a, b)| a * b).sum()
             },
         )
@@ -442,7 +509,7 @@ impl<'a> Model<'a> {
         // ggml weights are stored [input, output]; mul_mat reads rows of `dims[0]` inputs.
         let cols = t.dims[0] as usize;
         let rows = t.dims[1] as usize;
-        let rb = t.ty.row_bytes(cols);
+        let rb = t.ty.row_bytes(cols)?;
         ensure!(
             raw.len() >= rows * rb,
             "{name}: {} bytes for {rows} rows of {rb} bytes ({:?})",
@@ -479,7 +546,7 @@ impl<'a> Model<'a> {
         let (t, raw) = self.tensor(name)?;
         let cols = t.dims[0] as usize;
         let rows = t.dims[1] as usize;
-        let rb = t.ty.row_bytes(cols);
+        let rb = t.ty.row_bytes(cols)?;
         ensure!(
             raw.len() >= (e + 1) * rows * rb,
             "{name}: expert {e} out of bounds ({} bytes, need {})",
@@ -801,13 +868,13 @@ impl<'a> Model<'a> {
     fn embedding(&self, token: u32) -> Result<Vec<f32>> {
         let (t, raw) = self.tensor("token_embd.weight")?;
         let cols = t.dims[0] as usize;
-        let rb = t.ty.row_bytes(cols);
+        let rb = t.ty.row_bytes(cols)?;
         let mut out = vec![0.0f32; cols];
         crate::quant::dequant(
             t.ty,
             &raw[token as usize * rb..(token as usize + 1) * rb],
             &mut out,
-        );
+        )?;
         Ok(out)
     }
 
