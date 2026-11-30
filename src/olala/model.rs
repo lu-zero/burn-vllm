@@ -252,7 +252,7 @@ fn matvec2_reuse(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Result<Vec<f32>> {
     if util::fused_enabled() && util::fused_supported(t.ty) {
         return Ok((0..rows)
             .into_par_iter()
-            .with_min_len(8)
+            .with_min_len(crate::olala::util::rayon_min_len())
             .map(|r| util::dot_row(t.ty, &raw[r * rb..(r + 1) * rb], x))
             .collect());
     }
