@@ -12,10 +12,11 @@
 //! order. Set `OLALA_NO_FUSED_DOTS=1` for A/B against the old path. All other
 //! types keep the old path.
 //!
-//! `OLALA_FAST_DOTS=1` is a strictly opt-in AArch64/NEON kernel for the fused
-//! path: one four-wide f32 accumulator over K with a horizontal sum at the end.
-//! It changes the reduction order (so it is **not** bit-identical to the
-//! reference), and is off by default. Q6_K keeps the exact scalar kernel.
+//! The default AArch64 fused path uses one four-wide f32 accumulator over K
+//! with a horizontal sum at the end. It changes the reduction order (so it is
+//! **not** bit-identical to the reference) but passes all BF16 oracle gates.
+//! `OLALA_NO_FAST_DOTS=1` restores the bit-exact scalar path for A/B.
+//! Q6_K keeps the exact scalar kernel.
 
 // Public helpers for the P2 mixer/MoE lanes; the P1 binary itself only validates.
 #![allow(dead_code)]
@@ -129,12 +130,16 @@ pub fn fused_dot(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     acc
 }
 
-/// Strictly opt-in four-wide NEON accumulation. Off unless `OLALA_FAST_DOTS=1`;
-/// the default exact scalar path above is untouched.
+/// Four-wide NEON accumulation, ON by default on aarch64 because it passes every
+/// oracle gate while being ~1.3x faster. `OLALA_NO_FAST_DOTS=1` (or
+/// `OLALA_FAST_DOTS=0`) restores the bit-exact scalar fused path for A/B.
 static FAST_DOTS: OnceLock<bool> = OnceLock::new();
 
 pub fn fast_enabled() -> bool {
-    *FAST_DOTS.get_or_init(|| std::env::var("OLALA_FAST_DOTS").as_deref() == Ok("1"))
+    *FAST_DOTS.get_or_init(|| {
+        std::env::var("OLALA_FAST_DOTS").as_deref() != Ok("0")
+            && std::env::var_os("OLALA_NO_FAST_DOTS").is_none()
+    })
 }
 
 /// `OLALA_Q8_DOTS` is an independent accuracy experiment with known reference
