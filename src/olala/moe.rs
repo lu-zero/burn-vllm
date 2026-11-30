@@ -86,6 +86,37 @@ trait MoeWeights {
     fn latent_up(&self, routed: &[f32]) -> Result<Vec<f32>>;
     /// Up_shexp -> ReLU² -> down_shexp, unweighted.
     fn shared(&self, x: &[f32]) -> Result<Vec<f32>>;
+
+    /// Batch the three projections that read `x` into one dispatch:
+    /// `(latent_down, router_logits, up_shexp_pre_relu)`. `None` means the
+    /// implementation has no batched path and callers use the trait methods.
+    fn batched_pre(&self, _x: &[f32]) -> Result<Option<(Vec<f32>, Vec<f32>, Vec<f32>)>> {
+        Ok(None)
+    }
+
+    /// Batch the selected experts' up projections (they share `latent`).
+    fn batched_up_experts(
+        &self,
+        _experts: &[usize],
+        _latent: &[f32],
+    ) -> Result<Option<Vec<Vec<f32>>>> {
+        Ok(None)
+    }
+
+    /// Batch the selected experts' down projections; `hiddens[ei]` is expert
+    /// `experts[ei]`'s ReLU² input.
+    fn batched_down_experts(
+        &self,
+        _experts: &[usize],
+        _hiddens: &[Vec<f32>],
+    ) -> Result<Option<Vec<Vec<f32>>>> {
+        Ok(None)
+    }
+
+    /// `ffn_down_shexp` applied to the already-ReLU²'d shared-expert hidden.
+    fn shared_down(&self, _hidden: &[f32]) -> Result<Option<Vec<f32>>> {
+        Ok(None)
+    }
 }
 
 fn moe_core<W: MoeWeights>(w: &W, bias: &[f32], x: &[f32], cfg: &OlalaConfig) -> Result<Vec<f32>> {
@@ -100,6 +131,79 @@ fn moe_core<W: MoeWeights>(w: &W, bias: &[f32], x: &[f32], cfg: &OlalaConfig) ->
         "olala: exp_probs_b has {} entries, want {n_exp}",
         bias.len()
     );
+
+    // Batched path: latent_down + router_logits + up_shexp share `x`, and the
+    // selected experts' up/down projections can each share one dispatch. The
+    // accumulation into `routed` stays in selection order.
+    if let Some((latent, logits, shexp_up)) = w.batched_pre(x)? {
+        let scores: Vec<f32> = logits
+            .iter()
+            .zip(bias)
+            .map(|(&l, &b)| sigmoid(l) + b)
+            .collect();
+        let sel = select_topk(&scores, k);
+        let weights = moe_weights(&logits, &sel, cfg.moe_w_scale);
+        let ups = w.batched_up_experts(&sel, &latent)?;
+        let hiddens: Vec<Vec<f32>> = match ups {
+            Some(ups) => {
+                ensure!(ups.len() == sel.len(), "olala: batched up count mismatch");
+                ups.into_iter().map(|up| relu_sqr_vec(&up)).collect()
+            }
+            None => sel
+                .iter()
+                .map(|&e| Ok(relu_sqr_vec(&w.up_expert(e, &latent)?)))
+                .collect::<Result<Vec<_>>>()?,
+        };
+        let downs = w.batched_down_experts(&sel, &hiddens)?;
+        let mut routed: Option<Vec<f32>> = None;
+        for (slot, (&expert, &weight)) in sel.iter().zip(&weights).enumerate() {
+            let down = match &downs {
+                Some(downs) => {
+                    ensure!(
+                        downs.len() == sel.len(),
+                        "olala: batched down count mismatch"
+                    );
+                    downs[slot].clone()
+                }
+                None => w.down_expert(expert, &hiddens[slot])?,
+            };
+            ensure!(
+                down.len() == cfg.moe_latent,
+                "olala: expert {expert} down has {} rows, want {}",
+                down.len(),
+                cfg.moe_latent
+            );
+            match &mut routed {
+                None => routed = Some(down.iter().map(|&v| v * weight).collect()),
+                Some(acc) => {
+                    for (a, &v) in acc.iter_mut().zip(&down) {
+                        *a += v * weight;
+                    }
+                }
+            }
+        }
+        let routed_lat = routed.expect("olala: empty expert selection");
+        let routed = w.latent_up(&routed_lat)?;
+        let shared = match w.shared_down(&relu_sqr_vec(&shexp_up))? {
+            Some(shared) => shared,
+            // Non-production implementations without `shared_down` recompute
+            // the shared expert from `x`; the result is identical.
+            None => w.shared(x)?,
+        };
+        ensure!(
+            routed.len() == cfg.hidden,
+            "olala: routed has {} entries, want {}",
+            routed.len(),
+            cfg.hidden
+        );
+        ensure!(
+            shared.len() == cfg.hidden,
+            "olala: shared has {} entries, want {}",
+            shared.len(),
+            cfg.hidden
+        );
+        return Ok(routed.iter().zip(&shared).map(|(&a, &b)| a + b).collect());
+    }
 
     let latent = w.latent_down(x)?;
     let logits = w.router_logits(x)?;
@@ -214,6 +318,52 @@ impl MoeWeights for GgufMoe<'_> {
         let up = util::matvec2(self.g, &self.name("ffn_up_shexp.weight"), x)?;
         let hidden = relu_sqr_vec(&up);
         util::matvec2(self.g, &self.name("ffn_down_shexp.weight"), &hidden)
+    }
+
+    fn batched_pre(&self, x: &[f32]) -> Result<Option<(Vec<f32>, Vec<f32>, Vec<f32>)>> {
+        let outs = util::matvec2_many(
+            self.g,
+            &[
+                &self.name("ffn_latent_down.weight"),
+                &self.name("ffn_gate_inp.weight"),
+                &self.name("ffn_up_shexp.weight"),
+            ],
+            x,
+        )?;
+        let mut outs = match outs {
+            Some(outs) => outs,
+            None => return Ok(None),
+        };
+        let shexp_up = outs.pop().expect("olala: missing up_shexp");
+        let logits = outs.pop().expect("olala: missing router");
+        let latent = outs.pop().expect("olala: missing latent_down");
+        Ok(Some((latent, logits, shexp_up)))
+    }
+
+    fn batched_up_experts(
+        &self,
+        experts: &[usize],
+        latent: &[f32],
+    ) -> Result<Option<Vec<Vec<f32>>>> {
+        let xs: Vec<&[f32]> = experts.iter().map(|_| &latent[..]).collect();
+        util::matvec3_many(self.g, &self.name("ffn_up_exps.weight"), experts, &xs)
+    }
+
+    fn batched_down_experts(
+        &self,
+        experts: &[usize],
+        hiddens: &[Vec<f32>],
+    ) -> Result<Option<Vec<Vec<f32>>>> {
+        let xs: Vec<&[f32]> = hiddens.iter().map(Vec::as_slice).collect();
+        util::matvec3_many(self.g, &self.name("ffn_down_exps.weight"), experts, &xs)
+    }
+
+    fn shared_down(&self, hidden: &[f32]) -> Result<Option<Vec<f32>>> {
+        Ok(Some(util::matvec2(
+            self.g,
+            &self.name("ffn_down_shexp.weight"),
+            hidden,
+        )?))
     }
 }
 

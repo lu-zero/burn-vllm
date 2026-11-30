@@ -17,7 +17,7 @@ use crate::{
     gguf::Gguf,
     olala::{
         OlalaConfig,
-        util::{f32_vec, matvec2},
+        util::{f32_vec, matvec2, matvec2_many},
     },
 };
 use anyhow::{Result, ensure};
@@ -223,15 +223,37 @@ pub fn tpa_forward(
     let p = format!("blk.{layer}.");
     // Nine projections; order matches the fork's `wlist` (wq, wa_k/v, wb_k/v,
     // shift_k/v, lambda, gate). The output projection is applied at the end.
-    let q = matvec2(g, &format!("{p}attn_q.weight"), x)?; // h*dh
-    let ak = matvec2(g, &format!("{p}attn_wa_k.weight"), x)?; // hn*rank
-    let av = matvec2(g, &format!("{p}attn_wa_v.weight"), x)?; // hn*rank
-    let bk = matvec2(g, &format!("{p}attn_wb_k.weight"), x)?; // rank*dh
-    let bv = matvec2(g, &format!("{p}attn_wb_v.weight"), x)?; // rank*dh
-    let sk = matvec2(g, &format!("{p}attn_shift_k.weight"), x)?; // hn
-    let sv = matvec2(g, &format!("{p}attn_shift_v.weight"), x)?; // hn
-    let el = matvec2(g, &format!("{p}attn_lambda.weight"), x)?; // hn
-    let gt = matvec2(g, &format!("{p}attn_gate.weight"), x)?; // hs*dh
+    // All nine read the same `x`, so they share one Rayon dispatch.
+    let names = [
+        "attn_q.weight",       // h*dh
+        "attn_wa_k.weight",    // hn*rank
+        "attn_wa_v.weight",    // hn*rank
+        "attn_wb_k.weight",    // rank*dh
+        "attn_wb_v.weight",    // rank*dh
+        "attn_shift_k.weight", // hn
+        "attn_shift_v.weight", // hn
+        "attn_lambda.weight",  // hn
+        "attn_gate.weight",    // hs*dh
+    ];
+    let names: Vec<String> = names.iter().map(|suffix| format!("{p}{suffix}")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut proj_iter = match matvec2_many(g, &name_refs, x)? {
+        Some(outs) => outs.into_iter(),
+        None => name_refs
+            .iter()
+            .map(|n| matvec2(g, n, x))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter(),
+    };
+    let q = proj_iter.next().expect("olala: missing attn_q"); // h*dh
+    let ak = proj_iter.next().expect("olala: missing attn_wa_k"); // hn*rank
+    let av = proj_iter.next().expect("olala: missing attn_wa_v"); // hn*rank
+    let bk = proj_iter.next().expect("olala: missing attn_wb_k"); // rank*dh
+    let bv = proj_iter.next().expect("olala: missing attn_wb_v"); // rank*dh
+    let sk = proj_iter.next().expect("olala: missing attn_shift_k"); // hn
+    let sv = proj_iter.next().expect("olala: missing attn_shift_v"); // hn
+    let el = proj_iter.next().expect("olala: missing attn_lambda"); // hn
+    let gt = proj_iter.next().expect("olala: missing attn_gate"); // hs*dh
     let q_norm = f32_vec(g, &format!("{p}attn_q_norm.weight"))?; // dh
     let k_norm = f32_vec(g, &format!("{p}attn_k_norm.weight"))?; // dh
     let scaler = f32_vec(g, &format!("{p}attn_softmax_scaler"))?; // h
