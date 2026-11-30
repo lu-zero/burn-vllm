@@ -18,6 +18,7 @@ use crate::{
     olala::{config::OlalaConfig, util::f32_vec, util::matvec2},
 };
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 
 const PI: f32 = std::f32::consts::PI;
 /// `time_step_floor`: `A_neg = -max(softplus(A), 1e-4)` (clamp precedence matters).
@@ -218,123 +219,142 @@ fn mamba_step(
     let per_head = 2 * d_v + 3;
     let per_group = r * d_qk;
     let half = d_qk / 2;
-    let mut s_new = vec![0.0f32; h * d_v * d_qk];
-    let mut k_new = vec![0.0f32; h * r * d_qk];
-    let mut v_new = vec![0.0f32; h * r * d_v];
-    let mut ang_new = vec![0.0f32; h * n_ang];
-    let mut y = vec![0.0f32; h * d_v];
-    let mut cs = vec![0.0f32; n_ang];
-    let mut sn = vec![0.0f32; n_ang];
 
-    for hd in 0..h {
-        let ph = &ps[hd * per_head..(hd + 1) * per_head];
-        let softplus = |v: f32| v.max(0.0) + (1.0 + (-v.abs()).exp()).ln();
-        // `dt = softplus(dt_raw + dt_bias)`; `A_neg = -max(softplus(A_raw), floor)`.
-        let dt = softplus(ph[2 * d_v] + dt_bias[hd]);
-        let a_neg = (-softplus(ph[2 * d_v + 1])).min(-A_FLOOR);
-        let alpha = (a_neg * dt).exp();
-        let trap = 1.0 / (1.0 + (-ph[2 * d_v + 2]).exp());
-        let beta = (1.0 - trap) * dt * alpha;
-        let gamma = trap * dt;
+    // Heads write disjoint output slices and share no state: each one keeps its
+    // own rotary scratch, so all arithmetic and its order inside a head are
+    // exactly those of the scalar step. Collect per-head results and concatenate
+    // them in head order to form the flat layouts expected by `mamba_forward`.
+    type Head = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+    let heads: Vec<Head> = (0..h)
+        .into_par_iter()
+        .map(|hd| {
+            let mut cs = vec![0.0f32; n_ang];
+            let mut sn = vec![0.0f32; n_ang];
+            let mut so = vec![0.0f32; d_v * d_qk];
+            let mut ko = vec![0.0f32; r * d_qk];
+            let mut vo = vec![0.0f32; r * d_v];
+            let mut ao = vec![0.0f32; n_ang];
+            let mut yo = vec![0.0f32; d_v];
 
-        // Cumulative, wrapped rotary angles shared by K and Q.
-        let ah = &ang_state[hd * n_ang..(hd + 1) * n_ang];
-        let ao = &mut ang_new[hd * n_ang..(hd + 1) * n_ang];
-        for t in 0..n_ang {
-            let a = ah[t] + pd[2 * per_group + t].tanh() * PI * dt;
-            let a = a - (a / (2.0 * PI)).round() * (2.0 * PI);
-            ao[t] = a;
-            cs[t] = a.cos();
-            sn[t] = a.sin();
-        }
+            let ph = &ps[hd * per_head..(hd + 1) * per_head];
+            let softplus = |v: f32| v.max(0.0) + (1.0 + (-v.abs()).exp()).ln();
+            // `dt = softplus(dt_raw + dt_bias)`; `A_neg = -max(softplus(A_raw), floor)`.
+            let dt = softplus(ph[2 * d_v] + dt_bias[hd]);
+            let a_neg = (-softplus(ph[2 * d_v + 1])).min(-A_FLOOR);
+            let alpha = (a_neg * dt).exp();
+            let trap = 1.0 / (1.0 + (-ph[2 * d_v + 2]).exp());
+            let beta = (1.0 - trap) * dt * alpha;
+            let gamma = trap * dt;
 
-        // B/C share the dynamic projection and are normalized per (group, row)
-        // with the RMS over Dqk, then scaled by the norm weight and biased per
-        // head. Rotary is halved: only pairs (t, t+half) for t < n_ang rotate.
-        let mut kb = vec![0.0f32; r * d_qk];
-        let mut qb = vec![0.0f32; r * d_qk];
-        for g in 0..2 * r {
-            let src = &pd[g * d_qk..(g + 1) * d_qk];
-            let ssq: f32 = src.iter().map(|v| v * v).sum();
-            let scale = 1.0 / (ssq / d_qk as f32 + eps).sqrt();
-            let dst = if g < r { &mut kb } else { &mut qb };
-            let gr = if g < r { g } else { g - r };
-            for d in 0..d_qk {
-                let v =
-                    src[d] * scale * norm[g * d_qk + d] + bias[hd * 2 * r * d_qk + g * d_qk + d];
-                if d < n_ang {
-                    let d2 = d + half;
-                    let v2 = src[d2] * scale * norm[g * d_qk + d2]
-                        + bias[hd * 2 * r * d_qk + g * d_qk + d2];
-                    dst[gr * d_qk + d] = v * cs[d] - v2 * sn[d];
-                    dst[gr * d_qk + d2] = v * sn[d] + v2 * cs[d];
-                    continue;
-                }
-                if d >= half && d < half + n_ang {
-                    continue; // already written as the rotated upper half
-                }
-                dst[gr * d_qk + d] = v;
+            // Cumulative, wrapped rotary angles shared by K and Q.
+            let ah = &ang_state[hd * n_ang..(hd + 1) * n_ang];
+            for t in 0..n_ang {
+                let a = ah[t] + pd[2 * per_group + t].tanh() * PI * dt;
+                let a = a - (a / (2.0 * PI)).round() * (2.0 * PI);
+                ao[t] = a;
+                cs[t] = a.cos();
+                sn[t] = a.sin();
             }
-        }
 
-        // Rank-4 MIMO projections: (Dv,R) layout, unlike the (R,Dv) state.
-        let mut vp = vec![0.0f32; d_v * r];
-        let mut zp = vec![0.0f32; d_v * r];
-        for rr in 0..r {
-            for pp in 0..d_v {
-                let m = hd * d_v * 2 * r + pp * 2 * r + rr;
-                vp[pp * r + rr] = ph[d_v + pp] * mxz[m];
-                zp[pp * r + rr] = ph[pp] * mxz[m + r];
-            }
-        }
-
-        let sh = &s_state[hd * d_v * d_qk..(hd + 1) * d_v * d_qk];
-        let kh = &k_state[hd * r * d_qk..(hd + 1) * r * d_qk];
-        let vh = &v_state[hd * r * d_v..(hd + 1) * r * d_v];
-        let so = &mut s_new[hd * d_v * d_qk..(hd + 1) * d_v * d_qk];
-        let ko = &mut k_new[hd * r * d_qk..(hd + 1) * r * d_qk];
-        ko.copy_from_slice(&kb);
-
-        for pp in 0..d_v {
-            let mut acc = vec![0.0f32; r];
-            for d in 0..d_qk {
-                let mut prev = 0.0f32;
-                let mut curr = 0.0f32;
-                for rr in 0..r {
-                    prev += kh[rr * d_qk + d] * vh[rr * d_v + pp];
-                    curr += kb[rr * d_qk + d] * vp[pp * r + rr];
-                }
-                let sv = alpha * sh[pp * d_qk + d] + beta * prev + gamma * curr;
-                so[pp * d_qk + d] = sv;
-                for rr in 0..r {
-                    acc[rr] += sv * qb[rr * d_qk + d];
+            // B/C share the dynamic projection and are normalized per (group, row)
+            // with the RMS over Dqk, then scaled by the norm weight and biased per
+            // head. Rotary is halved: only pairs (t, t+half) for t < n_ang rotate.
+            let mut kb = vec![0.0f32; r * d_qk];
+            let mut qb = vec![0.0f32; r * d_qk];
+            for g in 0..2 * r {
+                let src = &pd[g * d_qk..(g + 1) * d_qk];
+                let ssq: f32 = src.iter().map(|v| v * v).sum();
+                let scale = 1.0 / (ssq / d_qk as f32 + eps).sqrt();
+                let dst = if g < r { &mut kb } else { &mut qb };
+                let gr = if g < r { g } else { g - r };
+                for d in 0..d_qk {
+                    let v = src[d] * scale * norm[g * d_qk + d]
+                        + bias[hd * 2 * r * d_qk + g * d_qk + d];
+                    if d < n_ang {
+                        let d2 = d + half;
+                        let v2 = src[d2] * scale * norm[g * d_qk + d2]
+                            + bias[hd * 2 * r * d_qk + g * d_qk + d2];
+                        dst[gr * d_qk + d] = v * cs[d] - v2 * sn[d];
+                        dst[gr * d_qk + d2] = v * sn[d] + v2 * cs[d];
+                        continue;
+                    }
+                    if d >= half && d < half + n_ang {
+                        continue; // already written as the rotated upper half
+                    }
+                    dst[gr * d_qk + d] = v;
                 }
             }
-            let mut out = 0.0f32;
+
+            // Rank-4 MIMO projections: (Dv,R) layout, unlike the (R,Dv) state.
+            let mut vp = vec![0.0f32; d_v * r];
+            let mut zp = vec![0.0f32; d_v * r];
             for rr in 0..r {
-                // Conditional SiLU is the numerically stable form.
-                let z = zp[pp * r + rr];
-                let silu = if z >= 0.0 {
-                    z / (1.0 + (-z).exp())
-                } else {
-                    let e = z.exp();
-                    z * e / (1.0 + e)
-                };
-                let o = acc[rr] + d_skip[hd] * vp[pp * r + rr];
-                out += o * silu * mimo_o[hd * d_v * r + pp * r + rr];
+                for pp in 0..d_v {
+                    let m = hd * d_v * 2 * r + pp * 2 * r + rr;
+                    vp[pp * r + rr] = ph[d_v + pp] * mxz[m];
+                    zp[pp * r + rr] = ph[pp] * mxz[m + r];
+                }
             }
-            y[hd * d_v + pp] = out;
-        }
 
-        // Store V in (R,Dv) order: Vstate[h,r,p] = v_proj[h,p,r].
-        let vo = &mut v_new[hd * r * d_v..(hd + 1) * r * d_v];
-        for rr in 0..r {
+            let sh = &s_state[hd * d_v * d_qk..(hd + 1) * d_v * d_qk];
+            let kh = &k_state[hd * r * d_qk..(hd + 1) * r * d_qk];
+            let vh = &v_state[hd * r * d_v..(hd + 1) * r * d_v];
+            ko.copy_from_slice(&kb);
+
             for pp in 0..d_v {
-                vo[rr * d_v + pp] = vp[pp * r + rr];
+                let mut acc = vec![0.0f32; r];
+                for d in 0..d_qk {
+                    let mut prev = 0.0f32;
+                    let mut curr = 0.0f32;
+                    for rr in 0..r {
+                        prev += kh[rr * d_qk + d] * vh[rr * d_v + pp];
+                        curr += kb[rr * d_qk + d] * vp[pp * r + rr];
+                    }
+                    let sv = alpha * sh[pp * d_qk + d] + beta * prev + gamma * curr;
+                    so[pp * d_qk + d] = sv;
+                    for rr in 0..r {
+                        acc[rr] += sv * qb[rr * d_qk + d];
+                    }
+                }
+                let mut out = 0.0f32;
+                for rr in 0..r {
+                    // Conditional SiLU is the numerically stable form.
+                    let z = zp[pp * r + rr];
+                    let silu = if z >= 0.0 {
+                        z / (1.0 + (-z).exp())
+                    } else {
+                        let e = z.exp();
+                        z * e / (1.0 + e)
+                    };
+                    let o = acc[rr] + d_skip[hd] * vp[pp * r + rr];
+                    out += o * silu * mimo_o[hd * d_v * r + pp * r + rr];
+                }
+                yo[pp] = out;
             }
-        }
-    }
 
+            // Store V in (R,Dv) order: Vstate[h,r,p] = v_proj[h,p,r].
+            for rr in 0..r {
+                for pp in 0..d_v {
+                    vo[rr * d_v + pp] = vp[pp * r + rr];
+                }
+            }
+
+            (so, ko, vo, ao, yo)
+        })
+        .collect();
+
+    let mut s_new = Vec::with_capacity(h * d_v * d_qk);
+    let mut k_new = Vec::with_capacity(h * r * d_qk);
+    let mut v_new = Vec::with_capacity(h * r * d_v);
+    let mut ang_new = Vec::with_capacity(h * n_ang);
+    let mut y = Vec::with_capacity(h * d_v);
+    for (s, k, v, a, yy) in heads {
+        s_new.extend(s);
+        k_new.extend(k);
+        v_new.extend(v);
+        ang_new.extend(a);
+        y.extend(yy);
+    }
     (s_new, k_new, v_new, ang_new, y)
 }
 
@@ -498,6 +518,152 @@ mod tests {
         (s_new, k_new, v_new, ang_new, y)
     }
 
+    /// Saved serial transcription of the pre-parallel `mamba_step`, kept as a
+    /// byte-level oracle: the parallel step must reproduce every f32 bit.
+    #[allow(clippy::too_many_arguments)]
+    fn serial_step_ref(
+        ps: &[f32],
+        pd: &[f32],
+        norm: &[f32],
+        bias: &[f32],
+        mxz: &[f32],
+        mimo_o: &[f32],
+        dt_bias: &[f32],
+        d_skip: &[f32],
+        s_state: &[f32],
+        k_state: &[f32],
+        v_state: &[f32],
+        ang_state: &[f32],
+        h: usize,
+        d_v: usize,
+        d_qk: usize,
+        r: usize,
+        n_ang: usize,
+        eps: f32,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let per_head = 2 * d_v + 3;
+        let per_group = r * d_qk;
+        let half = d_qk / 2;
+        let mut s_new = vec![0.0f32; h * d_v * d_qk];
+        let mut k_new = vec![0.0f32; h * r * d_qk];
+        let mut v_new = vec![0.0f32; h * r * d_v];
+        let mut ang_new = vec![0.0f32; h * n_ang];
+        let mut y = vec![0.0f32; h * d_v];
+        let mut cs = vec![0.0f32; n_ang];
+        let mut sn = vec![0.0f32; n_ang];
+
+        for hd in 0..h {
+            let ph = &ps[hd * per_head..(hd + 1) * per_head];
+            let softplus = |v: f32| v.max(0.0) + (1.0 + (-v.abs()).exp()).ln();
+            // `dt = softplus(dt_raw + dt_bias)`; `A_neg = -max(softplus(A_raw), floor)`.
+            let dt = softplus(ph[2 * d_v] + dt_bias[hd]);
+            let a_neg = (-softplus(ph[2 * d_v + 1])).min(-A_FLOOR);
+            let alpha = (a_neg * dt).exp();
+            let trap = 1.0 / (1.0 + (-ph[2 * d_v + 2]).exp());
+            let beta = (1.0 - trap) * dt * alpha;
+            let gamma = trap * dt;
+
+            // Cumulative, wrapped rotary angles shared by K and Q.
+            let ah = &ang_state[hd * n_ang..(hd + 1) * n_ang];
+            let ao = &mut ang_new[hd * n_ang..(hd + 1) * n_ang];
+            for t in 0..n_ang {
+                let a = ah[t] + pd[2 * per_group + t].tanh() * PI * dt;
+                let a = a - (a / (2.0 * PI)).round() * (2.0 * PI);
+                ao[t] = a;
+                cs[t] = a.cos();
+                sn[t] = a.sin();
+            }
+
+            // B/C share the dynamic projection and are normalized per (group, row)
+            // with the RMS over Dqk, then scaled by the norm weight and biased per
+            // head. Rotary is halved: only pairs (t, t+half) for t < n_ang rotate.
+            let mut kb = vec![0.0f32; r * d_qk];
+            let mut qb = vec![0.0f32; r * d_qk];
+            for g in 0..2 * r {
+                let src = &pd[g * d_qk..(g + 1) * d_qk];
+                let ssq: f32 = src.iter().map(|v| v * v).sum();
+                let scale = 1.0 / (ssq / d_qk as f32 + eps).sqrt();
+                let dst = if g < r { &mut kb } else { &mut qb };
+                let gr = if g < r { g } else { g - r };
+                for d in 0..d_qk {
+                    let v = src[d] * scale * norm[g * d_qk + d]
+                        + bias[hd * 2 * r * d_qk + g * d_qk + d];
+                    if d < n_ang {
+                        let d2 = d + half;
+                        let v2 = src[d2] * scale * norm[g * d_qk + d2]
+                            + bias[hd * 2 * r * d_qk + g * d_qk + d2];
+                        dst[gr * d_qk + d] = v * cs[d] - v2 * sn[d];
+                        dst[gr * d_qk + d2] = v * sn[d] + v2 * cs[d];
+                        continue;
+                    }
+                    if d >= half && d < half + n_ang {
+                        continue; // already written as the rotated upper half
+                    }
+                    dst[gr * d_qk + d] = v;
+                }
+            }
+
+            // Rank-4 MIMO projections: (Dv,R) layout, unlike the (R,Dv) state.
+            let mut vp = vec![0.0f32; d_v * r];
+            let mut zp = vec![0.0f32; d_v * r];
+            for rr in 0..r {
+                for pp in 0..d_v {
+                    let m = hd * d_v * 2 * r + pp * 2 * r + rr;
+                    vp[pp * r + rr] = ph[d_v + pp] * mxz[m];
+                    zp[pp * r + rr] = ph[pp] * mxz[m + r];
+                }
+            }
+
+            let sh = &s_state[hd * d_v * d_qk..(hd + 1) * d_v * d_qk];
+            let kh = &k_state[hd * r * d_qk..(hd + 1) * r * d_qk];
+            let vh = &v_state[hd * r * d_v..(hd + 1) * r * d_v];
+            let so = &mut s_new[hd * d_v * d_qk..(hd + 1) * d_v * d_qk];
+            let ko = &mut k_new[hd * r * d_qk..(hd + 1) * r * d_qk];
+            ko.copy_from_slice(&kb);
+
+            for pp in 0..d_v {
+                let mut acc = vec![0.0f32; r];
+                for d in 0..d_qk {
+                    let mut prev = 0.0f32;
+                    let mut curr = 0.0f32;
+                    for rr in 0..r {
+                        prev += kh[rr * d_qk + d] * vh[rr * d_v + pp];
+                        curr += kb[rr * d_qk + d] * vp[pp * r + rr];
+                    }
+                    let sv = alpha * sh[pp * d_qk + d] + beta * prev + gamma * curr;
+                    so[pp * d_qk + d] = sv;
+                    for rr in 0..r {
+                        acc[rr] += sv * qb[rr * d_qk + d];
+                    }
+                }
+                let mut out = 0.0f32;
+                for rr in 0..r {
+                    // Conditional SiLU is the numerically stable form.
+                    let z = zp[pp * r + rr];
+                    let silu = if z >= 0.0 {
+                        z / (1.0 + (-z).exp())
+                    } else {
+                        let e = z.exp();
+                        z * e / (1.0 + e)
+                    };
+                    let o = acc[rr] + d_skip[hd] * vp[pp * r + rr];
+                    out += o * silu * mimo_o[hd * d_v * r + pp * r + rr];
+                }
+                y[hd * d_v + pp] = out;
+            }
+
+            // Store V in (R,Dv) order: Vstate[h,r,p] = v_proj[h,p,r].
+            let vo = &mut v_new[hd * r * d_v..(hd + 1) * r * d_v];
+            for rr in 0..r {
+                for pp in 0..d_v {
+                    vo[rr * d_v + pp] = vp[pp * r + rr];
+                }
+            }
+        }
+
+        (s_new, k_new, v_new, ang_new, y)
+    }
+
     #[test]
     fn scalar_step_matches_mistral_tensor_transcription() {
         let per = 2 * D_V + 3;
@@ -535,6 +701,48 @@ mod tests {
             worst = worst.max(d);
         }
         assert!(worst < 2e-7, "worst max diff {worst:e} >= 2e-7");
+    }
+
+    /// Bit-exact parity of the Rayon step against the saved serial transcription
+    /// on the same pinned random input as the tensor-oracle test above.
+    #[test]
+    fn parallel_step_is_bit_identical_to_serial_transcription() {
+        let per = 2 * D_V + 3;
+        let pg = R * D_QK;
+        let ps = sample(H * per, 0.0);
+        let pd = sample(2 * pg + N_ANG, 1.0);
+        let norm = sample(2 * pg, 2.0);
+        let bias = sample(H * 2 * pg, 3.0);
+        let mxz = sample(H * D_V * 2 * R, 4.0);
+        let mo = sample(H * D_V * R, 5.0);
+        let dt_bias = sample(H, 6.0);
+        let d_skip = sample(H, 7.0);
+        let s = sample(H * D_V * D_QK, 8.0);
+        let k = sample(H * R * D_QK, 9.0);
+        let v = sample(H * R * D_V, 10.0);
+        let ang = sample(H * N_ANG, 11.0);
+
+        let serial = serial_step_ref(
+            &ps, &pd, &norm, &bias, &mxz, &mo, &dt_bias, &d_skip, &s, &k, &v, &ang, H, D_V, D_QK,
+            R, N_ANG, EPS,
+        );
+        let parallel = mamba_step(
+            &ps, &pd, &norm, &bias, &mxz, &mo, &dt_bias, &d_skip, &s, &k, &v, &ang, H, D_V, D_QK,
+            R, N_ANG, EPS,
+        );
+
+        for (name, got, want) in [
+            ("s", &parallel.0, &serial.0),
+            ("k", &parallel.1, &serial.1),
+            ("v", &parallel.2, &serial.2),
+            ("ang", &parallel.3, &serial.3),
+            ("y", &parallel.4, &serial.4),
+        ] {
+            assert_eq!(got.len(), want.len(), "{name}: length mismatch");
+            for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "{name}[{i}]: {} != {}", g, w);
+            }
+        }
     }
 
     /// Optional end-to-end check against the fork's `OLALA_DUMP_DIR` oracle:
