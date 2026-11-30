@@ -253,7 +253,7 @@ fn matvec2_reuse(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Result<Vec<f32>> {
         return Ok((0..rows)
             .into_par_iter()
             .with_min_len(8)
-            .map(|r| util::fused_dot(t.ty, &raw[r * rb..(r + 1) * rb], x))
+            .map(|r| util::dot_row(t.ty, &raw[r * rb..(r + 1) * rb], x))
             .collect());
     }
     // 151936 output rows per token: parallelize with one reusable scratch row per
