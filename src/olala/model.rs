@@ -249,6 +249,13 @@ fn matvec2_reuse(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Result<Vec<f32>> {
             return Ok(y.map_err(anyhow::Error::msg)?);
         }
     }
+    if util::fused_enabled() && util::fused_supported(t.ty) {
+        return Ok((0..rows)
+            .into_par_iter()
+            .with_min_len(8)
+            .map(|r| util::fused_dot(t.ty, &raw[r * rb..(r + 1) * rb], x))
+            .collect());
+    }
     // 151936 output rows per token: parallelize with one reusable scratch row per
     // worker. Per-row dequant and single-accumulator dot order are unchanged.
     Ok((0..rows)
