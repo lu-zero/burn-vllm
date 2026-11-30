@@ -26,6 +26,7 @@ use crate::{
     quant::{self, GgmlType},
 };
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 use std::{
     fs::{File, OpenOptions},
     io::Write,
@@ -248,18 +249,22 @@ fn matvec2_reuse(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Result<Vec<f32>> {
             return Ok(y.map_err(anyhow::Error::msg)?);
         }
     }
-    let mut w = vec![0.0f32; cols];
-    let mut out = Vec::with_capacity(rows);
-    for r in 0..rows {
-        quant::dequant(t.ty, &raw[r * rb..(r + 1) * rb], &mut w);
-        // One f32 accumulator, same order as `util::dot_exact`.
-        let mut acc = 0.0f32;
-        for (&a, &b) in w.iter().zip(x) {
-            acc += a * b;
-        }
-        out.push(acc);
-    }
-    Ok(out)
+    // 151936 output rows per token: parallelize with one reusable scratch row per
+    // worker. Per-row dequant and single-accumulator dot order are unchanged.
+    Ok((0..rows)
+        .into_par_iter()
+        .map_init(
+            || vec![0.0f32; cols],
+            |w, r| {
+                quant::dequant(t.ty, &raw[r * rb..(r + 1) * rb], w);
+                let mut acc = 0.0f32;
+                for (&a, &b) in w.iter().zip(x) {
+                    acc += a * b;
+                }
+                acc
+            },
+        )
+        .collect())
 }
 
 #[cfg(test)]
