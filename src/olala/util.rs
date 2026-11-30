@@ -15,6 +15,7 @@ use crate::{
     quant::{self, GgmlType},
 };
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 
 /// Dot of a dequantized row with `x`, accumulating into one f32 (no pairwise sum).
 fn dot_exact(w: &[f32], x: &[f32]) -> f32 {
@@ -174,12 +175,19 @@ pub fn matvec2(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
     if let Some(y) = q8_dot_row(t, raw, cols, rows, x)? {
         return Ok(y);
     }
-    let mut out = Vec::with_capacity(rows);
-    for r in 0..rows {
-        let mut w = vec![0.0f32; cols];
-        quant::dequant(t.ty, &raw[r * rb..(r + 1) * rb], &mut w);
-        out.push(dot_exact(&w, x));
-    }
+    // One scratch row per Rayon worker, reused across the rows it processes.
+    // `dequant` overwrites every element of a row, so reuse cannot carry stale
+    // values between iterations; each row still gets its own single f32 dot.
+    let out: Vec<f32> = (0..rows)
+        .into_par_iter()
+        .map_init(
+            || vec![0.0f32; cols],
+            |w, r| {
+                quant::dequant(t.ty, &raw[r * rb..(r + 1) * rb], w);
+                dot_exact(w, x)
+            },
+        )
+        .collect();
     Ok(out)
 }
 
@@ -209,13 +217,17 @@ pub fn matvec3(g: &Gguf, name: &str, expert: usize, x: &[f32]) -> Result<Vec<f32
         return Ok(y);
     }
     let base = expert * rows * rb;
-    let mut out = Vec::with_capacity(rows);
-    for r in 0..rows {
-        let mut w = vec![0.0f32; cols];
-        let start = base + r * rb;
-        quant::dequant(t.ty, &raw[start..start + rb], &mut w);
-        out.push(dot_exact(&w, x));
-    }
+    let out: Vec<f32> = (0..rows)
+        .into_par_iter()
+        .map_init(
+            || vec![0.0f32; cols],
+            |w, r| {
+                let start = base + r * rb;
+                quant::dequant(t.ty, &raw[start..start + rb], w);
+                dot_exact(w, x)
+            },
+        )
+        .collect();
     Ok(out)
 }
 
@@ -229,6 +241,79 @@ mod tests {
     fn dot_uses_one_accumulator() {
         assert_eq!(dot_exact(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]), 32.0);
         assert_eq!(dot_exact(&[], &[]), 0.0);
+    }
+
+    /// Serial reference: identical byte slice, dequant call and one-accumulator
+    /// dot per row as the pre-parallel implementation.
+    fn serial_rows(
+        ty: GgmlType,
+        raw: &[u8],
+        cols: usize,
+        rows: usize,
+        base: usize,
+        x: &[f32],
+    ) -> Vec<f32> {
+        let rb = ty.row_bytes(cols);
+        (0..rows)
+            .map(|r| {
+                let mut w = vec![0.0f32; cols];
+                let start = base + r * rb;
+                quant::dequant(ty, &raw[start..start + rb], &mut w);
+                dot_exact(&w, x)
+            })
+            .collect()
+    }
+
+    fn assert_bits_eq(got: &[f32], want: &[f32]) {
+        assert_eq!(got.len(), want.len());
+        for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "row {i} differs");
+        }
+    }
+
+    #[test]
+    fn parallel_matvec_is_bit_identical_to_serial() {
+        let paths = [
+            "/mnt/models/olala-v1-mini/Olala-v1.0-mini-7A1B-bf16.gguf",
+            "/mnt/models/olala-v1-mini/Olala-v1.0-mini-7A1B-q8_0-safe2.gguf",
+        ];
+        let mut checked = false;
+        for path in paths {
+            let path = Path::new(path);
+            if !path.exists() {
+                eprintln!("skipping: pinned GGUF {path:?} not present");
+                continue;
+            }
+            let g = Gguf::open(path).unwrap();
+            let name = "blk.0.ffn_gate_inp.weight";
+            let t = g.tensor(name).unwrap();
+            let cols = t.dims[0] as usize;
+            let rows = t.dims[1] as usize;
+            // With the opt-in quantized dot enabled this row takes a different
+            // (non-exact) kernel; compare only the exact dequant + f32 dot path.
+            if q8dots::enabled() && matches!(t.ty, GgmlType::Q8_0 | GgmlType::Q6K) {
+                continue;
+            }
+            let x: Vec<f32> = (0..cols).map(|i| ((i % 17) as f32 - 8.0) * 0.125).collect();
+            let want = serial_rows(t.ty, g.bytes(t), cols, rows, 0, &x);
+            assert_bits_eq(&matvec2(&g, name, &x).unwrap(), &want);
+            checked = true;
+
+            let name = "blk.0.ffn_up_exps.weight";
+            let t = g.tensor(name).unwrap();
+            if q8dots::enabled() && matches!(t.ty, GgmlType::Q8_0 | GgmlType::Q6K) {
+                continue;
+            }
+            let (cols, rows) = (t.dims[0] as usize, t.dims[1] as usize);
+            let rb = t.ty.row_bytes(cols);
+            let x: Vec<f32> = (0..cols).map(|i| ((i % 13) as f32 - 6.0) * 0.25).collect();
+            for expert in 0..2 {
+                let want = serial_rows(t.ty, g.bytes(t), cols, rows, expert * rows * rb, &x);
+                assert_bits_eq(&matvec3(&g, name, expert, &x).unwrap(), &want);
+            }
+            checked = true;
+        }
+        assert!(checked, "no pinned GGUF with an exact weight row installed");
     }
 
     #[test]
