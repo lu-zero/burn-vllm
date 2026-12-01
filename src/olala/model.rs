@@ -97,6 +97,7 @@ impl<'a> Model<'a> {
         let pos = state.pos;
         let cfg = &self.cfg;
         let g = self.gguf;
+        let all_dumps = std::env::var_os("OLALA_DUMP_ALL").is_some();
 
         // Embedding: llama.cpp's ggml_l2_norm, with NO sqrt(n) and no final norm.
         let emb = util::dequant_row(g, "token_embd.weight", token as usize)?;
@@ -118,11 +119,27 @@ impl<'a> Model<'a> {
                 m_slot += 1;
                 out
             };
+            if all_dumps {
+                self.dump_hidden(
+                    dump_dir,
+                    pos,
+                    &format!("q8d_mixer_out_{layer:02}.bin"),
+                    &mixer,
+                )?;
+            }
 
             let p = format!("blk.{layer}.");
             let mix_scale = scalar(g, &format!("{p}geo_mixer_scale"))?;
             let mix_bias = scalar(g, &format!("{p}geo_mixer_bias"))?;
             let cur = geodesic(&x, &mixer, mix_scale, mix_bias, layer);
+            if all_dumps {
+                self.dump_hidden(
+                    dump_dir,
+                    pos,
+                    &format!("q8d_geo_mix_out_{layer:02}.bin"),
+                    &cur,
+                )?;
+            }
 
             if let Some(dir) = dump_dir {
                 let sel = topk_ids(g, layer, &cur, cfg)?;
@@ -135,9 +152,15 @@ impl<'a> Model<'a> {
                 )?;
             }
             let mlp = moe_forward(g, layer, &cur, cfg)?;
+            if all_dumps {
+                self.dump_hidden(dump_dir, pos, &format!("q8d_mlp_out_{layer:02}.bin"), &mlp)?;
+            }
             let mlp_scale = scalar(g, &format!("{p}geo_mlp_scale"))?;
             let mlp_bias = scalar(g, &format!("{p}geo_mlp_bias"))?;
             x = geodesic(&cur, &mlp, mlp_scale, mlp_bias, layer);
+            if all_dumps {
+                self.dump_hidden(dump_dir, pos, &format!("q8d_l_out_{layer:02}.bin"), &x)?;
+            }
         }
         debug_assert_eq!(m_slot, state.m.len());
         debug_assert_eq!(v_slot, state.v.len());
