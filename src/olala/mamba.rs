@@ -287,7 +287,7 @@ fn mamba_step(
             // Cumulative, wrapped rotary angles shared by K and Q.
             let ah = &ang_state[hd * n_ang..(hd + 1) * n_ang];
             for t in 0..n_ang {
-                let a = ah[t] + pd[2 * per_group + t].tanh() * PI * dt;
+                let a = ah[t] + tanp[t] * dt;
                 let a = a - (a / (2.0 * PI)).round() * (2.0 * PI);
                 ao[t] = a;
                 cs[t] = a.cos();
@@ -300,18 +300,14 @@ fn mamba_step(
             let mut kb = vec![0.0f32; r * d_qk];
             let mut qb = vec![0.0f32; r * d_qk];
             for g in 0..2 * r {
-                let src = &pd[g * d_qk..(g + 1) * d_qk];
-                let ssq: f32 = src.iter().map(|v| v * v).sum();
-                let scale = 1.0 / (ssq / d_qk as f32 + eps).sqrt();
+                let src = &bcn[g * d_qk..(g + 1) * d_qk];
                 let dst = if g < r { &mut kb } else { &mut qb };
                 let gr = if g < r { g } else { g - r };
                 for d in 0..d_qk {
-                    let v = src[d] * scale * norm[g * d_qk + d]
-                        + bias[hd * 2 * r * d_qk + g * d_qk + d];
+                    let v = src[d] + bias[hd * 2 * r * d_qk + g * d_qk + d];
                     if d < n_ang {
                         let d2 = d + half;
-                        let v2 = src[d2] * scale * norm[g * d_qk + d2]
-                            + bias[hd * 2 * r * d_qk + g * d_qk + d2];
+                        let v2 = src[d2] + bias[hd * 2 * r * d_qk + g * d_qk + d2];
                         dst[gr * d_qk + d] = v * cs[d] - v2 * sn[d];
                         dst[gr * d_qk + d2] = v * sn[d] + v2 * cs[d];
                         continue;
