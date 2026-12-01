@@ -10,6 +10,9 @@
 /// mistral.rs' extra `theta0 >= 0` clamp is not reproduced here).
 const PI4: f32 = std::f32::consts::FRAC_PI_4;
 
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
+
 /// `out = x*cos(theta) + (g - proj_x(g)) * (||x|| / ||g_perp||) * sin(theta)`.
 ///
 /// # Panics
@@ -23,7 +26,7 @@ pub fn geodesic(x: &[f32], g: &[f32], scale: f32, bias: f32, layer: usize) -> Ve
     let xg = x.iter().zip(g).map(|(&a, &b)| a * b).sum::<f32>();
     let proj = xg / xx;
 
-    let gp: Vec<f32> = g.iter().zip(x).map(|(&gi, &xi)| gi - proj * xi).collect();
+    let gp: Vec<f32> = project_perp(g, x, proj);
     let tn = gp.iter().map(|&d| d * d).sum::<f32>().sqrt().max(1e-8);
 
     let r = xx.sqrt();
@@ -35,6 +38,58 @@ pub fn geodesic(x: &[f32], g: &[f32], scale: f32, bias: f32, layer: usize) -> Ve
 
     let c = theta.cos();
     let s = theta.sin() * r / tn;
+    rotate_out(x, &gp, c, s)
+}
+
+/// Elementwise `g - proj*x`. Reductions stay scalar; only the per-element
+/// arithmetic is vectorized, preserving bit-for-bit results.
+#[cfg(target_arch = "aarch64")]
+fn project_perp(g: &[f32], x: &[f32], proj: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; g.len()];
+    let pv = unsafe { vdupq_n_f32(proj) };
+    let mut i = 0;
+    while i + 4 <= g.len() {
+        let gv = unsafe { vld1q_f32(g.as_ptr().add(i)) };
+        let xv = unsafe { vld1q_f32(x.as_ptr().add(i)) };
+        let r = unsafe { vsubq_f32(gv, vmulq_f32(pv, xv)) };
+        unsafe { vst1q_f32(out.as_mut_ptr().add(i), r) };
+        i += 4;
+    }
+    while i < g.len() {
+        out[i] = g[i] - proj * x[i];
+        i += 1;
+    }
+    out
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn project_perp(g: &[f32], x: &[f32], proj: f32) -> Vec<f32> {
+    g.iter().zip(x).map(|(&gi, &xi)| gi - proj * xi).collect()
+}
+
+#[cfg(target_arch = "aarch64")]
+fn rotate_out(x: &[f32], gp: &[f32], c: f32, s: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; x.len()];
+    let cv = unsafe { vdupq_n_f32(c) };
+    let sv = unsafe { vdupq_n_f32(s) };
+    let mut i = 0;
+    while i + 4 <= x.len() {
+        let xv = unsafe { vld1q_f32(x.as_ptr().add(i)) };
+        let gv = unsafe { vld1q_f32(gp.as_ptr().add(i)) };
+        // Deliberately two instructions, not vfmaq: same rounding as scalar.
+        let r = unsafe { vaddq_f32(vmulq_f32(xv, cv), vmulq_f32(gv, sv)) };
+        unsafe { vst1q_f32(out.as_mut_ptr().add(i), r) };
+        i += 4;
+    }
+    while i < x.len() {
+        out[i] = x[i] * c + gp[i] * s;
+        i += 1;
+    }
+    out
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn rotate_out(x: &[f32], gp: &[f32], c: f32, s: f32) -> Vec<f32> {
     x.iter().zip(gp).map(|(&xi, gi)| xi * c + gi * s).collect()
 }
 
