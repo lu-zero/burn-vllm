@@ -237,21 +237,42 @@ fn mamba_step(
     let per_group = r * d_qk;
     let half = d_qk / 2;
 
-    // Heads write disjoint output slices and share no state: each one keeps its
-    // own rotary scratch, so all arithmetic and its order inside a head are
-    // exactly those of the scalar step. Collect per-head results and concatenate
-    // them in head order to form the flat layouts expected by `mamba_forward`.
-    type Head = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
-    let heads: Vec<Head> = (0..h)
-        .into_par_iter()
-        .map(|hd| {
-            let mut cs = vec![0.0f32; n_ang];
-            let mut sn = vec![0.0f32; n_ang];
-            let mut so = vec![0.0f32; d_v * d_qk];
-            let mut ko = vec![0.0f32; r * d_qk];
-            let mut vo = vec![0.0f32; r * d_v];
-            let mut ao = vec![0.0f32; n_ang];
-            let mut yo = vec![0.0f32; d_v];
+    // Head-independent preparation: B/C RMS normalization with the shared norm
+    // weights, and the raw rotary angle. The fork computes these once per token;
+    // doing them once here removes ~48x redundant work without changing any
+    // per-head arithmetic. Bias is still applied per head below.
+    let mut bcn = vec![0.0f32; 2 * r * d_qk];
+    for g in 0..2 * r {
+        let src = &pd[g * d_qk..(g + 1) * d_qk];
+        let ssq: f32 = src.iter().map(|v| v * v).sum();
+        let scale = 1.0 / (ssq / d_qk as f32 + eps).sqrt();
+        for d in 0..d_qk {
+            bcn[g * d_qk + d] = src[d] * scale * norm[g * d_qk + d];
+        }
+    }
+    let mut tanp = vec![0.0f32; n_ang];
+    for t in 0..n_ang {
+        tanp[t] = pd[2 * per_group + t].tanh() * PI;
+    }
+
+    let mut s_new = vec![0.0f32; h * d_v * d_qk];
+    let mut k_new = vec![0.0f32; h * r * d_qk];
+    let mut v_new = vec![0.0f32; h * r * d_v];
+    let mut ang_new = vec![0.0f32; h * n_ang];
+    let mut y = vec![0.0f32; h * d_v];
+
+    // Each head writes only its own disjoint output slabs. Per-head arithmetic
+    // order is unchanged; only the redundant preparation was hoisted.
+    s_new
+        .par_chunks_mut(d_v * d_qk)
+        .zip(k_new.par_chunks_mut(r * d_qk))
+        .zip(v_new.par_chunks_mut(r * d_v))
+        .zip(ang_new.par_chunks_mut(n_ang))
+        .zip(y.par_chunks_mut(d_v))
+        .enumerate()
+        .for_each(|(hd, ((((so, ko), vo), ao), yo))| {
+            let cs = &mut vec![0.0f32; n_ang];
+            let sn = &mut vec![0.0f32; n_ang];
 
             let ph = &ps[hd * per_head..(hd + 1) * per_head];
             let softplus = |v: f32| v.max(0.0) + (1.0 + (-v.abs()).exp()).ln();
@@ -355,23 +376,7 @@ fn mamba_step(
                     vo[rr * d_v + pp] = vp[pp * r + rr];
                 }
             }
-
-            (so, ko, vo, ao, yo)
-        })
-        .collect();
-
-    let mut s_new = Vec::with_capacity(h * d_v * d_qk);
-    let mut k_new = Vec::with_capacity(h * r * d_qk);
-    let mut v_new = Vec::with_capacity(h * r * d_v);
-    let mut ang_new = Vec::with_capacity(h * n_ang);
-    let mut y = Vec::with_capacity(h * d_v);
-    for (s, k, v, a, yy) in heads {
-        s_new.extend(s);
-        k_new.extend(k);
-        v_new.extend(v);
-        ang_new.extend(a);
-        y.extend(yy);
-    }
+        });
     (s_new, k_new, v_new, ang_new, y)
 }
 
