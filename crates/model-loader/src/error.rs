@@ -369,7 +369,7 @@ impl fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
-/// Top-level error type returned by `burn-vllm-loader`.
+/// Top-level error type returned by `model-loader`.
 #[derive(Debug)]
 pub enum Error {
     Io {
