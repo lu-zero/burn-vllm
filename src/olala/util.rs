@@ -333,10 +333,20 @@ fn fused_dot_neon(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
             }
             GgmlType::Q8_0 => {
                 // For each 32-element block: widen 16 signed bytes into four f32x4
-                // vectors, scale by the block's f16 `d`, FMA into the one acc.
-                for (blk, xs) in src.chunks_exact(34).zip(x.chunks_exact(32)) {
+                // vectors, scale by the block's f16 `d`, FMA into four independent
+                // accumulators. The block/accumulator rotation breaks the long
+                // FMA dependency chain; reduction order differs from the scalar
+                // kernel, so parity is gated end-to-end.
+                let mut accs = [
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                ];
+                for (bi, (blk, xs)) in src.chunks_exact(34).zip(x.chunks_exact(32)).enumerate() {
                     let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
                     let dv = vdupq_n_f32(d);
+                    let acc = &mut accs[bi % 4];
                     for j in [0usize, 16] {
                         let q = vld1q_s8(blk.as_ptr().add(2 + j).cast::<i8>());
                         let lo = vmovl_s8(vget_low_s8(q));
@@ -345,13 +355,13 @@ fn fused_dot_neon(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
                         let w1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo))), dv);
                         let w2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))), dv);
                         let w3 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi))), dv);
-                        acc = vfmaq_f32(acc, w0, vld1q_f32(xs.as_ptr().add(j)));
-                        acc = vfmaq_f32(acc, w1, vld1q_f32(xs.as_ptr().add(j + 4)));
-                        acc = vfmaq_f32(acc, w2, vld1q_f32(xs.as_ptr().add(j + 8)));
-                        acc = vfmaq_f32(acc, w3, vld1q_f32(xs.as_ptr().add(j + 12)));
+                        *acc = vfmaq_f32(*acc, w0, vld1q_f32(xs.as_ptr().add(j)));
+                        *acc = vfmaq_f32(*acc, w1, vld1q_f32(xs.as_ptr().add(j + 4)));
+                        *acc = vfmaq_f32(*acc, w2, vld1q_f32(xs.as_ptr().add(j + 8)));
+                        *acc = vfmaq_f32(*acc, w3, vld1q_f32(xs.as_ptr().add(j + 12)));
                     }
                 }
-                neon_sum(acc)
+                neon_sum(accs[0]) + neon_sum(accs[1]) + neon_sum(accs[2]) + neon_sum(accs[3])
             }
             GgmlType::Q6K => {
                 // 210-byte blocks: ql[128] (packed 4-bit), qh[64] (high 2 bits),
