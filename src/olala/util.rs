@@ -691,7 +691,7 @@ fn batched_dot(
                 sum += if *scalar {
                     crate::q8k::dot_q6_k_q8_k_scalar(b, qb)
                 } else {
-                    crate::q8k::dot_q6_k_q8_k(b, qb)
+                    crate::q8k::dot_q6_k_q8_k_neon(b, qb)
                 }
                 .expect("olala: batched Q6_K dot");
             }
