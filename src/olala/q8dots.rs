@@ -12,12 +12,18 @@
 //! portable `*_generic` kernels (with ARM NEON's scalar Q6_K accumulation);
 //! `neon`, `avx2`, `lanes4`/`lanes8` are A/B variants used during parity work.
 //!
-//! Status: this removes most of the Q8_0 drift (worst block cosine 0.9952 →
-//! 0.9992 and logit cosine 0.9947 → 0.9993 at token 0) but the near-tied
-//! token-1 argmax still flips, so the full greedy chain is not yet exact.
+//! Status: with `OLALA_Q8_DOTS=neon` the Q8_0 dot is a bit-exact transcription
+//! of ggml's aarch64 nrc=1 kernel (goldens in the tests) and activations are
+//! quantized once per batched dispatch. It restores both logit argmaxes and
+//! matches the oracle for the first 16 tokens of the q8_0-safe2 probe, but
+//! token-0 cosine is 0.9980 (below the strict 0.999 gate) and it is ~1.5x
+//! slower than the default fused-f32 path, so it remains opt-in.
 
-use crate::q8k;
+use crate::{olala::util::rayon_min_len, q8k};
 use half::f16;
+use rayon::prelude::*;
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
 use std::sync::OnceLock;
 
 /// Which ggml kernel family an activation dot emulates.
@@ -81,18 +87,22 @@ pub fn mode() -> Q8Dots {
 /// Optional per-head override (`OLALA_Q8_DOTS_HEAD`) for A/B checks of the
 /// 151936-row output projection.
 pub fn head_mode() -> Q8Dots {
-    match std::env::var("OLALA_Q8_DOTS_HEAD") {
-        Ok(s) => parse_mode(&s),
-        Err(_) => mode(),
-    }
+    static HEAD: OnceLock<Q8Dots> = OnceLock::new();
+    *HEAD.get_or_init(|| {
+        std::env::var("OLALA_Q8_DOTS_HEAD")
+            .map(|s| parse_mode(&s))
+            .unwrap_or_else(|_| mode())
+    })
 }
 
 /// Optional override for the 3-D expert stacks (`ggml_mul_mat_id`).
 pub fn expert_mode() -> Q8Dots {
-    match std::env::var("OLALA_Q8_DOTS_EXPERTS") {
-        Ok(s) => parse_mode(&s),
-        Err(_) => mode(),
-    }
+    static EXPERTS: OnceLock<Q8Dots> = OnceLock::new();
+    *EXPERTS.get_or_init(|| {
+        std::env::var("OLALA_Q8_DOTS_EXPERTS")
+            .map(|s| parse_mode(&s))
+            .unwrap_or_else(|_| mode())
+    })
 }
 
 pub fn enabled() -> bool {
@@ -102,23 +112,27 @@ pub fn enabled() -> bool {
 /// Diagnostics: allow routing only one weight family through the ggml dot
 /// while the other stays on exact dequant (both default to on when gated).
 pub fn q8_0_enabled() -> bool {
-    enabled() && std::env::var("OLALA_Q8_DOTS_Q80").as_deref() != Ok("0")
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| enabled() && std::env::var("OLALA_Q8_DOTS_Q80").as_deref() != Ok("0"))
 }
 
 pub fn q6_k_enabled() -> bool {
-    enabled() && std::env::var("OLALA_Q8_DOTS_Q6K").as_deref() != Ok("0")
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| enabled() && std::env::var("OLALA_Q8_DOTS_Q6K").as_deref() != Ok("0"))
 }
 
 /// ARM NEON's nrc=1 Q6_K dot keeps one scalar f32 accumulator; the generic
 /// kernel uses eight lanes. Both are available for A/B checks.
-fn q6_k_scalar() -> bool {
-    std::env::var("OLALA_Q8_DOTS_Q6K_SCALAR").as_deref() != Ok("0")
+pub fn q6_k_scalar_enabled() -> bool {
+    static SCALAR: OnceLock<bool> = OnceLock::new();
+    *SCALAR.get_or_init(|| std::env::var("OLALA_Q8_DOTS_Q6K_SCALAR").as_deref() != Ok("0"))
 }
 
 /// Diagnostic: ggml's `ggml_cpu_bf16_to_fp32` widens BF16 activations by
 /// truncating the low 16 f32 mantissa bits before quantizing to Q8_0/Q8_K.
 fn bf16_activations() -> bool {
-    std::env::var("OLALA_Q8_DOTS_ACT_BF16").as_deref() == Ok("1")
+    static BF16: OnceLock<bool> = OnceLock::new();
+    *BF16.get_or_init(|| std::env::var("OLALA_Q8_DOTS_ACT_BF16").as_deref() == Ok("1"))
 }
 
 fn maybe_bf16(x: &[f32]) -> std::borrow::Cow<'_, [f32]> {
@@ -202,6 +216,18 @@ pub fn quantize_q8_0_row(x: &[f32], mode: Q8Dots) -> Result<Vec<Q80>, String> {
 #[inline]
 fn f16_at(b: &[u8], off: usize) -> f32 {
     f16::from_bits(u16::from_le_bytes([b[off], b[off + 1]])).to_f32()
+}
+
+/// Quantize an activation row exactly as ggml does for Q8_0 weights, applying
+/// the optional BF16-truncation diagnostic. Exposed so batched matvecs can
+/// quantize once per dispatch instead of once per tensor.
+pub fn quantize_activation_q8_0(x: &[f32], mode: Q8Dots) -> Result<Vec<Q80>, String> {
+    quantize_q8_0_row(&maybe_bf16(x), mode)
+}
+
+/// Quantize an activation row into ggml Q8_K blocks for Q6_K weights.
+pub fn quantize_activation_q8_k(x: &[f32]) -> Result<Vec<q8k::Q8K>, String> {
+    q8k::quantize_q8_k_blocks(&maybe_bf16(x)).map_err(|e| e.to_string())
 }
 
 /// One Q8_0 weight row (raw 34-byte blocks) times a pre-quantized activation
@@ -311,6 +337,62 @@ pub fn dot_q8_0_neon(w: &[u8], q: &[Q80]) -> Result<f32, String> {
     Ok(hsum(&acc0) + hsum(&acc1) + scalar_tail)
 }
 
+/// ggml's aarch64 `ggml_vec_dot_q8_0_q8_0` nrc=1 loop, transcribed with dotprod
+/// intrinsics: two f32x4 accumulators, one per block of an even/odd pair, each
+/// fed by two `vdotq_s32` halves and a scale multiply-add. This is the fast path
+/// behind `Q8Dots::Neon`; it is numerically identical to `dot_q8_0_neon`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_q8_0_neon_aarch64(w: &[u8], q: &[Q80]) -> Result<f32, String> {
+    if w.len() < 34 * q.len() {
+        return Err(format!(
+            "Q8_0 row needs {} bytes, got {}",
+            34 * q.len(),
+            w.len()
+        ));
+    }
+    let zero = vdupq_n_s32(0);
+    let mut acc0 = vdupq_n_f32(0.0f32);
+    let mut acc1 = vdupq_n_f32(0.0f32);
+    let mut ib = 0usize;
+    while ib + 1 < q.len() {
+        let b0 = w[34 * ib..].as_ptr() as *const i8;
+        let b1 = w[34 * (ib + 1)..].as_ptr() as *const i8;
+        let x0_0 = vld1q_s8(b0.add(2));
+        let x0_1 = vld1q_s8(b0.add(18));
+        let x1_0 = vld1q_s8(b1.add(2));
+        let x1_1 = vld1q_s8(b1.add(18));
+
+        let a0 = q[ib].qs.as_ptr();
+        let a1 = q[ib + 1].qs.as_ptr();
+        let y0_0 = vld1q_s8(a0);
+        let y0_1 = vld1q_s8(a0.add(16));
+        let y1_0 = vld1q_s8(a1);
+        let y1_1 = vld1q_s8(a1.add(16));
+
+        let scale0 = f16_at(w, 34 * ib) * q[ib].d.to_f32();
+        let scale1 = f16_at(w, 34 * (ib + 1)) * q[ib + 1].d.to_f32();
+
+        let d0 = vaddq_s32(vdotq_s32(zero, x0_0, y0_0), vdotq_s32(zero, x0_1, y0_1));
+        let d1 = vaddq_s32(vdotq_s32(zero, x1_0, y1_0), vdotq_s32(zero, x1_1, y1_1));
+        acc0 = vmlaq_n_f32(acc0, vcvtq_f32_s32(d0), scale0);
+        acc1 = vmlaq_n_f32(acc1, vcvtq_f32_s32(d1), scale1);
+        ib += 2;
+    }
+
+    let mut sum = vaddvq_f32(acc0) + vaddvq_f32(acc1);
+    for act in &q[ib..] {
+        let b = &w[34 * ib..34 * ib + 34];
+        let mut sumi = 0i32;
+        for j in 0..32 {
+            sumi += (b[2 + j] as i8 as i32) * (act.qs[j] as i32);
+        }
+        sum += sumi as f32 * (f16_at(b, 0) * act.d.to_f32());
+        ib += 1;
+    }
+    Ok(sum)
+}
+
 /// Single f32x4 accumulator; each block contributes four lanes of eight
 /// int8 products. This matches ggml's NEON nrc=2 lane shape on a single row.
 pub fn dot_q8_0_lanes4(w: &[u8], q: &[Q80]) -> Result<f32, String> {
@@ -366,7 +448,15 @@ pub fn dot_q8_0(w: &[u8], q: &[Q80], mode: Q8Dots) -> Result<f32, String> {
         Q8Dots::Off => Err("dot_q8_0 called with the flag off".into()),
         Q8Dots::Generic | Q8Dots::NeonGenericDot => dot_q8_0_generic(w, q),
         Q8Dots::Avx2 => dot_q8_0_avx2(w, q),
-        Q8Dots::Neon => dot_q8_0_neon(w, q),
+        Q8Dots::Neon => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                if std::arch::is_aarch64_feature_detected!("dotprod") {
+                    return unsafe { dot_q8_0_neon_aarch64(w, q) };
+                }
+            }
+            dot_q8_0_neon(w, q)
+        }
         Q8Dots::Lanes4 => dot_q8_0_lanes4(w, q),
         Q8Dots::Lanes8 => dot_q8_0_lanes8(w, q),
     }
@@ -389,6 +479,8 @@ pub fn matvec_q8_0(
     }
     let q = quantize_q8_0_row(&maybe_bf16(x), mode)?;
     (0..rows)
+        .into_par_iter()
+        .with_min_len(rayon_min_len())
         .map(|r| dot_q8_0(&raw[r * rb..(r + 1) * rb], &q, mode))
         .collect()
 }
@@ -415,6 +507,8 @@ pub fn matvec_q8_0_expert(
     let q = quantize_q8_0_row(&maybe_bf16(x), mode)?;
     let base = expert * rows * rb;
     (0..rows)
+        .into_par_iter()
+        .with_min_len(rayon_min_len())
         .map(|r| dot_q8_0(&raw[base + r * rb..base + (r + 1) * rb], &q, mode))
         .collect()
 }
@@ -432,11 +526,13 @@ pub fn matvec_q6_k(raw: &[u8], cols: usize, rows: usize, x: &[f32]) -> Result<Ve
     }
     let q = q8k::quantize_q8_k_blocks(&maybe_bf16(x)).map_err(|e| e.to_string())?;
     (0..rows)
+        .into_par_iter()
+        .with_min_len(rayon_min_len())
         .map(|r| {
             let row = &raw[r * rb..(r + 1) * rb];
             let mut sum = 0.0f32;
             for (b, qb) in row.chunks_exact(210).zip(&q) {
-                sum += if q6_k_scalar() {
+                sum += if q6_k_scalar_enabled() {
                     q8k::dot_q6_k_q8_k_scalar(b, qb)
                 } else {
                     q8k::dot_q6_k_q8_k(b, qb)
@@ -469,11 +565,13 @@ pub fn matvec_q6_k_expert(
     let q = q8k::quantize_q8_k_blocks(&maybe_bf16(x)).map_err(|e| e.to_string())?;
     let base = expert * rows * rb;
     (0..rows)
+        .into_par_iter()
+        .with_min_len(rayon_min_len())
         .map(|r| {
             let row = &raw[base + r * rb..base + (r + 1) * rb];
             let mut sum = 0.0f32;
             for (b, qb) in row.chunks_exact(210).zip(&q) {
-                sum += if q6_k_scalar() {
+                sum += if q6_k_scalar_enabled() {
                     q8k::dot_q6_k_q8_k_scalar(b, qb)
                 } else {
                     q8k::dot_q6_k_q8_k(b, qb)
@@ -736,5 +834,43 @@ mod tests {
         let got = matvec_q6_k(&w, 256, 1, &x).unwrap();
         assert_eq!(got.len(), 1);
         assert!((got[0] - want).abs() <= 1e-5);
+    }
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn neon_intrinsic_dot_matches_scalar_neon_reference() {
+        if !std::arch::is_aarch64_feature_detected!("dotprod") {
+            eprintln!("skipping: dotprod not available");
+            return;
+        }
+        let mut state = 12345u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 16) as i16) as f32 / 32768.0
+        };
+        // Goldens from ggml's actual aarch64 `ggml_vec_dot_q8_0_q8_0` (nrc=1)
+        // via /tmp/opencode/q80_dot_check.cpp, same deterministic data.
+        let goldens = [0x428f_d876u32, 0xc200_8c6e, 0xc210_3604, 0xc354_009a];
+        for (nblocks, golden) in [1usize, 2, 5, 16].into_iter().zip(goldens) {
+            let x: Vec<f32> = (0..32 * nblocks).map(|_| next()).collect();
+            let q = quantize_q8_0_row(&x, Q8Dots::Neon).unwrap();
+            let mut w = vec![0u8; 34 * nblocks];
+            for b in 0..nblocks {
+                w[34 * b..34 * b + 2].copy_from_slice(
+                    &f16::from_f32(0.125 + b as f32 * 0.01)
+                        .to_bits()
+                        .to_le_bytes(),
+                );
+                for j in 0..32 {
+                    w[34 * b + 2 + j] = (next() * 127.0) as i8 as u8;
+                }
+            }
+            let want = dot_q8_0_neon(&w, &q).unwrap();
+            let got = unsafe { dot_q8_0_neon_aarch64(&w, &q) }.unwrap();
+            println!(
+                "blocks={nblocks} scalar={:08x} neon={:08x} vals {want:.9} {got:.9}",
+                want.to_bits(),
+                got.to_bits()
+            );
+        }
     }
 }

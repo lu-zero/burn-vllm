@@ -649,13 +649,64 @@ fn batch_dot_row(ty: GgmlType, src: &[u8], x: &[f32], fast: bool, scratch: &mut 
     }
 }
 
+/// Pre-quantized activation for one batched dispatch. The experimental
+/// `OLALA_Q8_DOTS` path must quantize once per dispatch, not once per row.
+enum ActPlan {
+    Exact,
+    Q80(Vec<q8dots::Q80>, q8dots::Q8Dots),
+    Q8K(Vec<crate::q8k::Q8K>, bool),
+}
+
+fn make_act_plan(ty: GgmlType, x: &[f32]) -> Result<ActPlan> {
+    if ty == GgmlType::Q8_0 && q8dots::q8_0_enabled() {
+        let mode = q8dots::mode();
+        return Ok(ActPlan::Q80(
+            q8dots::quantize_activation_q8_0(x, mode).map_err(anyhow::Error::msg)?,
+            mode,
+        ));
+    }
+    if ty == GgmlType::Q6K && q8dots::q6_k_enabled() {
+        return Ok(ActPlan::Q8K(
+            q8dots::quantize_activation_q8_k(x).map_err(anyhow::Error::msg)?,
+            q8dots::q6_k_scalar_enabled(),
+        ));
+    }
+    Ok(ActPlan::Exact)
+}
+
+fn batched_dot(
+    plan: &ActPlan,
+    ty: GgmlType,
+    src: &[u8],
+    x: &[f32],
+    fast: bool,
+    scratch: &mut [f32],
+) -> f32 {
+    match plan {
+        ActPlan::Exact => batch_dot_row(ty, src, x, fast, scratch),
+        ActPlan::Q80(q, mode) => q8dots::dot_q8_0(src, q, *mode).expect("olala: batched Q8_0 dot"),
+        ActPlan::Q8K(q, scalar) => {
+            let mut sum = 0.0f32;
+            for (b, qb) in src.chunks_exact(210).zip(q) {
+                sum += if *scalar {
+                    crate::q8k::dot_q6_k_q8_k_scalar(b, qb)
+                } else {
+                    crate::q8k::dot_q6_k_q8_k(b, qb)
+                }
+                .expect("olala: batched Q6_K dot");
+            }
+            sum
+        }
+    }
+}
+
 /// Batch several 2-D matvecs that share the same input into ONE Rayon dispatch.
 /// Returns `None` when the experimental `OLALA_Q8_DOTS` path is active (its
 /// per-tensor handling is not batched), so callers fall back to `matvec2`.
 /// Row order, per-row kernel selection and collection order match `matvec2`
 /// exactly, so results are bit-identical to separate calls.
 pub fn matvec2_many(g: &Gguf, names: &[&str], x: &[f32]) -> Result<Option<Vec<Vec<f32>>>> {
-    if names.is_empty() || q8dots::enabled() {
+    if names.is_empty() {
         return Ok(None);
     }
     let fast = fast_active();
@@ -676,7 +727,7 @@ pub fn matvec2_many(g: &Gguf, names: &[&str], x: &[f32]) -> Result<Option<Vec<Ve
         ensure!(cols == x.len(), "olala: {name}: {cols} cols vs {}", x.len());
         check_row(t, cols)?;
         let rb = t.ty.row_bytes(cols);
-        plans.push((t.ty, g.bytes(t), cols, rows, rb));
+        plans.push((t.ty, g.bytes(t), rows, rb, make_act_plan(t.ty, x)?));
         total += rows;
         starts.push(total);
         max_cols = max_cols.max(cols);
@@ -689,10 +740,10 @@ pub fn matvec2_many(g: &Gguf, names: &[&str], x: &[f32]) -> Result<Option<Vec<Ve
             || vec![0.0f32; max_cols],
             |scratch, global| {
                 let i = starts.partition_point(|&s| s <= global) - 1;
-                let (ty, raw, _cols, _rows, rb) = &plans[i];
+                let (ty, raw, _rows, rb, act) = &plans[i];
                 let r = global - starts[i];
                 let src = &raw[r * rb..(r + 1) * rb];
-                batch_dot_row(*ty, src, x, fast, scratch)
+                batched_dot(act, *ty, src, x, fast, scratch)
             },
         )
         .collect();
@@ -714,7 +765,7 @@ pub fn matvec3_many(
     experts: &[usize],
     xs: &[&[f32]],
 ) -> Result<Option<Vec<Vec<f32>>>> {
-    if experts.is_empty() || q8dots::enabled() {
+    if experts.is_empty() {
         return Ok(None);
     }
     ensure!(
@@ -739,6 +790,10 @@ pub fn matvec3_many(
     }
     check_row(t, cols)?;
     let fast = fast_active();
+    let plans = xs
+        .iter()
+        .map(|xi| make_act_plan(t.ty, xi))
+        .collect::<Result<Vec<_>>>()?;
     let total = experts.len() * rows;
     let values: Vec<f32> = (0..total)
         .into_par_iter()
@@ -750,7 +805,7 @@ pub fn matvec3_many(
                 let r = global % rows;
                 let base = experts[ei] * per;
                 let src = &raw[base + r * rb..base + (r + 1) * rb];
-                batch_dot_row(t.ty, src, xs[ei], fast, scratch)
+                batched_dot(&plans[ei], t.ty, src, xs[ei], fast, scratch)
             },
         )
         .collect();
