@@ -368,9 +368,17 @@ fn fused_dot_neon(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
                 // sc[16] (i8 scales), d (f16). The scalar kernel decodes in ggml
                 // order l, l+32, l+64, l+96 into a 256-f32 scratch row and then
                 // walks it; here every 16-element half is decoded straight into
-                // f32x4 words and FMAs into the same four-wide accumulator. The
+                // f32x4 words. Rotate the eight quarter-groups across four
+                // independent accumulators to shorten the FMA dependency chain;
+                // reduction order differs, so parity is gated end-to-end. The
                 // scale of a 16-element half is constant (`d * sc`), matching
                 // the scalar `(d * sc) * q` rounding.
+                let mut accs = [
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                ];
                 for (blk, xs) in src.chunks_exact(210).zip(x.chunks_exact(256)) {
                     let ql = blk.as_ptr();
                     let qh = blk.as_ptr().add(128);
@@ -384,10 +392,11 @@ fn fused_dot_neon(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
                             let qbase = ql.add(64 * n + 32 * (k % 2));
                             let hbase = qh.add(32 * n);
                             let xbase = xs.as_ptr().add(128 * n + 32 * k);
+                            let acc = &mut accs[(2 * n + k) % 4];
                             for half in 0..2usize {
                                 let scale = d * *sc.add(8 * n + 2 * k + half) as i8 as f32;
                                 q6k_16(
-                                    &mut acc,
+                                    acc,
                                     qbase.add(16 * half),
                                     hbase.add(16 * half),
                                     xbase.add(16 * half),
@@ -399,7 +408,7 @@ fn fused_dot_neon(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
                         }
                     }
                 }
-                neon_sum(acc)
+                neon_sum(accs[0]) + neon_sum(accs[1]) + neon_sum(accs[2]) + neon_sum(accs[3])
             }
             _ => fused_dot(ty, src, x),
         }
