@@ -121,11 +121,11 @@ pub fn q6_k_enabled() -> bool {
     *ENABLED.get_or_init(|| enabled() && std::env::var("OLALA_Q8_DOTS_Q6K").as_deref() != Ok("0"))
 }
 
-/// ARM NEON's nrc=1 Q6_K dot keeps one scalar f32 accumulator; the generic
-/// kernel uses eight lanes. Both are available for A/B checks.
+/// Use the scalar Q6_K dot instead of the ggml-exact ARM NEON nrc=1 kernel.
+/// Default off (NEON on aarch64, scalar fallback elsewhere); `=1` forces scalar.
 pub fn q6_k_scalar_enabled() -> bool {
     static SCALAR: OnceLock<bool> = OnceLock::new();
-    *SCALAR.get_or_init(|| std::env::var("OLALA_Q8_DOTS_Q6K_SCALAR").as_deref() != Ok("0"))
+    *SCALAR.get_or_init(|| std::env::var("OLALA_Q8_DOTS_Q6K_SCALAR").as_deref() == Ok("1"))
 }
 
 /// Diagnostic: ggml's `ggml_cpu_bf16_to_fp32` widens BF16 activations by
@@ -535,7 +535,7 @@ pub fn matvec_q6_k(raw: &[u8], cols: usize, rows: usize, x: &[f32]) -> Result<Ve
                 sum += if q6_k_scalar_enabled() {
                     q8k::dot_q6_k_q8_k_scalar(b, qb)
                 } else {
-                    q8k::dot_q6_k_q8_k(b, qb)
+                    q8k::dot_q6_k_q8_k_neon(b, qb)
                 }
                 .map_err(|e| e.to_string())?;
             }
@@ -574,7 +574,7 @@ pub fn matvec_q6_k_expert(
                 sum += if q6_k_scalar_enabled() {
                     q8k::dot_q6_k_q8_k_scalar(b, qb)
                 } else {
-                    q8k::dot_q6_k_q8_k(b, qb)
+                    q8k::dot_q6_k_q8_k_neon(b, qb)
                 }
                 .map_err(|e| e.to_string())?;
             }
