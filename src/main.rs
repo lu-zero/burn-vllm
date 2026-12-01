@@ -182,10 +182,6 @@ fn main() -> Result<()> {
     if args.cpu_threads == Some(0) {
         bail!("--cpu-threads must be greater than zero");
     }
-    // Publish all CPU thread shares before any pool (Rayon, MOE_POOL, Tokio) initializes.
-    threads::CpuBudget::from_env()
-        .with_total(args.cpu_threads)
-        .init();
     if args.prompts.is_empty() {
         args.prompts
             .push("Explain in two sentences why the sky is blue.".into());
@@ -195,6 +191,18 @@ fn main() -> Result<()> {
     let model_path = args.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into());
     let gguf = model_loader::Gguf::open(&model_path)
         .or_else(|_| model_loader::Gguf::open_allow_split(&model_path))?;
+    // Olala is CPU-only and never touches the MOE or server pools, so give its
+    // entire --cpu-threads budget to decode before any pool initializes.
+    if gguf.architecture()? == "olala"
+        && std::env::var_os("BURN_DECODE_ALL_THREADS").is_none()
+    {
+        // SAFETY: single-threaded startup, before Rayon/Tokio initialization.
+        unsafe { std::env::set_var("BURN_DECODE_ALL_THREADS", "1") };
+    }
+    // Publish all CPU thread shares before any pool (Rayon, MOE_POOL, Tokio) initializes.
+    threads::CpuBudget::from_env()
+        .with_total(args.cpu_threads)
+        .init();
     // Olala CPU forward: greedy decode with explicit prompt IDs. Like Hy4, this runs
     // before a GPU device is created (the whole architecture is CPU-only).
     if gguf.architecture()? == "olala" {
