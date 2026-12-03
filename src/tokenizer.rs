@@ -436,7 +436,7 @@ mod tests {
             eprintln!("skipping: {} not present", path.display());
             return None;
         }
-        let g = Gguf::open(path).unwrap();
+        let g = Gguf::open_allow_split(path).unwrap();
         assert_eq!(g.meta_str("tokenizer.ggml.pre").unwrap(), "hy_v4");
         Some(Tokenizer::from_gguf(&g).unwrap())
     }

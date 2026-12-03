@@ -182,7 +182,8 @@ fn main() -> Result<()> {
     env_logger::init();
     enable_kernel_cache();
     let model_path = args.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into());
-    let gguf = lm_loader::Gguf::open(&model_path)?;
+    let gguf = lm_loader::Gguf::open(&model_path)
+        .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?;
     // Hy4-flash CPU forward (P2): greedy decode with explicit prompt IDs.
     if gguf.architecture()? == "hy_v4_flash" {
         let cfg = hy4::Config::from_gguf(&gguf)?;
