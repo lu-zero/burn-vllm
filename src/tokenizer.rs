@@ -1,5 +1,5 @@
 //! Byte-level BPE tokenizer built from GGUF `tokenizer.ggml.*` metadata (gpt2 model,
-//! qwen35 pre-tokenizer).
+//! qwen35 pre-tokenizer) or from a Hugging Face `tokenizer.json` (Tekken / Clipstral).
 
 use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
@@ -22,6 +22,10 @@ pub struct Tokenizer {
     /// emitted as one token instead of being split into byte symbols and merged.
     ignore_merges: bool,
     pub eos: u32,
+    /// Special ids the model wraps around one sequence (HF post-processor template,
+    /// e.g. `<s> ... </s>`); empty for GGUF tokenizers.
+    prefix_ids: Vec<u32>,
+    suffix_ids: Vec<u32>,
 }
 
 fn bytes_to_unicode() -> [char; 256] {
@@ -39,6 +43,80 @@ fn bytes_to_unicode() -> [char; 256] {
         };
     }
     map
+}
+
+/// The `Split` regex of an HF pre-tokenizer chain (`Sequence[Split, ByteLevel]` or a bare
+/// `Split`), as used by byte-level BPE models.
+fn hf_split_regex(pre: &serde_json::Value) -> Result<String> {
+    let mut parts: Vec<&serde_json::Value> = Vec::new();
+    match pre["type"].as_str() {
+        Some("Sequence") => parts.extend(
+            pre["pretokenizers"]
+                .as_array()
+                .context("pre_tokenizer sequence")?,
+        ),
+        Some(_) => parts.push(pre),
+        None => bail!("missing pre_tokenizer"),
+    }
+    let mut regex = None;
+    for p in parts {
+        match p["type"].as_str() {
+            Some("Split") => {
+                if p["behavior"].as_str().unwrap_or("Isolated") != "Isolated" {
+                    bail!("only isolated Split pre-tokenizers are supported");
+                }
+                regex = Some(
+                    p["pattern"]["Regex"]
+                        .as_str()
+                        .context("Split regex pattern")?
+                        .to_owned(),
+                );
+            }
+            Some("ByteLevel") => {
+                if p["add_prefix_space"].as_bool().unwrap_or(false) {
+                    bail!("ByteLevel add_prefix_space is not supported");
+                }
+            }
+            other => bail!("unsupported pre-tokenizer {other:?}"),
+        }
+    }
+    regex.context("pre-tokenizer has no Split regex")
+}
+
+/// Prefix/suffix special ids from a `TemplateProcessing` post-processor's single-sequence
+/// template (e.g. `<s> A </s>`).
+fn hf_sequence_specials(post: &serde_json::Value) -> (Vec<u32>, Vec<u32>) {
+    let Some(single) = post["single"].as_array() else {
+        return (Vec::new(), Vec::new());
+    };
+    let resolve = |entry: &serde_json::Value| -> Vec<u32> {
+        let Some(name) = entry["SpecialToken"]["id"].as_str() else {
+            return Vec::new();
+        };
+        post["special_tokens"][name]["ids"]
+            .as_array()
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|v| v.as_u64().map(|i| i as u32))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (mut prefix, mut suffix) = (Vec::new(), Vec::new());
+    let mut seen_seq = false;
+    for entry in single {
+        if entry.get("Sequence").is_some() {
+            seen_seq = true;
+            continue;
+        }
+        let ids = resolve(entry);
+        if seen_seq {
+            suffix.extend(ids);
+        } else {
+            prefix.extend(ids);
+        }
+    }
+    (prefix, suffix)
 }
 
 impl Tokenizer {
@@ -106,7 +184,110 @@ impl Tokenizer {
             pre: Regex::new(QWEN35_PRE)?,
             ignore_merges,
             eos,
+            prefix_ids: Vec::new(),
+            suffix_ids: Vec::new(),
         })
+    }
+
+    /// Load a Hugging Face `tokenizer.json` (byte-level BPE, e.g. Tekken). Supports a
+    /// `Split` regex pre-tokenizer followed by `ByteLevel`, the layout Clipstral ships.
+    pub fn from_hf_json(path: &std::path::Path) -> Result<Self> {
+        let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let json: serde_json::Value =
+            serde_json::from_slice(&raw).context("parsing tokenizer.json")?;
+        let model = &json["model"];
+        if model["type"].as_str() != Some("BPE") {
+            bail!("unsupported tokenizer.json model type {:?}", model["type"]);
+        }
+        if json["normalizer"].is_object() {
+            bail!("tokenizer.json normalizers are not supported");
+        }
+
+        let pre = hf_split_regex(&json["pre_tokenizer"])?;
+        let vocab_json = model["vocab"]
+            .as_object()
+            .context("tokenizer.json model.vocab")?;
+        let vocab: HashMap<String, u32> = vocab_json
+            .iter()
+            .map(|(k, v)| {
+                let id = v.as_u64().context("vocab id")? as u32;
+                Ok((k.clone(), id))
+            })
+            .collect::<Result<_>>()?;
+        let mut merges = HashMap::new();
+        let merge_list = model["merges"].as_array().context("tokenizer.json merges")?;
+        for (rank, m) in merge_list.iter().enumerate() {
+            let (a, b) = match m {
+                serde_json::Value::String(s) => s.split_once(' ').context("bad merge")?,
+                serde_json::Value::Array(p) if p.len() == 2 => (
+                    p[0].as_str().context("merge part")?,
+                    p[1].as_str().context("merge part")?,
+                ),
+                _ => bail!("bad merge entry {m}"),
+            };
+            let (Some(&ia), Some(&ib), Some(&im)) =
+                (vocab.get(a), vocab.get(b), vocab.get(&format!("{a}{b}")))
+            else {
+                continue;
+            };
+            merges.entry((ia, ib)).or_insert((rank as u32, im));
+        }
+
+        let added = json["added_tokens"].as_array().map_or(&[][..], Vec::as_slice);
+        let max_id = added
+            .iter()
+            .filter_map(|a| a["id"].as_u64())
+            .chain(vocab.values().map(|&i| i as u64))
+            .max()
+            .context("empty vocabulary")? as usize;
+        let mut tokens = vec![String::new(); max_id + 1];
+        for (s, &i) in &vocab {
+            tokens[i as usize] = s.clone();
+        }
+        let mut is_special = vec![false; max_id + 1];
+        let mut specials = Vec::new();
+        for a in added {
+            let (Some(id), Some(content)) = (a["id"].as_u64(), a["content"].as_str()) else {
+                continue;
+            };
+            tokens[id as usize] = content.to_owned();
+            if a["special"].as_bool().unwrap_or(false) {
+                is_special[id as usize] = true;
+                specials.push((content.to_owned(), id as u32));
+            }
+        }
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let (prefix_ids, suffix_ids) = hf_sequence_specials(&json["post_processor"]);
+        let eos = suffix_ids.last().copied().unwrap_or(2);
+
+        let byte_to_char = bytes_to_unicode();
+        let char_to_byte = byte_to_char
+            .iter()
+            .enumerate()
+            .map(|(b, &c)| (c, b as u8))
+            .collect();
+        Ok(Self {
+            tokens,
+            vocab,
+            merges,
+            specials,
+            is_special,
+            byte_to_char,
+            char_to_byte,
+            pre: Regex::new(&pre)?,
+            ignore_merges: model["ignore_merges"].as_bool().unwrap_or(false),
+            eos,
+            prefix_ids,
+            suffix_ids,
+        })
+    }
+
+    /// Encode one sequence with the model's special prefix/suffix tokens (`<s>` ... `</s>`).
+    pub fn encode_sequence(&self, text: &str) -> Result<Vec<u32>> {
+        let mut ids = self.prefix_ids.clone();
+        ids.extend(self.encode(text)?);
+        ids.extend_from_slice(&self.suffix_ids);
+        Ok(ids)
     }
 
     pub fn token_id(&self, s: &str) -> Option<u32> {
@@ -145,16 +326,22 @@ impl Tokenizer {
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
         for m in self.pre.find_iter(text) {
             let piece = m?.as_str();
-            if self.ignore_merges
-                && let Some(&id) = self.vocab.get(piece)
-            {
-                out.push(id);
-                continue;
-            }
-            let mut syms: Vec<u32> = piece
+            // Byte-level pieces are matched against the vocab after the byte-to-unicode
+            // mapping (HF `ignore_merges` / tiktoken semantics), not verbatim.
+            let mapped: Vec<char> = piece
                 .bytes()
-                .map(|b| {
-                    let c = self.byte_to_char[b as usize];
+                .map(|b| self.byte_to_char[b as usize])
+                .collect();
+            if self.ignore_merges {
+                let s: String = mapped.iter().collect();
+                if let Some(&id) = self.vocab.get(&s) {
+                    out.push(id);
+                    continue;
+                }
+            }
+            let mut syms: Vec<u32> = mapped
+                .iter()
+                .map(|c| {
                     self.vocab
                         .get(c.encode_utf8(&mut [0; 4]) as &str)
                         .copied()
@@ -216,5 +403,99 @@ mod tests {
         assert_eq!(ids[0], tok.token_id("<|im_start|>").unwrap());
         // Digits split one per token (\p{N} alternative).
         assert_eq!(tok.encode("123").unwrap().len(), 3);
+    }
+
+    fn write_json(name: &str, json: serde_json::Value) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "burn-vllm-{name}-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        path
+    }
+
+    fn hf_json(ignore_merges: bool, merges: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "added_tokens": [
+                {"id": 0, "content": "<unk>", "special": true},
+                {"id": 1, "content": "<s>", "special": true},
+                {"id": 2, "content": "</s>", "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": "\\s*[^\\s]+"}, "behavior": "Isolated"},
+                {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false}
+            ]},
+            "post_processor": {"type": "TemplateProcessing",
+                "single": [
+                    {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                    {"SpecialToken": {"id": "</s>", "type_id": 0}}
+                ],
+                "special_tokens": {
+                    "<s>": {"id": "<s>", "ids": [1], "tokens": ["<s>"]},
+                    "</s>": {"id": "</s>", "ids": [2], "tokens": ["</s>"]}
+                }},
+            "model": {
+                "type": "BPE",
+                "ignore_merges": ignore_merges,
+                "vocab": {"<unk>": 0, "<s>": 1, "</s>": 2, "h": 3, "i": 4, "hi": 5, "Ġthere": 6},
+                "merges": merges
+            }
+        })
+    }
+
+    #[test]
+    fn hf_tokenizer_json() {
+        // ignore_merges: a piece present verbatim in the vocab skips the merge loop.
+        let path = write_json(
+            "tok-ignore",
+            hf_json(true, serde_json::json!([["h", "i"]])),
+        );
+        let tok = Tokenizer::from_hf_json(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(tok.encode("hi there").unwrap(), vec![5, 6]);
+        assert_eq!(tok.encode_sequence("hi").unwrap(), vec![1, 5, 2]);
+        assert_eq!(tok.eos, 2);
+
+        // Without ignore_merges the byte symbols are merged by rank.
+        let path = write_json("tok-merge", hf_json(false, serde_json::json!([["h", "i"]])));
+        let tok = Tokenizer::from_hf_json(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(tok.encode("hi").unwrap(), vec![5]);
+
+        let path = write_json("tok-nomerge", hf_json(false, serde_json::json!([])));
+        let tok = Tokenizer::from_hf_json(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(tok.encode("hi").unwrap(), vec![3, 4]);
+    }
+
+    /// `BURN_TEST_TOKENIZER_JSON=path/to/tokenizer.json` exercises the real Tekken file.
+    #[test]
+    fn real_tokenizer_json() {
+        let Ok(path) = std::env::var("BURN_TEST_TOKENIZER_JSON") else {
+            return;
+        };
+        let tok = Tokenizer::from_hf_json(std::path::Path::new(&path)).unwrap();
+        // Reference ids from HF `tokenizers` on the published file.
+        for (text, want) in [
+            (
+                "Hello, world! naïve café 東京 🚀",
+                vec![
+                    1, 22177, 1044, 4304, 1033, 98355, 35858, 48798, 119685, 1154, 1128, 2,
+                ],
+            ),
+            ("hi there", vec![1, 8101, 2156, 2]),
+            ("What is the capital of France?", vec![1, 7493, 1395, 1278, 8961, 1307, 5498, 1063, 2]),
+        ] {
+            let ids = tok.encode_sequence(text).unwrap();
+            assert_eq!(ids, want, "{text}");
+            // Round-trip through the byte-level decoder.
+            let bytes: Vec<u8> = ids[1..ids.len() - 1]
+                .iter()
+                .flat_map(|&i| tok.token_bytes(i))
+                .collect();
+            assert_eq!(String::from_utf8(bytes).unwrap(), text);
+        }
     }
 }
