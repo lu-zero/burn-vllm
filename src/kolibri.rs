@@ -6,9 +6,9 @@
 //! a sigmoid-routed top-6 MoE with an always-on ungated shared expert.
 
 use crate::cpu_moe::{QuantX, dot_q8};
-use crate::gguf::{Gguf, TensorInfo};
 use crate::quant::GgmlType;
 use anyhow::{Result, ensure};
+use model_loader::{Gguf, TensorInfo};
 use rayon::prelude::*;
 
 fn dims<'a>(g: &'a Gguf, name: &str, want: &[u64]) -> Result<&'a TensorInfo> {
@@ -168,7 +168,7 @@ fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32], qx: Option<&QuantX>) -> Vec<f32
             &owned
         }
     };
-    let rb = t.ty.row_bytes(cols);
+    let rb = t.ty.row_bytes(cols).expect("kolibri: row_bytes");
     (0..rows)
         .into_par_iter()
         .with_min_len(16)
@@ -248,7 +248,7 @@ impl<'a> Model<'a> {
             let w: &[f32] = bytemuck::cast_slice(&raw[e * per..(e + 1) * per]);
             return matvec_f32(w, rows, cols, x);
         }
-        let rb = t.ty.row_bytes(cols);
+        let rb = t.ty.row_bytes(cols).expect("kolibri: row_bytes");
         let per = rows * rb;
         let owned;
         let qx = match qx {
@@ -282,7 +282,7 @@ impl<'a> Model<'a> {
                 };
                 let (t, raw) = ws[wi];
                 let cols = t.dims[0] as usize;
-                let rb = t.ty.row_bytes(cols);
+                let rb = t.ty.row_bytes(cols).expect("kolibri: row_bytes");
                 *dst = dot_q8(t.ty, &raw[row * rb..(row + 1) * rb], qx, x);
             });
         let mut out = Vec::with_capacity(3);
@@ -298,7 +298,7 @@ impl<'a> Model<'a> {
     fn expert_seq(t: &TensorInfo, raw: &[u8], e: usize, x: &[f32], qx: &QuantX) -> Vec<f32> {
         let cols = t.dims[0] as usize;
         let rows = t.dims[1] as usize;
-        let rb = t.ty.row_bytes(cols);
+        let rb = t.ty.row_bytes(cols).expect("kolibri: row_bytes");
         let per = rows * rb;
         let base = &raw[e * per..(e + 1) * per];
         (0..rows)
@@ -347,7 +347,7 @@ impl<'a> Model<'a> {
         let pos = st.pos;
         Self::ensure_rope(st, cfg, pos);
         let (et, eraw) = self.tensor("token_embd.weight")?;
-        let rb = et.ty.row_bytes(cfg.hidden);
+        let rb = et.ty.row_bytes(cfg.hidden).expect("kolibri: row_bytes");
         let mut emb = vec![0.0f32; cfg.hidden];
         crate::quant::dequant(
             et.ty,
