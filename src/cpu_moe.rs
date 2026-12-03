@@ -1683,7 +1683,7 @@ mod neon {
 
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq2s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
-        use crate::iq_grids::IQ2S_GRID;
+        use model_loader::iq_grids::IQ2S_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 82);
@@ -1728,7 +1728,7 @@ mod neon {
 
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq2xxs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
-        use crate::iq_grids::IQ2XXS_GRID;
+        use model_loader::iq_grids::IQ2XXS_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 66);
@@ -1765,7 +1765,7 @@ mod neon {
 
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq2xs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
-        use crate::iq_grids::IQ2XS_GRID;
+        use model_loader::iq_grids::IQ2XS_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 74);
@@ -1823,7 +1823,7 @@ mod neon {
 
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq3s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
-        use crate::iq_grids::IQ3S_GRID;
+        use model_loader::iq_grids::IQ3S_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 110);
@@ -1861,7 +1861,7 @@ mod neon {
 
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq3xxs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
-        use crate::iq_grids::IQ3XXS_GRID;
+        use model_loader::iq_grids::IQ3XXS_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 98);
@@ -2418,7 +2418,7 @@ mod neon {
 
         #[test]
         fn iq2s_neon_matches_ordered_scalar() {
-            use crate::iq_grids::IQ2S_GRID;
+            use model_loader::iq_grids::IQ2S_GRID;
             if !dotprod_available() {
                 return;
             }
@@ -2457,7 +2457,7 @@ mod neon {
 
         #[test]
         fn iq2xxs_neon_matches_ordered_scalar() {
-            use crate::iq_grids::IQ2XXS_GRID;
+            use model_loader::iq_grids::IQ2XXS_GRID;
             if !dotprod_available() {
                 return;
             }
@@ -2491,7 +2491,7 @@ mod neon {
 
         #[test]
         fn iq2xs_neon_matches_ordered_scalar() {
-            use crate::iq_grids::IQ2XS_GRID;
+            use model_loader::iq_grids::IQ2XS_GRID;
             if !dotprod_available() {
                 return;
             }
@@ -2527,7 +2527,7 @@ mod neon {
 
         #[test]
         fn iq3s_neon_matches_ordered_scalar() {
-            use crate::iq_grids::IQ3S_GRID;
+            use model_loader::iq_grids::IQ3S_GRID;
             if !dotprod_available() {
                 return;
             }
@@ -2566,7 +2566,7 @@ mod neon {
 
         #[test]
         fn iq3xxs_neon_matches_ordered_scalar() {
-            use crate::iq_grids::IQ3XXS_GRID;
+            use model_loader::iq_grids::IQ3XXS_GRID;
             if !dotprod_available() {
                 return;
             }
