@@ -732,13 +732,14 @@ mod tests {
         let mut block = [0u8; 24];
         block[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
         block[2..4].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
-        block[4] = 0b1010_0100; // high bits for values 0..8 (bit 0 clear, bit 2 set)
-        block[8] = 0x10; // value 0 low nibble 0, value 1 low nibble 1
+        block[4] = 0b1010_0100; // qh bit 2 set: value 2 has high bit 16
+        block[8] = 0x10; // value 0 low nibble 0, value 16 low nibble 1 (not value 1!)
         let mut out = [0f32; 32];
         dequant(GgmlType::Q5_1, &block, &mut out).unwrap();
         assert_eq!(out[0], 1.0); // low nibble 0, high bit 0, m added
-        assert_eq!(out[1], 1.5); // low nibble 1, high bit 0
+        assert_eq!(out[1], 1.0); // low nibble 0 (value1 uses block[9]), m added
         assert_eq!(out[2], 9.0); // low nibble 0, high bit 2 set -> 16
+        assert_eq!(out[16], 1.5); // value16 low nibble 1, m added
         assert_eq!(GgmlType::from_u32(7).unwrap(), GgmlType::Q5_1);
         assert_eq!(GgmlType::Q5_1.block(), (32, 24));
     }
