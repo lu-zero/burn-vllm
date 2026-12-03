@@ -117,6 +117,20 @@ pub fn decode_block(w0: &[u32], w1: &[u32], b: usize, vals: &mut Array<f32>, #[c
             vals[i * 2] = f32::reinterpret(w << 16);
             vals[i * 2 + 1] = f32::reinterpret(w & 0xFFFF0000);
         }
+    } else if comptime!(fmt == 11) {
+        // Q4_0: w0 nibble pairs (byte k of word i covers elements 4i+k and 16+4i+k),
+        // w1 = f16 scales, 2 per word like Q8_0.
+        let d = f16_to_f32((w1[b / 2] >> (((b % 2) * 16) as u32)) & 0xFFFF);
+        #[unroll]
+        for i in 0..4usize {
+            let w = w0[b * 4 + i];
+            #[unroll]
+            for k in 0..4usize {
+                let byte = (w >> comptime!((k * 8) as u32)) & 0xFF;
+                vals[i * 4 + k] = d * (f32::cast_from(byte & 0xF) - 8.0);
+                vals[16 + i * 4 + k] = d * (f32::cast_from(byte >> 4) - 8.0);
+            }
+        }
     } else {
         decode_kquant16(w0, w1, b, 0, vals, 0usize, fmt);
         decode_kquant16(w0, w1, b, 1, vals, 16usize, fmt);

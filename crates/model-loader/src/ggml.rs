@@ -21,6 +21,7 @@ pub struct BlockLayout {
 pub enum GgmlType {
     F32,
     F16,
+    Q4_0,
     Q8_0,
     Q5_1,
     Q3K,
@@ -43,6 +44,7 @@ impl GgmlType {
     pub const ALL: &'static [Self] = &[
         Self::F32,
         Self::F16,
+        Self::Q4_0,
         Self::Q5_1,
         Self::Q8_0,
         Self::Q3K,
@@ -65,6 +67,7 @@ impl GgmlType {
         Ok(match v {
             0 => Self::F32,
             1 => Self::F16,
+            2 => Self::Q4_0,
             7 => Self::Q5_1,
             8 => Self::Q8_0,
             11 => Self::Q3K,
@@ -89,6 +92,7 @@ impl GgmlType {
         match self {
             Self::F32 => 0,
             Self::F16 => 1,
+            Self::Q4_0 => 2,
             Self::Q5_1 => 7,
             Self::Q8_0 => 8,
             Self::Q3K => 11,
@@ -112,6 +116,7 @@ impl GgmlType {
         match self {
             Self::F32 => "F32",
             Self::F16 => "F16",
+            Self::Q4_0 => "Q4_0",
             Self::Q8_0 => "Q8_0",
             Self::Q5_1 => "Q5_1",
             Self::Q3K => "Q3_K",
@@ -135,6 +140,7 @@ impl GgmlType {
         let (block_size, type_size) = match self {
             Self::F32 => (1, 4),
             Self::F16 | Self::Bf16 => (1, 2),
+            Self::Q4_0 => (32, 18),
             Self::Q8_0 => (32, 34),
             Self::Q5_1 => (32, 24),
             Self::Q3K => (256, 110),
@@ -299,6 +305,16 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), LayoutEr
                 let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
                 for j in 0..32 {
                     y[j] = d * (b[2 + j] as i8) as f32;
+                }
+            }
+        }
+        GgmlType::Q4_0 => {
+            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
+                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+                for j in 0..16 {
+                    let q = b[2 + j];
+                    y[j] = d * ((q & 0xF) as i32 - 8) as f32;
+                    y[j + 16] = d * ((q >> 4) as i32 - 8) as f32;
                 }
             }
         }
@@ -695,6 +711,18 @@ mod tests {
         let q8_out = dequant_to_vec(GgmlType::Q8_0, &q8, 32).unwrap();
         assert_eq!(q8_out[0], -2.0);
         assert_eq!(q8_out[31], 3.0);
+
+        // Q4_0: f16 scale, then 16 nibble bytes; byte j covers elements j and j+16
+        // (low and high nibble), each an unsigned 4-bit code biased by 8.
+        let mut q4 = [0u8; 18];
+        q4[0..2].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        q4[2] = (0x2 << 4) | 0x1; // val[0] = 1 - 8 = -7, val[16] = 2 - 8 = -6
+        q4[17] = (0x1 << 4) | 0x2; // val[15] = 2 - 8 = -6, val[31] = 1 - 8 = -7
+        let q4_out = dequant_to_vec(GgmlType::Q4_0, &q4, 32).unwrap();
+        assert_eq!(q4_out[0], -7.0);
+        assert_eq!(q4_out[16], -6.0);
+        assert_eq!(q4_out[15], -6.0);
+        assert_eq!(q4_out[31], -7.0);
 
         // MXFP4
         let mut mx = [0u8; 17];

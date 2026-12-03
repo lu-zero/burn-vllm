@@ -292,6 +292,7 @@ pub(crate) fn dot_scalar(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
             sum = tmp.iter().zip(x).map(|(a, b)| a * b).sum();
         }
         GgmlType::Q4K
+        | GgmlType::Q4_0
         | GgmlType::Q3K
         | GgmlType::Q5_1
         | GgmlType::Nvfp4

@@ -486,7 +486,7 @@ fn try_upload_concat_weights(
         return Ok(None);
     }
     let align = match f {
-        fmt::Q8_0 => 2,
+        fmt::Q8_0 | fmt::Q4_0 => 2,
         fmt::MXFP4 => 4,
         _ => 1,
     };
@@ -499,7 +499,7 @@ fn try_upload_concat_weights(
     let mut w0 = Vec::new();
     let mut w1 = Vec::new();
     let mut total_n = 0usize;
-    let has_per_block_w1 = matches!(f, fmt::Q8_0 | fmt::MXFP4);
+    let has_per_block_w1 = matches!(f, fmt::Q8_0 | fmt::Q4_0 | fmt::MXFP4);
     for t in infos {
         let p = quant::repack(t.ty, session.gguf().bytes(t));
         w0.extend_from_slice(&p.w0);
