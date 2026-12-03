@@ -119,7 +119,6 @@ fn finish_logits(logits: &[f32], cfg: &Config) -> Vec<f32> {
         .collect()
 }
 
-
 /// Validate the global and per-layer tensor inventory of an Inkling-2 checkpoint.
 pub fn validate(g: &Gguf) -> Result<()> {
     model_loader::validate_inkling2(g)?;
@@ -314,6 +313,7 @@ fn matvec_gguf(ty: GgmlType, raw: &[u8], rows: usize, cols: usize, x: &[f32]) ->
 // Model, state and forward pass
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct KvSlot {
     keys: Vec<Vec<f32>>,
     values: Vec<Vec<f32>>,
