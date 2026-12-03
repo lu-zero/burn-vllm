@@ -7,11 +7,11 @@
 //! - M-RoPE text inputs use one position plane, i.e. plain RoPE on the tail 64 dims.
 
 use crate::cpu_moe::{QuantX, dot_q8};
-use crate::gguf::{Gguf, TensorInfo};
 use crate::hy4::Config;
 use crate::q8k;
 use crate::quant::{GgmlType, dequant};
 use anyhow::{Result, ensure};
+use lm_loader::{Gguf, TensorInfo};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -148,7 +148,7 @@ fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
     ensure_dims(t, x.len());
     let cols = t.dims[0] as usize;
     let rows = t.dims[1] as usize;
-    let rb = t.ty.row_bytes(cols);
+    let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
     if t.ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0 {
         let qx = QuantX::from_f32(x);
         (0..rows)
@@ -199,7 +199,7 @@ fn matvec_many(weights: &[(&TensorInfo, &[u8])], xs: &[&[f32]]) -> Vec<Vec<f32>>
         plans.push(MatvecPlan {
             cols,
             rows: t.dims[1] as usize,
-            rb: t.ty.row_bytes(cols),
+            rb: t.ty.row_bytes(cols).expect("hy4: row_bytes"),
             qx: (t.ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0)
                 .then(|| QuantX::from_f32(x)),
         });
@@ -243,7 +243,7 @@ fn expert_matvec(t: &TensorInfo, raw: &[u8], e: usize, x: &[f32]) -> Vec<f32> {
     ensure_dims(t, x.len());
     let cols = t.dims[0] as usize;
     let rows = t.dims[1] as usize;
-    let rb = t.ty.row_bytes(cols);
+    let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
     let per = rows * rb;
     let base = &raw[e * per..(e + 1) * per];
     if t.ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0 {
@@ -299,7 +299,7 @@ fn ensure_dims(t: &TensorInfo, cols: usize) {
 fn experts_matvec(t: &TensorInfo, raw: &[u8], experts: &[usize], xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
     let cols = t.dims[0] as usize;
     let rows = t.dims[1] as usize;
-    let rb = t.ty.row_bytes(cols);
+    let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
     let per = rows * rb;
     let values: Vec<f32> = (0..experts.len() * rows)
         .into_par_iter()
@@ -335,8 +335,8 @@ fn experts_matvec_pair(
     let cols = ta.dims[0] as usize;
     let rows_a = ta.dims[1] as usize;
     let rows_b = tb.dims[1] as usize;
-    let ra_bytes = ta.ty.row_bytes(cols);
-    let rb_bytes = tb.ty.row_bytes(cols);
+    let ra_bytes = ta.ty.row_bytes(cols).expect("hy4: row_bytes");
+    let rb_bytes = tb.ty.row_bytes(cols).expect("hy4: row_bytes");
     let per_a = rows_a * ra_bytes;
     let per_b = rows_b * rb_bytes;
     let split = experts.len() * rows_a;
@@ -393,7 +393,7 @@ fn heads_matvec_many(
             t.name
         );
     }
-    let rb = t.ty.row_bytes(cols);
+    let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
     let per = raw.len() / heads;
     let mut out = vec![vec![0.0f32; heads * rows]; inputs.len()];
     if !prefill_batch_enabled() {
@@ -845,12 +845,14 @@ impl<'a> Model<'a> {
                 "token_embd offset={} ty={:?} rb={}",
                 te.offset,
                 te.ty,
-                te.ty.row_bytes((te.dims[0] as usize))
+                te.ty
+                    .row_bytes((te.dims[0] as usize))
+                    .expect("hy4: row_bytes")
             );
         }
         // token embedding is a row lookup, not a projection.
         let cols = te.dims[0] as usize;
-        let rb = te.ty.row_bytes(cols);
+        let rb = te.ty.row_bytes(cols).expect("hy4: row_bytes");
         let mut emb = vec![0.0f32; cols];
         dequant(
             te.ty,
@@ -1342,9 +1344,9 @@ mod tests {
         for (out, x) in got.iter().zip(&xs) {
             for h in 0..heads {
                 let qx = QuantX::from_f32(&x[h * cols..(h + 1) * cols]);
-                let base = h * rows * t.ty.row_bytes(cols);
+                let base = h * rows * t.ty.row_bytes(cols).expect("hy4: row_bytes");
                 for r in 0..rows {
-                    let rb = t.ty.row_bytes(cols);
+                    let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
                     let want = dot_q8(
                         t.ty,
                         &raw[base + r * rb..base + (r + 1) * rb],
