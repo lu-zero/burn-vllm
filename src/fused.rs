@@ -55,11 +55,16 @@ pub fn dot_row(ty: GgmlType, row: &[u8], x: &[f32]) -> Option<f32> {
                 let m = f16::from_le_bytes([b[2], b[3]]).to_f32();
                 let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
                 let qs = &b[8..24];
-                for j in 0..16 {
-                    let x0 = (qs[j] & 0x0F) | (((qh >> j) << 4) & 0x10) as u8;
-                    let x1 = (qs[j] >> 4) | ((qh >> (j + 12)) & 0x10) as u8;
-                    sum += (d * x0 as f32 + m) * xc[j];
-                    sum += (d * x1 as f32 + m) * xc[j + 16];
+                // Sequential j order matches dequant-then-dot exactly; the
+                // old interleaved 0,16,1,17 order rounded one ULP differently.
+                for j in 0..32 {
+                    let (q, h) = if j < 16 {
+                        (qs[j] & 0x0F, (qh >> j) & 1)
+                    } else {
+                        (qs[j - 16] >> 4, (qh >> (j + 12 - 16)) & 1)
+                    };
+                    let v = q | ((h as u8) << 4);
+                    sum += (d * v as f32 + m) * xc[j];
                 }
             }
         }
