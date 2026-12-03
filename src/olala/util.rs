@@ -22,12 +22,12 @@
 #![allow(dead_code)]
 
 use crate::{
-    gguf::{Gguf, TensorInfo},
     olala::q8dots,
     quant::{self, GgmlType},
 };
 use anyhow::{Result, ensure};
 use half::f16;
+use model_loader::{Gguf, TensorInfo};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
@@ -525,7 +525,7 @@ pub fn dequant_row(g: &Gguf, name: &str, row: usize) -> Result<Vec<f32>> {
         "olala: row {row} out of range for {name} ({rows} rows)"
     );
     check_row(t, cols)?;
-    let rb = t.ty.row_bytes(cols);
+    let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
     let start = row * rb;
     let mut out = vec![0.0f32; cols];
     quant::dequant(t.ty, &g.bytes(t)[start..start + rb], &mut out);
@@ -565,7 +565,7 @@ fn matvec2_impl(g: &Gguf, name: &str, x: &[f32], fast: bool) -> Result<Vec<f32>>
         x.len()
     );
     check_row(t, cols)?;
-    let rb = t.ty.row_bytes(cols);
+    let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
     let raw = g.bytes(t);
     if let Some(y) = q8_dot_row(t, raw, cols, rows, x)? {
         return Ok(y);
@@ -620,7 +620,7 @@ fn matvec3_impl(g: &Gguf, name: &str, expert: usize, x: &[f32], fast: bool) -> R
         x.len()
     );
     check_row(t, cols)?;
-    let rb = t.ty.row_bytes(cols);
+    let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
     let raw = g.bytes(t);
     if let Some(y) = q8_dot_expert(t, raw, cols, rows, expert, x)? {
         return Ok(y);
@@ -745,7 +745,7 @@ pub fn matvec2_many(g: &Gguf, names: &[&str], x: &[f32]) -> Result<Option<Vec<Ve
         let rows = t.dims[1] as usize;
         ensure!(cols == x.len(), "olala: {name}: {cols} cols vs {}", x.len());
         check_row(t, cols)?;
-        let rb = t.ty.row_bytes(cols);
+        let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
         plans.push((t.ty, g.bytes(t), rows, rb, make_act_plan(t.ty, x)?));
         total += rows;
         starts.push(total);
@@ -800,7 +800,7 @@ pub fn matvec3_many(
     let cols = t.dims[0] as usize;
     let rows = t.dims[1] as usize;
     let n_exp = t.dims[2] as usize;
-    let rb = t.ty.row_bytes(cols);
+    let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
     let per = rows * rb;
     let raw = g.bytes(t);
     for (&e, xi) in experts.iter().zip(xs) {
@@ -857,7 +857,7 @@ mod tests {
         base: usize,
         x: &[f32],
     ) -> Vec<f32> {
-        let rb = ty.row_bytes(cols);
+        let rb = ty.row_bytes(cols).expect("olala: row_bytes");
         (0..rows)
             .map(|r| {
                 let mut w = vec![0.0f32; cols];
@@ -909,7 +909,7 @@ mod tests {
                 continue;
             }
             let (cols, rows) = (t.dims[0] as usize, t.dims[1] as usize);
-            let rb = t.ty.row_bytes(cols);
+            let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
             let x: Vec<f32> = (0..cols).map(|i| ((i % 13) as f32 - 6.0) * 0.25).collect();
             for expert in 0..2 {
                 let want = serial_rows(t.ty, g.bytes(t), cols, rows, expert * rows * rb, &x);
@@ -962,7 +962,7 @@ mod tests {
             .collect();
         for (ti, ty) in types.iter().enumerate() {
             for variant in 0..3 {
-                let rb = ty.row_bytes(cols);
+                let rb = ty.row_bytes(cols).expect("olala: row_bytes");
                 let mut seed = 0x9E37_79B9_7F4A_7C15u64
                     .wrapping_add((ti as u64) << 32)
                     .wrapping_add(variant);
@@ -1027,7 +1027,7 @@ mod tests {
             .map(|i| ((i % 23) as f32 - 11.0) * 0.0712304)
             .collect();
         for (ti, ty) in types.iter().enumerate() {
-            let rb = ty.row_bytes(cols);
+            let rb = ty.row_bytes(cols).expect("olala: row_bytes");
             let (_, bb) = ty.block();
             let mut scalar = vec![0.0f32; rows];
             let mut fast = vec![0.0f32; rows];
@@ -1157,7 +1157,7 @@ mod tests {
         };
         let cols = t.dims[0] as usize;
         let raw = g.bytes(t);
-        let rb = t.ty.row_bytes(cols);
+        let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
         let rows = t.dims[1..].iter().fold(1usize, |a, d| a * *d as usize);
         let x: Vec<f32> = (0..cols).map(|i| ((i % 19) as f32 - 9.0) * 0.125).collect();
         let mut scalar = Vec::new();
@@ -1198,7 +1198,7 @@ mod tests {
                 }
                 let cols = t.dims[0] as usize;
                 let rows = t.dims[1] as usize;
-                let rb = t.ty.row_bytes(cols);
+                let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
                 let raw = g.bytes(t);
                 let x: Vec<f32> = (0..cols).map(|i| ((i % 19) as f32 - 9.0) * 0.125).collect();
                 for r in [0usize, rows / 2, rows - 1] {
