@@ -209,9 +209,7 @@ fn main() -> Result<()> {
         .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?;
     // Olala is CPU-only and never touches the MOE or server pools, so give its
     // entire --cpu-threads budget to decode before any pool initializes.
-    if gguf.architecture()? == "olala"
-        && std::env::var_os("BURN_DECODE_ALL_THREADS").is_none()
-    {
+    if gguf.architecture()? == "olala" && std::env::var_os("BURN_DECODE_ALL_THREADS").is_none() {
         // SAFETY: single-threaded startup, before Rayon/Tokio initialization.
         unsafe { std::env::set_var("BURN_DECODE_ALL_THREADS", "1") };
     }
