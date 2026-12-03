@@ -4,8 +4,8 @@
 //! contains 1415 tensors (table in `hy4_tensors.rs`) and shard 2 a single F8_E4M3 tensor
 //! which this reader does not support yet, so validation covers shard 1.
 
-use crate::gguf::{Gguf, Value};
 use anyhow::{Result, ensure};
+use model_loader::{Gguf, Value};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -249,7 +249,7 @@ mod tests {
             eprintln!("skipping: Hy4-flash GGUF not present");
             return;
         }
-        let g = Gguf::open(path).unwrap();
+        let g = Gguf::open_allow_split(path).unwrap();
         let cfg = Config::from_gguf(&g).unwrap();
         assert_eq!(cfg.n_layers, 43);
         assert_eq!(cfg.n_expert, 512);

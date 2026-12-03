@@ -21,6 +21,7 @@ burn-std = { version = "0.23.0-pre.2", default-features = false }
 futures-lite = "2"
 half = "2"
 bytemuck = "1"
+memmap2 = "0.9.12"
 anyhow = "1"
 fancy-regex = "0.14"
 rayon = "1"
