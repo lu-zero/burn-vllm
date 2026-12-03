@@ -8,8 +8,9 @@
 //! unexpected. Per-layer names come from `olala.layer_types` (Mamba `M` vs
 //! attention `V`), matching `src_models_olala.cpp::load_arch_tensors`.
 
-use crate::{gguf::Gguf, olala::OlalaConfig, quant::GgmlType};
+use crate::{olala::OlalaConfig, quant::GgmlType};
 use anyhow::{Result, ensure};
+use lm_loader::Gguf;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

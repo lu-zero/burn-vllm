@@ -9,11 +9,9 @@
 // Public helpers for the P2 mixer/MoE lanes; the P1 binary itself only validates.
 #![allow(dead_code)]
 
-use crate::{
-    gguf::{Gguf, TensorInfo},
-    quant,
-};
+use crate::quant;
 use anyhow::{Result, ensure};
+use lm_loader::{Gguf, TensorInfo};
 
 /// Dot of a dequantized row with `x`, accumulating into one f32 (no pairwise sum).
 fn dot_exact(w: &[f32], x: &[f32]) -> f32 {
@@ -49,7 +47,7 @@ pub fn dequant_row(g: &Gguf, name: &str, row: usize) -> Result<Vec<f32>> {
         "olala: row {row} out of range for {name} ({rows} rows)"
     );
     check_row(t, cols)?;
-    let rb = t.ty.row_bytes(cols);
+    let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
     let start = row * rb;
     let mut out = vec![0.0f32; cols];
     quant::dequant(t.ty, &g.bytes(t)[start..start + rb], &mut out);
@@ -83,7 +81,7 @@ pub fn matvec2(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
         x.len()
     );
     check_row(t, cols)?;
-    let rb = t.ty.row_bytes(cols);
+    let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
     let raw = g.bytes(t);
     let mut out = Vec::with_capacity(rows);
     for r in 0..rows {
@@ -114,7 +112,7 @@ pub fn matvec3(g: &Gguf, name: &str, expert: usize, x: &[f32]) -> Result<Vec<f32
         x.len()
     );
     check_row(t, cols)?;
-    let rb = t.ty.row_bytes(cols);
+    let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
     let raw = g.bytes(t);
     let base = expert * rows * rb;
     let mut out = Vec::with_capacity(rows);
