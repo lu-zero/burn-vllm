@@ -14,11 +14,11 @@
 
 #![allow(dead_code)] // staged API: the main forward will call it in a later change
 
-use crate::gguf::Gguf;
 use crate::hy4::Config;
 use crate::quant::{GgmlType, dequant};
 use anyhow::{Context, Result, bail, ensure};
 use memmap2::Mmap;
+use model_loader::Gguf;
 use rayon::prelude::*;
 use std::{fs::File, path::Path};
 
@@ -370,7 +370,7 @@ impl<'a> Engram<'a> {
             kt.dims
         );
         let raw = self.g1.bytes(kt);
-        let rb = kt.ty.row_bytes(cols);
+        let rb = kt.ty.row_bytes(cols).expect("hy4: row_bytes");
         let bias = self.f32_vec(&format!("blk.{layer}.engram_kv_b.weight"), out_rows)?;
         let mut kv = vec![0.0f32; out_rows];
         kv.par_iter_mut().enumerate().for_each(|(i, y)| {
