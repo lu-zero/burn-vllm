@@ -4,8 +4,8 @@
 //! forward pass. The `olala` GGUF has no `vocab_size` KV, so the vocabulary is read
 //! from the `token_embd.weight` shape (see `SPEC-weight-mapping.md`).
 
-use crate::gguf::Gguf;
 use anyhow::{Result, bail, ensure};
+use model_loader::Gguf;
 
 /// Parse `olala.layer_types`: `M` = Mamba3-MIMO, `V` = Differential-TPA attention.
 /// The public config stores `true` for V, `false` for M (see `OlalaConfig`).

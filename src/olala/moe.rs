@@ -7,11 +7,9 @@
 //! expert `e` begins at `e * dims[1] * row_bytes(dims[0])`. All weight dots are
 //! exact dequantized f32 with a single accumulator, via the P1 helpers.
 
-use crate::{
-    gguf::Gguf,
-    olala::{OlalaConfig, util},
-};
+use crate::olala::{OlalaConfig, util};
 use anyhow::{Result, ensure};
+use model_loader::Gguf;
 
 /// 2^-14, the minimum denominator for the unbiased router weights.
 const SUM_CLAMP: f32 = 6.103515625e-5;
