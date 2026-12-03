@@ -674,6 +674,7 @@ dependencies = [
  "fancy-regex",
  "futures-lite",
  "half",
+ "memmap2",
  "model-loader",
  "rayon",
  "serde",
