@@ -13,14 +13,12 @@
 //! read time, which reconstructs exactly `rms_inv(Ktil) * Ktil` and `Vtil`
 //! computed at insertion time from the previous cell's *pre-shift* K0/V0.
 
-use crate::{
-    gguf::Gguf,
-    olala::{
-        OlalaConfig,
-        util::{f32_vec, matvec2, matvec2_many},
-    },
+use crate::olala::{
+    OlalaConfig,
+    util::{f32_vec, matvec2, matvec2_many},
 };
 use anyhow::{Result, ensure};
+use lm_loader::Gguf;
 use rayon::prelude::*;
 
 /// State for one differential-TPA (V) layer.

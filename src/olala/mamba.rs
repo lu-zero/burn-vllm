@@ -13,11 +13,9 @@
 //! Note the V layout trap: the MIMO projection is `(Dv,R)`, but the stored
 //! recurrent state is `(R,Dv)`, i.e. `v[h,r,p] = v_proj[h,p,r]`.
 
-use crate::{
-    gguf::Gguf,
-    olala::{config::OlalaConfig, util::f32_vec, util::matvec2, util::matvec2_many},
-};
+use crate::olala::{config::OlalaConfig, util::f32_vec, util::matvec2, util::matvec2_many};
 use anyhow::{Result, ensure};
+use lm_loader::Gguf;
 use rayon::prelude::*;
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
@@ -829,8 +827,8 @@ mod tests {
     /// GGUFs are not installed.
     #[test]
     fn m0_mixer_matches_olala_dump() {
-        use crate::gguf::Gguf;
         use crate::olala::config::OlalaConfig;
+        use lm_loader::Gguf;
         use std::path::Path;
 
         fn read_dump(path: &str, dims: [i32; 4]) -> Option<Vec<f32>> {

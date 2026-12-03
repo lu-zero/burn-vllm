@@ -18,7 +18,6 @@
 //! greedy chain is not yet exact. See `olala::q8dots` for A/B variants.
 
 use crate::{
-    gguf::{Gguf, TensorInfo},
     olala::{
         OlalaConfig, geodesic::geodesic, mamba::mamba_forward, moe::moe_forward, q8dots,
         state::OlalaState, tpa::tpa_forward, util,
@@ -26,6 +25,7 @@ use crate::{
     quant::{self, GgmlType},
 };
 use anyhow::{Result, ensure};
+use lm_loader::{Gguf, TensorInfo};
 use rayon::prelude::*;
 use std::{
     fs::{File, OpenOptions},
@@ -256,7 +256,7 @@ fn matvec2_reuse(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Result<Vec<f32>> {
     );
     let (be, _) = t.ty.block();
     ensure!(cols % be == 0, "olala: output.weight row width {cols}");
-    let rb = t.ty.row_bytes(cols);
+    let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
     ensure!(raw.len() >= rows * rb, "olala: output.weight truncated");
     if q8dots::enabled() && q8dots::head_mode().enabled() {
         let y = match t.ty {
