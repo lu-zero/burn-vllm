@@ -18,10 +18,10 @@
 //! image positions are not represented by this CPU path, so cell `i` has
 //! position `pos - (last_cell - i)`.
 
-use crate::gguf::{Gguf, TensorInfo};
 use crate::hy4::Config;
 use crate::quant::dequant;
 use anyhow::{Result, ensure};
+use lm_loader::{Gguf, TensorInfo};
 
 /// Dequantized indexer weights for a single sparse block. Rows are stored
 /// contiguously in ggml order (`dims[0]` is the row length).
@@ -64,7 +64,7 @@ fn load_mat(g: &Gguf, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>> 
         "{name}: expected [{cols}, {rows}], got {:?}",
         t.dims
     );
-    let rb = t.ty.row_bytes(cols);
+    let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
     let raw = g.bytes(t);
     ensure!(raw.len() >= rows * rb, "{name}: truncated tensor data");
     let mut out = vec![0.0f32; rows * cols];
