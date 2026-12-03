@@ -6,10 +6,10 @@
 //! Each question's prompt is fed once; the resulting state is cloned per candidate so the
 //! answer continuations are scored from an identical prefix.
 
-use crate::gguf::Gguf;
 use crate::inkling2;
 use crate::tokenizer::Tokenizer;
 use anyhow::{Context, Result, ensure};
+use lm_loader::Gguf;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize, Clone)]
