@@ -11,6 +11,7 @@
 
 use crate::cpu_moe::QuantX;
 use crate::quant::GgmlType;
+use half::f16;
 use std::sync::LazyLock;
 
 pub trait VecBackend: Send + Sync {
@@ -88,7 +89,8 @@ impl VecBackend for Scalar {
             }
             let scale = amax / 127.0;
             let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-            d[bi] = scale;
+            // ggml stores Q8_0 block scale as f16.
+            d[bi] = f16::from_f32(scale).to_f32();
             bsum[bi] = sum;
             for (o, &v) in qs[bi * 32..(bi + 1) * 32].iter_mut().zip(xc.iter()) {
                 *o = (v * inv).round().clamp(-127.0, 127.0) as i8;
