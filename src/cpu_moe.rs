@@ -1508,6 +1508,7 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 /// The accumulation order mirrors `dot_scalar` so results are bit-identical.
 #[cfg(target_arch = "aarch64")]
 mod neon {
+
     use super::*;
     use std::arch::aarch64::*;
     use std::arch::is_aarch64_feature_detected;
