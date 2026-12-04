@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Current forward position, used by HY4_DUMP_POS to isolate one prompt token.
 static DUMP_POS: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Selected layer for per-layer numeric dumps.
+static DUMP_LAYER: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// Route Q8_0 rows through the per-32 quantized-dot path (ggml's own scheme).
 /// HY4_NO_Q8DOT restores the exact dequantize-then-f32-dot path for A/B checks.
@@ -95,7 +97,13 @@ fn dump(name: &str, data: &[f32]) {
             return;
         }
     }
-    let path = format!("{dir}/rust_s0_{name}.bin");
+    let cur_layer = DUMP_LAYER.load(std::sync::atomic::Ordering::Relaxed);
+    let suffix = if cur_layer == usize::MAX {
+        String::new()
+    } else {
+        format!("_l{cur_layer}")
+    };
+    let path = format!("{dir}/rust_s0_{name}{suffix}.bin");
     use std::io::Write;
     if let Ok(mut f) = std::fs::File::create(path) {
         for &v in data {
@@ -718,6 +726,7 @@ impl<'a> Model<'a> {
             .map(|p| crate::hy4_engram::Engram::new(self.g, p, &self.cfg))
             .transpose()?;
         for il in 0..self.cfg.n_layers - self.cfg.nextn_layers {
+            DUMP_LAYER.store(il, Ordering::Relaxed);
             let b = format!("blk.{il}.");
             self.layer_pre(&mut w, il, &b, engram.as_ref())?;
             let (kt, kraw) = tensor(self.g, &format!("{b}attn_k_b.weight"))?;
@@ -742,6 +751,7 @@ impl<'a> Model<'a> {
                 dump("attn_kqv", &w.decompressed);
             }
             self.layer_post(&mut w, il, &b)?;
+            dump("l_out", &w.streams);
         }
         st.pos += 1;
         st.prev_token = token;
