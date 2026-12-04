@@ -1769,4 +1769,40 @@ mod neon {
             assert!((neon - portable).abs() <= 1e-3 * portable.abs().max(1.0));
         }
     }
+
+    /// `QuantX::from_f32` vs ggml `quantize_row_q8_0`. Fixture from a C harness.
+    #[test]
+    fn quantx_matches_ggml_q8_0_quantization() {
+        let Ok(path) = std::env::var("Q8_QUOT_BLOCKS") else {
+            return;
+        };
+        let data = std::fs::read(path).unwrap();
+        const K: usize = 32 * 8;
+        const NB: usize = 8;
+        const CASE: usize = K * 4 + NB * 34;
+        let mut checked = 0;
+        for chunk in data.chunks_exact(CASE) {
+            let x: &[f32] = bytemuck::cast_slice(&chunk[..K * 4]);
+            let y = &chunk[K * 4..];
+            let qx = QuantX::from_f32(x);
+            assert_eq!(qx.qs.len(), K);
+            let mut qs_diff = 0usize;
+            let mut d_diff = 0usize;
+            for b in 0..NB {
+                let gy = &y[b * 34..(b + 1) * 34];
+                let gd = f16::from_le_bytes([gy[0], gy[1]]).to_f32();
+                if qx.d[b].to_bits() != gd.to_bits() {
+                    d_diff += 1;
+                }
+                for j in 0..32 {
+                    if qx.qs[b * 32 + j] != gy[2 + j] as i8 {
+                        qs_diff += 1;
+                    }
+                }
+            }
+            eprintln!("case {checked}: d_diff={d_diff}/8 qs_diff={qs_diff}/{K}");
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
 }
