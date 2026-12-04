@@ -1,8 +1,8 @@
-//! Hy4-flash (`hy_v4_flash`) config parsing and tensor validation (P1).
+//! Hy4-flash (`hy_v4_flash`) config parsing and tensor validation.
 //!
-//! This is infrastructure only: no forward pass yet. The GGUF is two shards; shard 1
-//! contains 1415 tensors (table in `hy4_tensors.rs`) and shard 2 a single F8_E4M3 tensor
-//! which this reader does not support yet, so validation covers shard 1.
+//! The GGUF is two shards; shard 1 contains 1415 tensors (table in `hy4_tensors.rs`)
+//! and shard 2 a single F8_E4M3 tensor, read directly by `hy4_engram`, so
+//! validation here covers shard 1. The CPU forward lives in `hy4_model.rs`.
 
 use anyhow::{Result, ensure};
 use model_loader::{Gguf, Value};
