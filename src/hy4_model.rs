@@ -107,7 +107,7 @@ fn dump(name: &str, data: &[f32]) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::File::create(path) {
         for &v in data {
-            writeln!(f, "{v:.7}").ok();
+            writeln!(f, "{v}").ok();
         }
     }
 }
@@ -385,8 +385,11 @@ fn mv(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
 }
 
 fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
-    let sum: f32 = x.iter().map(|v| v * v).sum();
-    let scale = 1.0 / (sum / x.len() as f32 + eps).sqrt();
+    // ggml `ggml_compute_forward_rms_norm_f32` accumulates sum-of-squares in
+    // `ggml_float` (double), stores `mean` as f32, then `1/sqrtf(mean+eps)`.
+    let sum: f64 = x.iter().fold(0.0f64, |s, &v| s + f64::from(v * v));
+    let mean = (sum / x.len() as f64) as f32;
+    let scale = 1.0f32 / (mean + eps).sqrt();
     x.iter().zip(w).map(|(&v, &s)| v * scale * s).collect()
 }
 
@@ -847,10 +850,8 @@ impl<'a> Model<'a> {
                 *c += v * pre[s];
             }
         }
-        if il == 0 {
-            dump("hc_attn_pre", &pre);
-            dump("hc_attn_post_gate", &post);
-        }
+        dump("hc_attn_pre", &pre);
+        dump("hc_attn_post_gate", &post);
         w.post = post;
         w.cur = cur;
         self.layer_attn(g, b, w, il)
@@ -863,9 +864,7 @@ impl<'a> Model<'a> {
         let cur = w.cur.clone();
         let an = f32_vec(g, &format!("{b}attn_norm.weight"))?;
         let cur = rms_norm(&cur, &an, cfg.eps);
-        if il == 0 {
-            dump("attn_norm", &cur);
-        }
+        dump("attn_norm", &cur);
 
         // MLA q/kv compressions share `cur`: one dispatch for both.
         let (qa, kva) = if mv_many_enabled() {
@@ -902,6 +901,9 @@ impl<'a> Model<'a> {
         }
 
         // MLA kv path: compressed [512] + rope tail [64].
+        if il == 0 {
+            dump("kva_raw", &kva);
+        }
         let kvn = f32_vec(g, &format!("{b}attn_kv_a_norm.weight"))?;
         let mut kv = vec![0.0f32; cfg.kv_lora_rank];
         kv.copy_from_slice(&kva[..cfg.kv_lora_rank]);
@@ -1045,13 +1047,11 @@ impl<'a> Model<'a> {
         }
         let mut ao = mv(g, &format!("{b}attn_output.weight"), &gated)?;
         if il == 0 {
-            dump("attn_gated", &ao);
+            dump("attn_out_raw", &ao);
         }
         let pan = f32_vec(g, &format!("{b}post_attention_norm.weight"))?;
         ao = rms_norm(&ao, &pan, cfg.eps);
-        if il == 0 {
-            dump("attn_out", &ao);
-        }
+        dump("attn_out", &ao);
 
         // Scatter back into four streams with attention post gates.
         // `post` was computed in layer_pre and stored in the work item.
@@ -1064,15 +1064,13 @@ impl<'a> Model<'a> {
 
         // FFN pre: recompute both gate sets from the scattered streams, reduce with `pre`.
         let (pre_ffn, post_ffn) = hc_ffn(g, b, &w.streams, cfg)?;
-        if il == 0 {
-            // The oracle's cb_eval dump_cb writes every tensor whose name
-            // matches, so duplicate `hc_pre-0` / `hc_post_gate-0` names
-            // (attention and FFN in the same layer) leave the FFN values
-            // in the file. Use the same names here for an apples-to-apples
-            // comparison; the attention gates stay under their own names.
-            dump("hc_pre", &pre_ffn);
-            dump("hc_post_gate", &post_ffn);
-        }
+        // The oracle's cb_eval dump_cb writes every tensor whose name
+        // matches, so duplicate `hc_pre-0` / `hc_post_gate-0` names
+        // (attention and FFN in the same layer) leave the FFN values
+        // in the file. Use the same names here for an apples-to-apples
+        // comparison; the attention gates stay under their own names.
+        dump("hc_pre", &pre_ffn);
+        dump("hc_post_gate", &post_ffn);
         let mut ffn_in = vec![0.0f32; cfg.hidden];
         for s in 0..cfg.hc_count {
             for i in 0..cfg.hidden {
@@ -1081,9 +1079,7 @@ impl<'a> Model<'a> {
         }
         let fnorm = f32_vec(g, &format!("{b}ffn_norm.weight"))?;
         let ffn_in = rms_norm(&ffn_in, &fnorm, cfg.eps);
-        if il == 0 {
-            dump("ffn_norm", &ffn_in);
-        }
+        dump("ffn_norm", &ffn_in);
 
         let ffn_out = if il < cfg.leading_dense {
             // Dense FFN at layer 0; other PLE layers use MoE too in llama.cpp.
@@ -1093,9 +1089,7 @@ impl<'a> Model<'a> {
         };
         let pfn = f32_vec(g, &format!("{b}post_ffw_norm.weight"))?;
         let ffn_out = rms_norm(&ffn_out, &pfn, cfg.eps);
-        if il == 0 {
-            dump("ffn_out", &ffn_out);
-        }
+        dump("ffn_out", &ffn_out);
         for s in 0..cfg.hc_count {
             for i in 0..cfg.hidden {
                 w.streams[s * cfg.hidden + i] += post_ffn[s] * ffn_out[i];
