@@ -4,7 +4,6 @@
 //! GPU layouts (all indexed by the global 32-element block index `b`):
 //! - `F32`:   w0 = raw f32 bits.
 //! - `Q8_0`:  w0 = int8 quants, 8 words per block; w1 = f16 scales, 2 per word.
-//! - `Q4_0`:  w0 = packed nibbles, 4 words per block; w1 = f16 scales, 2 per word.
 //! - `MXFP4`: w0 = packed nibbles, 4 words per block; w1 = E8M0 exponents, 4 per word.
 //! - `Q5_K`:  w0 = raw 176-byte superblocks (44 words), w1 unused.
 //! - `Q6_K`:  w0 = raw 210-byte superblocks padded to 212 bytes (53 words), w1 unused.
@@ -25,11 +24,13 @@ pub fn gpu_fmt(ty: GgmlType) -> u32 {
     match ty {
         GgmlType::F32 | GgmlType::F16 => fmt::F32,
         // Host-dequantized into F32 words by `repack`; no dedicated GPU kernel.
-        GgmlType::Q5_1 | GgmlType::Nvfp4 | GgmlType::Iq2Xxs | GgmlType::Iq2Xs | GgmlType::Iq4Nl => {
-            fmt::F32
-        }
+        GgmlType::Q4_0
+        | GgmlType::Q5_1
+        | GgmlType::Nvfp4
+        | GgmlType::Iq2Xxs
+        | GgmlType::Iq2Xs
+        | GgmlType::Iq4Nl => fmt::F32,
         GgmlType::Q8_0 => fmt::Q8_0,
-        GgmlType::Q4_0 => fmt::Q4_0,
         GgmlType::Mxfp4 => fmt::MXFP4,
         GgmlType::Q5K => fmt::Q5K,
         GgmlType::Q6K => fmt::Q6K,
@@ -76,7 +77,6 @@ pub mod fmt {
     pub const IQ3S: u32 = 8;
     pub const IQ2S: u32 = 9;
     pub const IQ3XXS: u32 = 10;
-    pub const Q4_0: u32 = 11;
     /// u32 words of w0 per 32-element block (K-quants: per 256-element superblock).
     pub fn w0_words(f: u32, numel: usize) -> usize {
         match f {
@@ -88,7 +88,6 @@ pub mod fmt {
             BF16 => numel / 2,
             Q4K => numel / 256 * 36,
             Q3K | IQ3S => numel / 256 * 28,
-            Q4_0 => numel / 32 * 4,
             IQ2S => numel / 256 * 21,
             IQ3XXS => numel / 256 * 25,
             _ => unreachable!(),
@@ -98,7 +97,6 @@ pub mod fmt {
     pub fn w1_words(f: u32, numel: usize) -> usize {
         match f {
             Q8_0 => (numel / 32).div_ceil(2),
-            Q4_0 => (numel / 32).div_ceil(2),
             MXFP4 => (numel / 32).div_ceil(4),
             IQ3S => 512,
             IQ2S => 2048,
@@ -127,7 +125,12 @@ pub fn repack(ty: GgmlType, src: &[u8]) -> Packed {
     let mut w1 = vec![0u32; fmt::w1_words(f, numel)];
     match ty {
         GgmlType::F32 | GgmlType::Q5K => copy_words(&mut w0, src),
-        GgmlType::Q5_1 | GgmlType::Nvfp4 | GgmlType::Iq2Xxs | GgmlType::Iq2Xs | GgmlType::Iq4Nl => {
+        GgmlType::Q4_0
+        | GgmlType::Q5_1
+        | GgmlType::Nvfp4
+        | GgmlType::Iq2Xxs
+        | GgmlType::Iq2Xs
+        | GgmlType::Iq4Nl => {
             // Rare in practice (14 tensors in Inkling-2 APEX Balanced): dequantize on the
             // host and reuse the F32 GPU path instead of adding a dedicated kernel.
             let mut f = vec![0f32; numel];
@@ -167,18 +170,6 @@ pub fn repack(ty: GgmlType, src: &[u8]) -> Packed {
                     *d1 = u16::from_le_bytes([b[0], b[1]]);
                     d0.copy_from_slice(&b[2..34]);
                 }
-            }
-        }
-        GgmlType::Q4_0 => {
-            let w0b: &mut [u8] = bytemuck::cast_slice_mut(&mut w0);
-            let w1h: &mut [u16] = bytemuck::cast_slice_mut(&mut w1);
-            for ((d0, d1), b) in w0b
-                .chunks_exact_mut(16)
-                .zip(w1h.iter_mut())
-                .zip(src.chunks_exact(18))
-            {
-                *d1 = u16::from_le_bytes([b[0], b[1]]);
-                d0.copy_from_slice(&b[2..18]);
             }
         }
         GgmlType::Mxfp4 => {

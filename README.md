@@ -29,6 +29,24 @@ Options: `--model PATH`, `--temp/--top-k/--top-p/--seed` (`--temp 0` = greedy), 
 `--chunk N` (prefill chunk), `--vram-gb F` (budget used to size the expert cache),
 `--expert-slots N` (per layer; 256 = all resident), `--mtp K`, `--no-think`, `--raw`.
 
+
+### Mistral Multimodal Embed (Clipstral)
+
+`mistral_contrastive` GGUFs (e.g. `Mistral-Multimodal-Embed-1B`) also run, as embedding
+models: text through a causal 14-layer tower pooled at EOS, images through a 24-layer ViT
+(2D RoPE, 2x2 patch merging, max pooling), and videos through the ViT plus a 4-layer
+temporal encoder over 16 sampled frames. All outputs share one L2-normalized 1024-d space.
+
+```sh
+./target/release/burn-vllm --model Mistral-Multimodal-Embed-1B-Q3_K.gguf --backend wgpu \
+  --tokenizer tokenizer.json \
+  --embed-text "a gothic cathedral" --embed-image photo.jpg --embed-video clip.mp4
+```
+
+Each input prints one JSON line with its embedding. These GGUFs carry no tokenizer, so pass
+the Hugging Face `tokenizer.json` from the model repo with `--tokenizer`. Images use the
+`keep_ratio` transform at 448 px; videos sample 16 frames at 224 px and need `ffmpeg`.
+
 ### OpenAI-compatible server
 
 ```sh
@@ -59,3 +77,5 @@ message and stream deltas) and the answer in `content`; the `<think>` tags are n
 | `src/selftest.rs` | kernel correctness checks |
 | `src/generate.rs` | one generation turn (prefill, greedy / sampled / MTP decode) shared by the CLI and server; chat template |
 | `src/server.rs` | OpenAI-compatible HTTP API on axum; one engine thread owns the model |
+| `src/embed.rs` | Clipstral (`mistral_contrastive`) weights and forwards: text tower (EOS pooling), ViT + patch merging, temporal encoder, shared projection |
+| `src/imageproc.rs` | image decode, keep-ratio area resize, SigLIP normalization, patch columns, ffmpeg video frame sampling |

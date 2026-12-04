@@ -1,6 +1,8 @@
 mod cpu_moe;
+mod embed;
 mod generate;
 mod gpu;
+mod imageproc;
 mod inkling2;
 mod kernels;
 mod kolibri;
@@ -81,6 +83,19 @@ struct Cli {
     /// Total CPU thread budget; per-pool shares are derived from it.
     #[arg(long)]
     cpu_threads: Option<usize>,
+    /// Embed text with a mistral_contrastive (Clipstral) GGUF; repeatable. Uses
+    /// `--prompt` values when unset.
+    #[arg(long = "embed-text")]
+    embed_text: Vec<String>,
+    /// Embed an image file with a mistral_contrastive (Clipstral) GGUF; repeatable.
+    #[arg(long = "embed-image")]
+    embed_image: Vec<PathBuf>,
+    /// Embed a video file (16 sampled frames) with a Clipstral GGUF; repeatable.
+    #[arg(long = "embed-video")]
+    embed_video: Vec<PathBuf>,
+    /// Hugging Face `tokenizer.json` for GGUFs that do not embed their tokenizer.
+    #[arg(long)]
+    tokenizer: Option<PathBuf>,
 }
 
 /// Mutually exclusive ways to run the binary. Flags that select more than one are resolved
@@ -259,6 +274,20 @@ fn main() -> Result<()> {
     if mode == RunMode::Bench {
         return selftest::bench(&gpu, &gguf);
     }
+    if gguf.architecture()? == "mistral_contrastive" {
+        let texts: &[String] = if args.embed_text.is_empty() {
+            &args.prompts
+        } else {
+            &args.embed_text
+        };
+        let opts = embed::Options {
+            texts,
+            images: &args.embed_image,
+            videos: &args.embed_video,
+            tokenizer: args.tokenizer.as_deref(),
+        };
+        return embed::run(gpu, gguf, &opts);
+    }
     let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
     // The loader reserves MTP capacity from the requested value; only the loaded model can
     // tell us whether the head exists, so decoding uses the clamped `spec_k` below.
@@ -403,6 +432,10 @@ mod tests {
             selftest,
             bench,
             cpu_threads: None,
+            embed_text: Vec::new(),
+            embed_image: Vec::new(),
+            embed_video: Vec::new(),
+            tokenizer: None,
         }
     }
 

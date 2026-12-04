@@ -117,20 +117,6 @@ pub fn decode_block(w0: &[u32], w1: &[u32], b: usize, vals: &mut Array<f32>, #[c
             vals[i * 2] = f32::reinterpret(w << 16);
             vals[i * 2 + 1] = f32::reinterpret(w & 0xFFFF0000);
         }
-    } else if comptime!(fmt == 11) {
-        // Q4_0: w0 nibble pairs (byte k of word i covers elements 4i+k and 16+4i+k),
-        // w1 = f16 scales, 2 per word like Q8_0.
-        let d = f16_to_f32((w1[b / 2] >> (((b % 2) * 16) as u32)) & 0xFFFF);
-        #[unroll]
-        for i in 0..4usize {
-            let w = w0[b * 4 + i];
-            #[unroll]
-            for k in 0..4usize {
-                let byte = (w >> comptime!((k * 8) as u32)) & 0xFF;
-                vals[i * 4 + k] = d * (f32::cast_from(byte & 0xF) - 8.0);
-                vals[16 + i * 4 + k] = d * (f32::cast_from(byte >> 4) - 8.0);
-            }
-        }
     } else {
         decode_kquant16(w0, w1, b, 0, vals, 0usize, fmt);
         decode_kquant16(w0, w1, b, 1, vals, 16usize, fmt);
@@ -1902,5 +1888,212 @@ pub fn argmax_stage2(part_v: &[f32], part_i: &[u32], out: &mut [u32], #[comptime
     }
     if tid == 0 {
         out[row] = si[0];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clipstral (mistral_contrastive) embedding
+// ---------------------------------------------------------------------------
+
+/// RoPE on interleaved pairs `(x[2j], x[2j+1])` with per-token cos/sin tables `[t, hd/2]`.
+/// grid: (t, nh), cube: hd/2.
+#[cube(launch_unchecked)]
+pub fn rope_pairs(x: &mut [f32], cos: &[f32], sin: &[f32], nh: u32, #[comptime] hd: usize) {
+    let t = CUBE_POS_X as usize;
+    let h = CUBE_POS_Y as usize;
+    let j = UNIT_POS as usize;
+    let half = hd / 2;
+    if j < half {
+        let base = (t * nh as usize + h) * hd;
+        let c = cos[t * half + j];
+        let s = sin[t * half + j];
+        let a = x[base + 2 * j];
+        let b = x[base + 2 * j + 1];
+        x[base + 2 * j] = a * c - b * s;
+        x[base + 2 * j + 1] = a * s + b * c;
+    }
+}
+
+/// RoPE rotating the first and second halves of each head (temporal encoder).
+/// grid: (t, nh), cube: hd/2.
+#[cube(launch_unchecked)]
+pub fn rope_half(x: &mut [f32], cos: &[f32], sin: &[f32], nh: u32, #[comptime] hd: usize) {
+    let t = CUBE_POS_X as usize;
+    let h = CUBE_POS_Y as usize;
+    let j = UNIT_POS as usize;
+    let half = hd / 2;
+    if j < half {
+        let base = (t * nh as usize + h) * hd;
+        let c = cos[t * half + j];
+        let s = sin[t * half + j];
+        let a = x[base + j];
+        let b = x[base + j + half];
+        x[base + j] = a * c - b * s;
+        x[base + j + half] = a * s + b * c;
+    }
+}
+
+/// Full prefill attention over f32 q/k/v in `[t, nh, hd]` token-major layout.
+/// `seg_len == 0` selects causal attention; otherwise each token attends only to its own
+/// segment of `seg_len` tokens (packed images / video frames), non-causally.
+/// grid: (nh, t), cube: hd.
+#[cube(launch_unchecked)]
+pub fn embed_attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    nh: u32,
+    t: u32,
+    seg_len: u32,
+    scale: f32,
+    #[comptime] hd: usize,
+) {
+    let mut sc = Shared::<[f32]>::new_slice(32usize);
+    let h = CUBE_POS_X as usize;
+    let ti = CUBE_POS_Y as usize;
+    let d = UNIT_POS as usize;
+    let nh = nh as usize;
+    let t = t as usize;
+    let per_pass = CUBE_DIM as usize / 8;
+    let kk = d / 8;
+    let part = d % 8;
+    let span = hd / 8;
+    let (begin, end) = if seg_len == 0 {
+        (0, ti + 1)
+    } else {
+        let seg = seg_len as usize;
+        ((ti / seg) * seg, min((ti / seg + 1) * seg, t))
+    };
+    // Slots past this pass's keys stay at -inf for the max reduction.
+    if d + per_pass < 32 {
+        sc[per_pass + d] = f32::new(-1.0e30);
+    }
+    sync_cube();
+    let qb = (ti * nh + h) * hd + part * span;
+    let mut m = f32::new(-1.0e30);
+    let mut l = 0.0f32;
+    let mut acc = 0.0f32;
+    let mut s0 = begin;
+    while s0 < end {
+        let s = s0 + kk;
+        let mut partial_dot = 0.0f32;
+        if s < end {
+            let kb = (s * nh + h) * hd + part * span;
+            let mut j = 0usize;
+            while j < span {
+                partial_dot += q[qb + j] * k[kb + j];
+                j += 1;
+            }
+        }
+        partial_dot += plane_shuffle_xor(partial_dot, 1);
+        partial_dot += plane_shuffle_xor(partial_dot, 2);
+        partial_dot += plane_shuffle_xor(partial_dot, 4);
+        if part == 0 {
+            sc[kk] = select(s < end, partial_dot * scale, f32::new(-1.0e30));
+        }
+        sync_cube();
+        let mut tmax = m;
+        #[unroll]
+        for i in 0..32usize {
+            tmax = max(tmax, sc[i]);
+        }
+        let corr = f32::exp(m - tmax);
+        l *= corr;
+        acc *= corr;
+        let cnt = min(per_pass, end - s0);
+        let mut i = 0usize;
+        while i < cnt {
+            let pe = f32::exp(sc[i] - tmax);
+            l += pe;
+            acc += pe * v[((s0 + i) * nh + h) * hd + d];
+            i += 1;
+        }
+        m = tmax;
+        sync_cube();
+        s0 += per_pass;
+    }
+    out[(ti * nh + h) * hd + d] = acc / l;
+}
+
+/// `out[r, :] = (x[r, :] - mean) / sqrt(var + eps) * w + b` (one cube per row).
+#[cube(launch_unchecked)]
+pub fn layernorm(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32], d: u32, eps: f32) {
+    let mut smem = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let r = CUBE_POS_X as usize;
+    let d = d as usize;
+    let base = r * d;
+    let mut s = 0.0f32;
+    let mut i = UNIT_POS as usize;
+    while i < d {
+        s += x[base + i];
+        i += CUBE_DIM as usize;
+    }
+    let mean = cube_sum(s, &mut smem) / f32::cast_from(d);
+    let mut ss = 0.0f32;
+    let mut i = UNIT_POS as usize;
+    while i < d {
+        let v = x[base + i] - mean;
+        ss += v * v;
+        i += CUBE_DIM as usize;
+    }
+    let inv = 1.0 / f32::sqrt(cube_sum(ss, &mut smem) / f32::cast_from(d) + eps);
+    let mut i = UNIT_POS as usize;
+    while i < d {
+        out[base + i] = (x[base + i] - mean) * inv * w[i] + b[i];
+        i += CUBE_DIM as usize;
+    }
+}
+
+/// Abramowitz-Stegun 7.1.26 erf (max error ~1.5e-7).
+#[cube]
+fn erf(x: f32) -> f32 {
+    let sign = select(x < 0.0, -1.0f32, 1.0f32);
+    let ax = max(x, -x);
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let poly = ((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+        + 0.254829592;
+    sign * (1.0 - poly * t * f32::exp(-ax * ax))
+}
+
+/// Exact GELU (`0.5 x (1 + erf(x / sqrt 2))`), in place.
+#[cube(launch_unchecked)]
+pub fn gelu(x: &mut [f32], n: u32) {
+    let i = (ABSOLUTE_POS_X + ABSOLUTE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    if i < n as usize {
+        let v = x[i];
+        x[i] = 0.5 * v * (1.0 + erf(v * 0.70710678));
+    }
+}
+
+/// `x[r, c] += bias[c]` over `total = rows * cols` elements.
+#[cube(launch_unchecked)]
+pub fn add_bias(x: &mut [f32], bias: &[f32], cols: u32, total: u32) {
+    let i = (ABSOLUTE_POS_X + ABSOLUTE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    if i < total as usize {
+        x[i] += bias[i % cols as usize];
+    }
+}
+
+/// 2x2 patch merging with `F.unfold` channel order: for merged token `m = mi*gw2 + mj`,
+/// `out[m, 4*d + 2*hk + wk] = x[(2*mi+hk)*gw + 2*mj+wk, d]` for input `[gh*gw, dim]`.
+/// grid: (gh/2 * gw/2, 1), cube: dim (strided).
+#[cube(launch_unchecked)]
+pub fn merge_2x2(x: &[f32], out: &mut [f32], gw: u32, dim: u32) {
+    let m = CUBE_POS_X as usize;
+    let gw = gw as usize;
+    let dim = dim as usize;
+    let gw2 = gw / 2;
+    let mi = m / gw2;
+    let mj = m % gw2;
+    let mut d = UNIT_POS as usize;
+    while d < dim {
+        for hk in 0..2usize {
+            for wk in 0..2usize {
+                let src = ((2 * mi + hk) * gw + 2 * mj + wk) * dim + d;
+                out[m * 4 * dim + (d * 4 + hk * 2 + wk)] = x[src];
+            }
+        }
+        d += CUBE_DIM as usize;
     }
 }

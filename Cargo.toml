@@ -30,6 +30,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [profile.dev]
 debug = "line-tables-only"

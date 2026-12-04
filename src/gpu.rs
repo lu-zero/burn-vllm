@@ -1235,6 +1235,135 @@ impl Gpu {
         }
         self.read_u32(&out)
     }
+
+    /// Interleaved RoPE over `[t, nh, hd]` in place, with per-token cos/sin `[t, hd/2]`.
+    pub fn rope_pairs(&self, x: &Buf, cos: &Buf, sin: &Buf, t: usize, nh: usize, hd: usize) {
+        unsafe {
+            kernels::rope_pairs::launch_unchecked(
+                &self.client,
+                CubeCount::Static(t as u32, nh as u32, 1),
+                CubeDim::new_1d((hd / 2) as u32),
+                x.arg(),
+                cos.arg(),
+                sin.arg(),
+                nh as u32,
+                hd,
+            );
+        }
+    }
+
+    /// Rotate-half RoPE (temporal encoder) over `[t, nh, hd]` in place.
+    pub fn rope_half(&self, x: &Buf, cos: &Buf, sin: &Buf, t: usize, nh: usize, hd: usize) {
+        unsafe {
+            kernels::rope_half::launch_unchecked(
+                &self.client,
+                CubeCount::Static(t as u32, nh as u32, 1),
+                CubeDim::new_1d((hd / 2) as u32),
+                x.arg(),
+                cos.arg(),
+                sin.arg(),
+                nh as u32,
+                hd,
+            );
+        }
+    }
+
+    /// Prefill attention over `[t, nh, hd]`; `seg_len == 0` is causal, otherwise each
+    /// token attends only within its segment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_attention(
+        &self,
+        q: &Buf,
+        k: &Buf,
+        v: &Buf,
+        out: &Buf,
+        t: usize,
+        nh: usize,
+        seg_len: usize,
+        hd: usize,
+    ) {
+        let scale = 1.0 / (hd as f32).sqrt();
+        unsafe {
+            kernels::embed_attention::launch_unchecked(
+                &self.client,
+                CubeCount::Static(nh as u32, t as u32, 1),
+                CubeDim::new_1d(hd as u32),
+                q.arg(),
+                k.arg(),
+                v.arg(),
+                out.arg(),
+                nh as u32,
+                t as u32,
+                seg_len as u32,
+                scale,
+                hd,
+            );
+        }
+    }
+
+    /// LayerNorm over `[rows, d]` with weight and bias.
+    pub fn layernorm(&self, x: &Buf, w: &Buf, b: &Buf, rows: usize, d: usize, eps: f32) -> Buf {
+        let out = self.alloc(rows * d);
+        unsafe {
+            kernels::layernorm::launch_unchecked(
+                &self.client,
+                CubeCount::Static(rows as u32, 1, 1),
+                CubeDim::new_1d(WG),
+                x.arg(),
+                w.arg(),
+                b.arg(),
+                out.arg(),
+                d as u32,
+                eps,
+            );
+        }
+        out
+    }
+
+    /// Exact GELU in place.
+    pub fn gelu(&self, x: &Buf, n: usize) {
+        unsafe {
+            kernels::gelu::launch_unchecked(
+                &self.client,
+                grid_1d(n),
+                CubeDim::new_1d(WG),
+                x.arg(),
+                n as u32,
+            );
+        }
+    }
+
+    /// `x[r, c] += bias[c]` in place over `[rows, cols]`.
+    pub fn add_bias(&self, x: &Buf, bias: &Buf, rows: usize, cols: usize) {
+        let total = rows * cols;
+        unsafe {
+            kernels::add_bias::launch_unchecked(
+                &self.client,
+                grid_1d(total),
+                CubeDim::new_1d(WG),
+                x.arg(),
+                bias.arg(),
+                cols as u32,
+                total as u32,
+            );
+        }
+    }
+
+    /// 2x2 patch merging: `[gh*gw, dim]` -> `[gh/2*gw/2, 4*dim]` in `F.unfold` order.
+    pub fn merge_2x2(&self, x: &Buf, out: &Buf, gw: usize, dim: usize) {
+        let merged = (x.len / dim) / 4;
+        unsafe {
+            kernels::merge_2x2::launch_unchecked(
+                &self.client,
+                CubeCount::Static(merged as u32, 1, 1),
+                CubeDim::new_1d(WG),
+                x.arg(),
+                out.arg(),
+                gw as u32,
+                dim as u32,
+            );
+        }
+    }
     pub fn sync(&self) {
         futures_lite::future::block_on(self.client.sync()).expect("device sync");
     }
