@@ -193,7 +193,6 @@ pub(crate) fn neon_available() -> bool {
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX) -> Option<f32> {
     match ty {
-        GgmlType::Q8_0 => neon::dot_q8_0_q8(src, qx),
         GgmlType::Q6K => neon::dot_q6k_q8(src, qx),
         GgmlType::Q4K => neon::dot_q4k_q8(src, qx),
         _ => None,
@@ -1449,61 +1448,6 @@ mod neon {
     pub(super) fn dotprod_available() -> bool {
         static AVAILABLE: OnceLock<bool> = OnceLock::new();
         *AVAILABLE.get_or_init(|| is_aarch64_feature_detected!("dotprod"))
-    }
-
-    /// Q8_0 superblocks against per-32 Q8 activations, matching ggml's aarch64
-    /// NEON `ggml_vec_dot_q8_0_q8_0`: paired blocks into two accumulators, then
-    /// a scalar tail. `None` means DotProd is absent.
-    pub fn dot_q8_0_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
-        if !dotprod_available() {
-            return None;
-        }
-        // SAFETY: the runtime check above confirmed DotProd support.
-        Some(unsafe { dot_q8_0_q8_dotprod(src, qx) })
-    }
-
-    #[target_feature(enable = "dotprod")]
-    unsafe fn dot_q8_0_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
-        unsafe {
-            let nb = qx.d.len();
-            debug_assert!(src.len() >= nb * 34);
-            let zero = vdupq_n_s32(0);
-            let mut sumv0 = vdupq_n_f32(0.0);
-            let mut sumv1 = vdupq_n_f32(0.0);
-            let mut w = src.as_ptr();
-            let mut y = qx.qs.as_ptr();
-            let dy = qx.d.as_ptr();
-            let mut ib = 0usize;
-            while ib + 1 < nb {
-                let w0d = f16::from_le_bytes([*w, *w.add(1)]).to_f32();
-                let w1d = f16::from_le_bytes([*w.add(34), *w.add(35)]).to_f32();
-                let w0_0 = vld1q_s8(w.add(2).cast::<i8>());
-                let w0_1 = vld1q_s8(w.add(18).cast::<i8>());
-                let w1_0 = vld1q_s8(w.add(34 + 2).cast::<i8>());
-                let w1_1 = vld1q_s8(w.add(34 + 18).cast::<i8>());
-                let y0_0 = vld1q_s8(y);
-                let y0_1 = vld1q_s8(y.add(16));
-                let y1_0 = vld1q_s8(y.add(32));
-                let y1_1 = vld1q_s8(y.add(48));
-                let p0 = vaddq_s32(vdotq_s32(zero, w0_0, y0_0), vdotq_s32(zero, w0_1, y0_1));
-                let p1 = vaddq_s32(vdotq_s32(zero, w1_0, y1_0), vdotq_s32(zero, w1_1, y1_1));
-                sumv0 = vmlaq_n_f32(sumv0, vcvtq_f32_s32(p0), w0d * *dy.add(ib));
-                sumv1 = vmlaq_n_f32(sumv1, vcvtq_f32_s32(p1), w1d * *dy.add(ib + 1));
-                w = w.add(68);
-                y = y.add(64);
-                ib += 2;
-            }
-            let mut sumf = vaddvq_f32(sumv0) + vaddvq_f32(sumv1);
-            if ib < nb {
-                let wd = f16::from_le_bytes([*w, *w.add(1)]).to_f32();
-                let mut sumi = 0i32;
-                for j in 0..32 {
-                    sumi += (*w.add(2 + j) as i8 as i32) * (*y.add(j) as i32);
-                }
-                sumf += sumi as f32 * (wd * *dy.add(ib));
-            }
-            sumf
-        }
     }
 
     /// Q6_K superblocks against our per-32 Q8 activations. `None` means DotProd is absent
