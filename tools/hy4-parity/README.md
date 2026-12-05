@@ -26,10 +26,21 @@ cmake --build "$WORK/build" -j
 cd tools/hy4-parity
 INC="-I$WORK/include -I$WORK/ggml/include"
 LIB="-L$WORK/build/bin -lllama -lggml -lggml-cpu -lggml-base -Wl,-rpath,$WORK/build/bin"
-for tool in oracle_hy4 tokenize_hy4 dump_oracle_hy4_q8k oracle_single; do
+for tool in oracle_hy4 tokenize_hy4 dump_oracle_hy4_q8k oracle_single \
+            dump_single fa_kernel_one mm_repack dot32_ref rms_ref; do
     g++ -O2 -std=c++17 $INC "$tool.cpp" -o "/tmp/opencode/$tool" $LIB
 done
 ```
+
+| tool | what it is for |
+|---|---|
+| `oracle_hy4` | greedy chains, prompt decoded as one batch (`golden.txt`) |
+| `oracle_single` | greedy chains, every token decoded alone (`golden-single-decode.txt`) |
+| `tokenize_hy4` | prompt ids |
+| `dump_single` | every tensor of one single-token decode (tensor-level check) |
+| `fa_kernel_one`, `gen_flash_fixtures.py` | flash-attention fixture for burn-vllm's unit tests |
+| `mm_repack`, `dot32_ref`, `rms_ref`, `gen_kernel_fixtures.py` | Q8_0, f32-dot and RMS-norm fixtures |
+| `dump_oracle_hy4_q8k` | older cb() dumper kept for the Q8_K investigation |
 
 - `oracle_hy4 MODEL N token_ids...` prints `token logit` per greedy step (the
   first column is the token chain; `N` must equal the golden chain length). The
@@ -38,6 +49,8 @@ done
   token (prompt included) decoded one at a time on a single thread. This is the
   regime burn-vllm's Hy4 CPU path implements; it regenerates
   `golden-single-decode.txt` (ids are whitespace-separated here).
+- `dump_single MODEL token_ids...` writes every tensor of the last token's
+  single-token decode, one at a time before it (see "Tensor-level check").
 - `tokenize_hy4 MODEL "text"` prints the oracle prompt IDs, comma-separated
   (no BOS, special tokens enabled).
 - `dump_oracle_hy4_q8k MODEL 1 token_ids...` dumps `cb()` tensors into
@@ -175,3 +188,62 @@ across threads and merges partial sums (`use_split_kv_path` in
 `ggml-cpu/ops.cpp`). `oracle_single` pins one thread, so the single-decode
 golden stays reproducible on any host. Treat `oracle_hy4` chains longer than
 512 tokens the same way.
+
+## Tensor-level check
+
+Matching chains only shows the argmax survived. To compare the numbers
+themselves, `verify_path.sh` walks a token path one position at a time: the
+oracle (`dump_single`) and burn-vllm each decode `tokens[0..P]` a token at a
+time on one thread and dump position `P`; `compare_dumps.py` then compares
+every tensor both sides dump under the same name and layer, bit for bit.
+
+```sh
+BIN=/path/to/burn-vllm DUMP_SINGLE=/tmp/opencode/dump_single \
+    sh tools/hy4-parity/verify_path.sh 12433,11,1215,2046,341,50108 0 5
+```
+
+It exits nonzero at the first differing position and lists the differing
+tensors. burn-vllm side: `HY4_DUMP=<dir>` writes text dumps of the named
+tensors for the token at `HY4_DUMP_POS` (all layers with `HY4_DUMP_ALL`), and
+`HY4_DUMP_KV_CELLS` adds the KV cache. The oracle side is raw f32, `s0_<name>-<layer>.bin`.
+
+On the `hy4-oracle-exact` branch every compared tensor and KV cell is exact
+along the `Hello, my name is` path, positions 0-12: about 605 tensors per
+position, all 43 layers.
+
+To include the KV cache cells, the oracle needs to expose the flash-attention
+inputs. Apply `oracle_debug_callbacks.patch` in the oracle worktree and rebuild
+(it only adds `cb(...)` names; the numerics do not change):
+
+```sh
+git -C "$WORK" apply tools/hy4-parity/oracle_debug_callbacks.patch
+cmake --build "$WORK/build" -j
+```
+
+Without the patch the check covers the named tensors only. `mm_repack` is also
+handy when a single weight row is under suspicion: feed it the row's raw block
+bytes and an activation to see what the oracle's library returns for that dot
+alone.
+
+## Unit-test fixtures
+
+burn-vllm's unit tests embed their golden values, so they run offline. To
+regenerate them, build the oracle and the tools above, then:
+
+```sh
+python3 tools/hy4-parity/gen_flash_fixtures.py /tmp/opencode/fa_kernel_one
+python3 tools/hy4-parity/gen_kernel_fixtures.py \
+    /tmp/opencode/mm_repack /tmp/opencode/dot32_ref /tmp/opencode/rms_ref
+```
+
+- `gen_flash_fixtures.py` prints the two cases of
+  `flash_attention_matches_ggml_kernel` (seed, sink, FNV-1a of the output bits,
+  first four outputs). It only keeps inputs where the WRONG contraction of the
+  running sum visibly disagrees with the kernel, so each case pins one of them.
+- `gen_kernel_fixtures.py` prints the Q8_0 gemv and plain-dot rows, the f32 dot
+  and the RMS norm cases of `cpu_moe`'s and `hy4_model`'s tests, likewise chosen
+  so that credible rewrites of each kernel change the result.
+
+Both are deterministic. The expert-weight and SiLU cases in `hy4_model`'s tests
+were taken from real oracle dumps (layer 8 router weights, layer 4 shared-expert
+activations) and have no generator.
