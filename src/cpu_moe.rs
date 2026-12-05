@@ -1509,6 +1509,55 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 mod neon {
 
+    /// The 2x2 MMLA tile of the oracle's `ggml_vec_dot_q8_0_q8_0` (its nrc = 2
+    /// path): llama.cpp routes Q8_0 matmuls with more than one activation row
+    /// through it, which makes it the kernel of the batched prefill. Each of the
+    /// four (weight row, activation row) products is an independent scalar
+    /// chain: per block, an exact integer dot widened to f32, scaled by
+    /// `f32(weight d) * f32(activation d)`, and added with a rounded
+    /// multiply-then-add (`vmlaq_f32`, left unfused by the oracle's compiler).
+    /// Rust never contracts float ops, so this portable implementation is
+    /// bit-exact on every platform and needs no DotProd gate or fallback.
+    /// Returns `[w0*a0, w1*a0, w0*a1, w1*a1]`, the tile's destination order.
+    // Used by the batched prefill path (follow-up commit); the single-token
+    // forward must not change.
+    #[allow(dead_code)]
+    pub fn dot_q8_0_q8_x2(w0: &[u8], w1: &[u8], a0: &QuantX, a1: &QuantX) -> [f32; 4] {
+        let nb = a0.d.len();
+        debug_assert_eq!(a1.d.len(), nb);
+        debug_assert!(w0.len() >= nb * 34 && w1.len() >= nb * 34);
+        let mut acc = [0.0f32; 4];
+        for b in 0..nb {
+            let (w0b, w1b) = (&w0[b * 34..(b + 1) * 34], &w1[b * 34..(b + 1) * 34]);
+            let dw0 = f16::from_le_bytes([w0b[0], w0b[1]]).to_f32();
+            let dw1 = f16::from_le_bytes([w1b[0], w1b[1]]).to_f32();
+            let da0 = f16::from_f32(a0.d[b]).to_f32();
+            let da1 = f16::from_f32(a1.d[b]).to_f32();
+            let q0 = &a0.qs_q8[b * 32..(b + 1) * 32];
+            let q1 = &a1.qs_q8[b * 32..(b + 1) * 32];
+            // Exact integer dots; |dot| <= 2^19, so widening to f32 loses nothing.
+            let (d00, d10) = q8_0_block_dot2(w0b, w1b, q0);
+            let (d01, d11) = q8_0_block_dot2(w0b, w1b, q1);
+            acc[0] += (d00 as f32) * (dw0 * da0);
+            acc[1] += (d10 as f32) * (dw1 * da0);
+            acc[2] += (d01 as f32) * (dw0 * da1);
+            acc[3] += (d11 as f32) * (dw1 * da1);
+        }
+        acc
+    }
+
+    /// Exact integer dot of two weight rows' codes in one Q8_0 block against an
+    /// activation block's codes.
+    fn q8_0_block_dot2(w0b: &[u8], w1b: &[u8], q: &[i8]) -> (i32, i32) {
+        let (mut s0, mut s1) = (0i32, 0i32);
+        for j in 0..32 {
+            s0 += (w0b[2 + j] as i8) as i32 * q[j] as i32;
+            s1 += (w1b[2 + j] as i8) as i32 * q[j] as i32;
+        }
+        (s0, s1)
+    }
+
+
     /// ggml's Q8_0 activation quantizer rounds ties to even. With the block
     /// maximum at 127 the scale is exactly 1, so the codes are the values
     /// themselves up to that rounding.
