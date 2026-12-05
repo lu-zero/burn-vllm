@@ -149,7 +149,11 @@ fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
             .map_init(
                 || vec![0.0f32; cols],
                 |scratch, r| {
-                    dequant(t.ty, &raw[r * rb..(r + 1) * rb], scratch);
+                    let row = &raw[r * rb..(r + 1) * rb];
+                    if t.ty == GgmlType::F32 {
+                        return crate::cpu_moe::dot_scalar(t.ty, row, x);
+                    }
+                    dequant(t.ty, row, scratch);
                     scratch.iter().zip(x).map(|(a, b)| a * b).sum()
                 },
             )
@@ -379,6 +383,46 @@ fn heads_matvec_many(
     out
 }
 
+/// The oracle's KV cache stores cells as f16, so attention sees f16-rounded K/V.
+fn kv_cell(v: &[f32]) -> Vec<f32> {
+    v.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect()
+}
+
+/// Reduction order of ggml's NEON `ggml_vec_dot_f32`: four `float32x4`
+/// accumulators over 16-element blocks with fused multiply-add, a pairwise
+/// lane reduction, then a scalar tail. The two slice pairs are treated as one
+/// concatenated vector, matching the oracle's `concat(nope, rope)` score dot.
+fn dot_f32_ggml_pair(a1: &[f32], b1: &[f32], a2: &[f32], b2: &[f32]) -> f32 {
+    debug_assert_eq!(a1.len(), b1.len());
+    debug_assert_eq!(a2.len(), b2.len());
+    let n = a1.len() + a2.len();
+    let np = n & !15;
+    let mut it = a1.iter().zip(b1).chain(a2.iter().zip(b2));
+    let mut acc = [[0.0f32; 4]; 4];
+    for _ in 0..np / 16 {
+        for j in 0..4 {
+            for l in 0..4 {
+                let (&x, &y) = it.next().unwrap();
+                acc[j][l] = x.mul_add(y, acc[j][l]);
+            }
+        }
+    }
+    let mut x = acc;
+    for j in 0..2 {
+        for l in 0..4 {
+            x[j][l] += x[j + 2][l];
+        }
+    }
+    for l in 0..4 {
+        x[0][l] += x[1][l];
+    }
+    let mut sum = (x[0][0] + x[0][1]) + (x[0][2] + x[0][3]);
+    for (&a, &b) in it {
+        sum += a * b;
+    }
+    sum
+}
+
 fn mv(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
     let (t, raw) = tensor(g, name)?;
     Ok(matvec(t, raw, x))
@@ -398,24 +442,19 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 fn rope_tail(v: &mut [f32], dim: usize, pos: usize, base: f64) {
+    // ggml builds the angle in f32: `theta_scale = powf(freq_base, -2.0f/n_dims)`,
+    // then `theta *= theta_scale` once per pair, with `cosf`/`sinf`.
+    let theta_scale = (base as f32).powf(-2.0f32 / dim as f32);
+    let mut theta = pos as f32;
     let n = v.len();
     let start = n - dim;
-    let mut neox = vec![0.0f32; dim];
     for i in 0..dim / 2 {
-        neox[i] = v[start + 2 * i];
-        neox[i + dim / 2] = v[start + 2 * i + 1];
-    }
-    for i in 0..dim / 2 {
-        let theta = pos as f64 / base.powf(2.0 * i as f64 / dim as f64);
-        let (c, s) = (theta.cos() as f32, theta.sin() as f32);
-        let a = neox[i];
-        let b = neox[i + dim / 2];
-        neox[i] = a * c - b * s;
-        neox[i + dim / 2] = a * s + b * c;
-    }
-    for i in 0..dim / 2 {
-        v[start + 2 * i] = neox[i];
-        v[start + 2 * i + 1] = neox[i + dim / 2];
+        let (c, s) = (theta.cos(), theta.sin());
+        let a = v[start + 2 * i];
+        let b = v[start + 2 * i + 1];
+        v[start + 2 * i] = a * c - b * s;
+        v[start + 2 * i + 1] = a * s + b * c;
+        theta *= theta_scale;
     }
 }
 
@@ -685,7 +724,7 @@ impl<'a> Model<'a> {
                 // earlier tokens' future layers because each layer is a full barrier.
                 for w in &mut works {
                     DUMP_POS.store(w.pos, Ordering::Relaxed);
-                    st.kv[il].push(w.krow.clone());
+                    st.kv[il].push(kv_cell(&w.krow));
                     if let Some(row) = w.lid_row.take() {
                         st.lid[il].push(row);
                     }
@@ -739,7 +778,7 @@ impl<'a> Model<'a> {
             if il == 0 {
                 dump("qabsorbed", &w.qabsorbed);
             }
-            st.kv[il].push(w.krow.clone());
+            st.kv[il].push(kv_cell(&w.krow));
             if let Some(row) = w.lid_row.take() {
                 st.lid[il].push(row);
             }
@@ -997,13 +1036,12 @@ impl<'a> Model<'a> {
         for h in 0..heads {
             let mut scores = Vec::with_capacity(keys.len() + 1);
             for key in keys {
-                let mut dot = 0.0f32;
-                for i in 0..kr {
-                    dot += w.qabsorbed[h * kr + i] * key[i];
-                }
-                for i in 0..cfg.qk_rope_dim {
-                    dot += w.qb[h * qdim + qnope_dim + i] * key[cfg.kv_lora_rank + i];
-                }
+                let dot = dot_f32_ggml_pair(
+                    &w.qabsorbed[h * kr..(h + 1) * kr],
+                    &key[..kr],
+                    &w.qb[h * qdim + qnope_dim..h * qdim + qdim],
+                    &key[cfg.kv_lora_rank..],
+                );
                 scores.push(dot * scale);
             }
             if il == 0 && h == 0 {
