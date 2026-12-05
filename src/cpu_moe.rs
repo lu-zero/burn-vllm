@@ -1561,6 +1561,54 @@ mod neon {
         Some(unsafe { dot_q8_0_q8_plain_dotprod(src, qx) })
     }
 
+    /// The 2x2 MMLA tile of the oracle's `ggml_vec_dot_q8_0_q8_0` (its nrc = 2
+    /// path): llama.cpp routes Q8_0 matmuls with more than one activation row
+    /// through it, which makes it the kernel of the batched prefill. Each of the
+    /// four (weight row, activation row) products is an independent scalar
+    /// chain: per block, an exact integer dot widened to f32, scaled by
+    /// `f32(weight d) * f32(activation d)`, and added with a rounded
+    /// multiply-then-add (`vmlaq_f32`, left unfused by the oracle's compiler).
+    /// Rust never contracts float ops, so this portable implementation is
+    /// bit-exact on every platform and needs no DotProd gate or fallback.
+    /// Returns `[w0*a0, w1*a0, w0*a1, w1*a1]`, the tile's destination order.
+    // Used by the batched prefill path (follow-up commit); the single-token
+    // forward must not change.
+    #[allow(dead_code)]
+    pub fn dot_q8_0_q8_x2(w0: &[u8], w1: &[u8], a0: &QuantX, a1: &QuantX) -> [f32; 4] {
+        let nb = a0.d.len();
+        debug_assert_eq!(a1.d.len(), nb);
+        debug_assert!(w0.len() >= nb * 34 && w1.len() >= nb * 34);
+        let mut acc = [0.0f32; 4];
+        for b in 0..nb {
+            let (w0b, w1b) = (&w0[b * 34..(b + 1) * 34], &w1[b * 34..(b + 1) * 34]);
+            let dw0 = f16::from_le_bytes([w0b[0], w0b[1]]).to_f32();
+            let dw1 = f16::from_le_bytes([w1b[0], w1b[1]]).to_f32();
+            let da0 = f16::from_f32(a0.d[b]).to_f32();
+            let da1 = f16::from_f32(a1.d[b]).to_f32();
+            let q0 = &a0.qs_q8[b * 32..(b + 1) * 32];
+            let q1 = &a1.qs_q8[b * 32..(b + 1) * 32];
+            // Exact integer dots; |dot| <= 2^19, so widening to f32 loses nothing.
+            let (d00, d10) = q8_0_block_dot2(w0b, w1b, q0);
+            let (d01, d11) = q8_0_block_dot2(w0b, w1b, q1);
+            acc[0] += (d00 as f32) * (dw0 * da0);
+            acc[1] += (d10 as f32) * (dw1 * da0);
+            acc[2] += (d01 as f32) * (dw0 * da1);
+            acc[3] += (d11 as f32) * (dw1 * da1);
+        }
+        acc
+    }
+
+    /// Exact integer dot of two weight rows' codes in one Q8_0 block against an
+    /// activation block's codes.
+    fn q8_0_block_dot2(w0b: &[u8], w1b: &[u8], q: &[i8]) -> (i32, i32) {
+        let (mut s0, mut s1) = (0i32, 0i32);
+        for j in 0..32 {
+            s0 += (w0b[2 + j] as i8) as i32 * q[j] as i32;
+            s1 += (w1b[2 + j] as i8) as i32 * q[j] as i32;
+        }
+        (s0, s1)
+    }
+
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_q8_0_q8_plain_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         unsafe {
@@ -1983,6 +2031,49 @@ mod neon {
                 let got = dot_q8_0_q8_plain(&rows[r * Q8_0_ROW..(r + 1) * Q8_0_ROW], &qx).unwrap();
                 assert_eq!(got.to_bits(), want.to_bits(), "row {r}");
             }
+        }
+
+        const Q8_0_X2_ROW: usize = 34 * 6;
+        /// The nrc=2 MMLA tile fixture: two Q8_0 weight rows and two Q8_0
+        /// activation rows (6 blocks each), and the four f32 results the
+        /// oracle's `ggml_vec_dot_q8_0_q8_0(nrc=2)` wrote for them. Captured
+        /// with the `mmla2` harness in `tools/hy4-parity` (seed 11).
+        const Q8_0_X2_W: &str = "5a274bff16193587fba5e66c0b910aa14071791e5ddea502f1297dc65aa3d848bf2a0b2f7050550c7a7aa2b4ce0d52fb7ada6c1637bc164c625d76a046f72ec683957864472dbda55a2b93b30f657db71b88acb3f0d839f7d6671f313ed66384cea8817e96f595325a8dfe88b057921585ce6dd0ce9645acff86855581f6eca0243c7bb16b8fa418bd363c86ea4d06b02d973184dbca6f3927fdc95971b7bed0f9c1e779dd6f00d66eef0b2b7e3e5f8a9b9107e779beab57cd3dc90b942869306047106cfaa60d1faca429f098342e64aa41098991db23a90a7ea4a476be5fdb408f215dd622b6a880ff0494ba1b46298189229d570dc022a9d2fe24a3d997a1b9d067e49b68119d9595680f2d75e667cc3252913b4d772efca443f64d8cd84c1b37164d534129c49349d9bf80a389e3cbfe602a081a2b1988bd4a1ecbdb6c3bdfcaa04b20e9300d072b4304e9c1cd79af981dd201303f87fca7124b4c47cb222565314099ccdd245dd6fe3fb1e2b1a7305fa630313d28309d47b1f27310c98fc10d584fb633254cfefeeb60059b005f55de60973e1d82f3";
+        const Q8_0_X2_A: &str = "402dc15952a3421dafe9c706a1ff9da25802c95bd5ab658270914df59f78ed8b377ca72f6d9e49ea8db45a36610aa1c9ccc1945d974336ef1fe7063cf577569466a8b5dcee2e40923f8dbeb754e2443c301b5c87298b1ff3785f8f69aedd0862d76ccbe76c3e362c82a7cf125e968e29bd4e1469f2f2469db666a45d3276c5178a2b8ddfd3ae0aca4d33afd2d130380094f2337674aabffcc1a8b86f34fc0dd40caa8f170ee5f4a058889c2c4614af0418650468d66e704b59f96f0516e514e5118a904b5abe848746f6c437642d97dc4427f8a922827a173607d85c85ea3a48bf8479864d1880b9ae9116a0d5dfa12b1b0f0a62b3dd2caece133580e3e2d1d056e2198c430dde1f413f5a7442da4127822d82b6a2626b3ec670bc5143693ba0838478b257e95a2f90ef2a02a5423192b12c9025ddbfdb38ba2e15e79ccbdf5380c63e8713bff785bd4e749f637825b627ced615e52a70e0209a37e31986aeb9a06701c7bec5bd2d0a6152cbd2df5436f1491f1c3aad6a2899418934b664894669eb79a15b63ba313e12892d95e2c4d77c12d6fb36344b6e";
+        /// Slot order: `[w0*a0, w1*a0, w0*a1, w1*a1]`.
+        const Q8_0_X2_OUT: &str = "f7c4964410e5334474e55f4466562544";
+
+        #[test]
+        fn q8_0_x2_mmla_tile_matches_ggml() {
+            let w = unhex(Q8_0_X2_W);
+            let a = unhex(Q8_0_X2_A);
+            let (w0, w1) = w.split_at(Q8_0_X2_ROW);
+            let (a0, a1) = a.split_at(Q8_0_X2_ROW);
+            let want = f32s(&unhex(Q8_0_X2_OUT));
+            let got = dot_q8_0_q8_x2(
+                w0,
+                w1,
+                &quantx_from_q8_0_blocks(a0),
+                &quantx_from_q8_0_blocks(a1),
+            );
+            for (i, (g, r)) in got.into_iter().zip(want).enumerate() {
+                assert_eq!(g.to_bits(), r.to_bits(), "slot {i}");
+            }
+        }
+
+        /// Rebuild the activation state the C harness read from raw Q8_0
+        /// blocks: f16 scales widened to f32, codes as i8.
+        fn quantx_from_q8_0_blocks(bytes: &[u8]) -> QuantX {
+            let nb = bytes.len() / 34;
+            let mut qx = QuantX::new();
+            qx.d = (0..nb)
+                .map(|b| f16::from_le_bytes([bytes[b * 34], bytes[b * 34 + 1]]).to_f32())
+                .collect();
+            qx.qs_q8 = bytes
+                .chunks_exact(34)
+                .flat_map(|b| b[2..].iter().map(|&c| c as i8))
+                .collect();
+            qx
         }
 
         /// `ggml_vec_dot_f32` on NEON, 37 wide so the scalar tail runs. The
