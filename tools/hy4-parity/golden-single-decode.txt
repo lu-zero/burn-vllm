@@ -1,0 +1,22 @@
+# Hy4-flash greedy chains (temperature 0) captured from the pinned llama.cpp
+# oracle decoding EVERY token one at a time (prompt included), single thread:
+#
+#   /tmp/opencode/oracle_single MODEL N token_ids...     (whitespace-separated ids)
+#
+# One chain per line, same format as golden.txt:
+#   prompt text | comma-separated prompt token ids | space-separated expected tokens
+# The first five prompts are the same as golden.txt; the last five are longer
+# probes that exercise more keys per attention layer.
+#
+# burn-vllm decodes every token singly, so this is the regime it can be
+# bit-exact in. See README.md, "Single-token decode regime".
+Hello, my name is | 12433,11,1215,2046,341 | 50108 13 356 3283 292 6788 4746 1792
+The capital of France is | 802,8778,299,12749,341 | 5586 23990 15641 341 269 8778
+2 + 2 =  | 17,803,220,17,416,220 | 19 13 1124 341 259 6468
+The sky is blue because | 802,20663,341,9629,1950 | 299 86490 24690 13 9626 1780
+Once upon a time | 15875,5790,259,1118 | 11 1132 649 259 2589 21294
+The quick brown fox jumps over the lazy dog | 802,5466,19405,63357,52392,1278,269,34262,8988 | 220 407 6054 7488 1688 543 107365 4173 295 24501
+My favorite programming language is Rust because | 5274,15828,10557,4746,341,40438,1950 | 442 341 6425 303 9031 13 356 672 1403 4563
+The meaning of life is | 802,6924,299,3025,341 | 259 39095 303 19685 3382 19682 269 4288 373 7713
+Once upon a midnight dreary, while I pondered, | 15875,5790,259,63045,48833,823,11,2192,356,63761,284,11 | 2192 356 63761 284 11 2192 356 63761 284 11
+probe 12433,11 | 12433,11 | 1382 488 435 30 356 3283 5152 1911 11 13317
