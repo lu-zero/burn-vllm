@@ -20,7 +20,13 @@ def rd_txt(p):
         except ValueError: pass
     return out
 
+ORACLE_NAME = {
+    'hc_attn_pre': 'hc_pre',
+    'hc_attn_post_gate': 'hc_post_gate',
+}
+
 def oracle_path(root, name, layer):
+    name = ORACLE_NAME.get(name, name)
     a = os.path.join(root, 'l%d' % layer, 's0_%s-%d.bin' % (name, layer))
     b = os.path.join(root, 's0_%s-%d.bin' % (name, layer))
     return a if os.path.exists(a) else (b if os.path.exists(b) else None)
