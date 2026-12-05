@@ -226,6 +226,17 @@ fn matvec_many(weights: &[(&TensorInfo, &[u8])], xs: &[&[f32]]) -> Vec<Vec<f32>>
         .collect()
 }
 
+/// K-quant expert row against a Q8_K-quantized activation, using the
+/// repacked-gemv arithmetic the oracle runs on this class of CPU. `None` when
+/// the type or the activation length is not handled.
+fn kquant_row(ty: GgmlType, row: &[u8], q8s: &[crate::q8k::Q8K]) -> Option<f32> {
+    match ty {
+        GgmlType::Q4K => Some(crate::q8k::dot_q4_k_q8_k_repack_blocks(row, q8s).ok()?),
+        GgmlType::Q6K => Some(crate::q8k::dot_q6_k_q8_k_repack_blocks(row, q8s).ok()?),
+        _ => None,
+    }
+}
+
 /// Expert slice of a 3-D [cols, rows, experts] weight.
 ///
 fn ensure_dims(t: &TensorInfo, cols: usize) {
@@ -238,6 +249,14 @@ fn experts_matvec(t: &TensorInfo, raw: &[u8], experts: &[usize], xs: &[Vec<f32>]
     let rows = t.dims[1] as usize;
     let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
     let per = rows * rb;
+    let kquant = matches!(t.ty, GgmlType::Q4K | GgmlType::Q6K) && cols % 256 == 0;
+    let q8s: Vec<Vec<crate::q8k::Q8K>> = if kquant {
+        xs.iter()
+            .map(|x| crate::q8k::quantize_q8_k_blocks(x).expect("hy4: 256-aligned activation"))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let values: Vec<f32> = (0..experts.len() * rows)
         .into_par_iter()
         .map_init(
@@ -246,7 +265,13 @@ fn experts_matvec(t: &TensorInfo, raw: &[u8], experts: &[usize], xs: &[Vec<f32>]
                 let ei = idx / rows;
                 let r = idx % rows;
                 let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
-                dequant(t.ty, &base[r * rb..(r + 1) * rb], scratch);
+                let row = &base[r * rb..(r + 1) * rb];
+                if kquant {
+                    if let Some(v) = kquant_row(t.ty, row, &q8s[ei]) {
+                        return v;
+                    }
+                }
+                dequant(t.ty, row, scratch);
                 scratch.iter().zip(&xs[ei]).map(|(a, b)| a * b).sum()
             },
         )
@@ -277,6 +302,10 @@ fn experts_matvec_pair(
     let per_a = rows_a * ra_bytes;
     let per_b = rows_b * rb_bytes;
     let split = experts.len() * rows_a;
+    let q8s: Option<Vec<crate::q8k::Q8K>> = (cols % 256 == 0
+        && matches!(ta.ty, GgmlType::Q4K | GgmlType::Q6K)
+        && matches!(tb.ty, GgmlType::Q4K | GgmlType::Q6K))
+    .then(|| crate::q8k::quantize_q8_k_blocks(x).expect("hy4: 256-aligned activation"));
     let mut values = vec![0.0f32; split + experts.len() * rows_b];
     values.par_iter_mut().enumerate().for_each_init(
         || vec![0.0f32; cols],
@@ -294,7 +323,14 @@ fn experts_matvec_pair(
             let ei = local / rows;
             let r = local % rows;
             let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
-            dequant(t.ty, &base[r * row_bytes..(r + 1) * row_bytes], scratch);
+            let row = &base[r * row_bytes..(r + 1) * row_bytes];
+            if let Some(q8s) = &q8s {
+                if let Some(v) = kquant_row(t.ty, row, q8s) {
+                    *dst = v;
+                    return;
+                }
+            }
+            dequant(t.ty, row, scratch);
             *dst = scratch.iter().zip(x).map(|(a, b)| a * b).sum();
         },
     );

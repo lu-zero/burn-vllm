@@ -350,9 +350,145 @@ pub fn dot_q6_k_q8_k(w: &[u8], q: &Q8K) -> Result<f32> {
     Ok(sumf)
 }
 
+/// ggml `get_scale_min_k4`: unpack one 6-bit scale/min pair from a K-quant header.
+fn scale_min_k4(j: usize, scales: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (scales[j] & 63, scales[j + 4] & 63)
+    } else {
+        (
+            (scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4),
+            (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
+        )
+    }
+}
+
+/// Q4_K × Q8_K with the arithmetic of ggml's repacked 8×8 gemv (one column).
+///
+/// Verified bit-exact against `ggml_gemv_q4_K_8x8_q8_K` on this host. The
+/// integer dots and scale products are exact; only the f32 operation order
+/// matters: two fused multiply-adds per 64-value group, then a
+/// multiply-subtract for the min correction.
+pub fn dot_q4_k_q8_k_repack(w: &[u8], q: &Q8K) -> Result<f32> {
+    dot_q4_k_q8_k_repack_blocks(w, std::slice::from_ref(q))
+}
+
+/// Multi-block form: the f32 accumulator carries across blocks exactly as the
+/// gemv's per-column accumulator does.
+pub fn dot_q4_k_q8_k_repack_blocks(w_row: &[u8], q8s: &[Q8K]) -> Result<f32> {
+    if w_row.len() < q8s.len() * Q4_K_SIZE {
+        bail!(
+            "Q4_K row needs {} bytes, got {}",
+            q8s.len() * Q4_K_SIZE,
+            w_row.len()
+        );
+    }
+    let mut acc = 0.0f32;
+    for (b, q) in q8s.iter().enumerate() {
+        let w = &w_row[b * Q4_K_SIZE..(b + 1) * Q4_K_SIZE];
+        let sb_scale = f16_at(w, 0) * q.d;
+        let sb_min = f16_at(w, 2) * q.d;
+        let scales = &w[4..4 + K_SCALE_SIZE];
+        let mut bias = 0i32;
+        for sb in 0..4 {
+            let (sc_lo, m_lo) = scale_min_k4(2 * sb, scales);
+            let (sc_hi, m_hi) = scale_min_k4(2 * sb + 1, scales);
+            let mut dot_lo = 0i32;
+            let mut dot_hi = 0i32;
+            for j in 0..32 {
+                let byte = w[16 + sb * 32 + j];
+                dot_lo += (byte & 0xF) as i32 * q.qs[64 * sb + j] as i32;
+                dot_hi += (byte >> 4) as i32 * q.qs[64 * sb + 32 + j] as i32;
+            }
+            acc = sb_scale.mul_add((sc_lo as i32 * dot_lo) as f32, acc);
+            acc = sb_scale.mul_add((sc_hi as i32 * dot_hi) as f32, acc);
+            bias += (q.bsums[4 * sb] as i32 + q.bsums[4 * sb + 1] as i32) * m_lo as i32
+                + (q.bsums[4 * sb + 2] as i32 + q.bsums[4 * sb + 3] as i32) * m_hi as i32;
+        }
+        // vmlsq_f32 is a multiply followed by a subtract, not a fused multiply-add.
+        let corr = (bias as f32) * sb_min;
+        acc -= corr;
+    }
+    Ok(acc)
+}
+
+/// Q6_K × Q8_K with the arithmetic of ggml's repacked 8×8 gemv (one column).
+///
+/// Verified bit-exact against `ggml_gemv_q6_K_8x8_q8_K` on this host. The whole
+/// 256-value block is accumulated as one exact integer, corrected by the
+/// `-32` bias term, then scaled once per super-block in f32.
+pub fn dot_q6_k_q8_k_repack(w: &[u8], q: &Q8K) -> Result<f32> {
+    dot_q6_k_q8_k_repack_blocks(w, std::slice::from_ref(q))
+}
+
+/// Multi-block form: each block's scaled integer sum is added to the carried
+/// f32 accumulator, matching the gemv's per-column `vaddq_f32`.
+pub fn dot_q6_k_q8_k_repack_blocks(w_row: &[u8], q8s: &[Q8K]) -> Result<f32> {
+    if w_row.len() < q8s.len() * Q6_K_SIZE {
+        bail!(
+            "Q6_K row needs {} bytes, got {}",
+            q8s.len() * Q6_K_SIZE,
+            w_row.len()
+        );
+    }
+    let mut acc_f32 = 0.0f32;
+    for (b, q) in q8s.iter().enumerate() {
+        let w = &w_row[b * Q6_K_SIZE..(b + 1) * Q6_K_SIZE];
+        let scales: [i8; 16] = std::array::from_fn(|i| w[192 + i] as i8);
+        let mut bias = 0i32;
+        for i in 0..16 {
+            bias += scales[i] as i32 * q.bsums[i] as i32;
+        }
+        bias <<= 5;
+        let mut int_acc = 0i32;
+        for hf in 0..2 {
+            let ql = &w[hf * 64..hf * 64 + 64];
+            let qh = &w[128 + hf * 32..128 + hf * 32 + 32];
+            for g in 0..8 {
+                let (ql_off, high) = match g {
+                    0 | 1 => (16 * (g % 2), false),
+                    2 | 3 => (32 + 16 * (g % 2), false),
+                    4 | 5 => (16 * (g % 2), true),
+                    _ => (32 + 16 * (g % 2), true),
+                };
+                let qh_off = 16 * (g % 2);
+                let hshift = match g {
+                    0 | 1 => 0,
+                    2 | 3 => 2,
+                    4 | 5 => 4,
+                    _ => 6,
+                };
+                let mut dot = 0i32;
+                for j in 0..16 {
+                    let lo = if high {
+                        (ql[ql_off + j] >> 4) as i32
+                    } else {
+                        (ql[ql_off + j] & 0xF) as i32
+                    };
+                    let hi = (((qh[qh_off + j] >> hshift) & 3) << 4) as i32;
+                    dot += (lo | hi) * q.qs[hf * 128 + g * 16 + j] as i32;
+                }
+                int_acc += dot * scales[hf * 8 + g] as i32;
+            }
+        }
+        int_acc -= bias;
+        let sb_scale = f16_at(w, 208) * q.d;
+        acc_f32 += (int_acc as f32) * sb_scale;
+    }
+    Ok(acc_f32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Repacked-gemv arithmetic. Golden data from the actual llama.cpp oracle's
+    // ggml_gemv_q4_K_8x8_q8_K / ggml_gemv_q6_K_8x8_q8_K (CPU_REPACK, i8mm build) on
+    // an 8-column weight block and one Q8_K activation block; expected values are
+    // the gemv outputs for columns 0..7.
+    const Q8K_FIX: &str = "068341bc818181818181818181828282828282828383838384848484858585868686878787888889898a8a8b8b8c8c8d8d8e8e8f8f9091919292939494959696979899999a9b9c9c9d9e9fa0a1a1a2a3a4a5a6a7a8a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbebfc0c1c2c3c4c5c6c8c9cacbcccdced0d1d2d3d4d6d7d8d9dadcdddedfe0e2e3e4e5e7e8e9eaecedeeeff1f2f3f4f6f7f8fafbfcfdff00010204050608090a0b0d0e0f10121314151718191a1c1d1e1f21222324252728292a2b2d2e2f3031333435363738393b3c3d3e3f4041424344464748494a4b4c4d4e4f50515253545556565758595a5b5c5d5e5f5f6061626363646566676768696917f84bf8b0f842f904fae9faf3fb17fd4dfe8effd40012024403610460053c06";
+    const W4_FIX: &str = "ae145703e6eaeff200ec000004f90c0fa0c2e527496c8ea0c3e5274a6c8ea1c3f5284a6c8fb1d3f6285a7d9fb1d4f638c4e6385a7c9eb3c5e6485a7c9eb3d5e7496a7c9eb3d5f7496b8dafb3d5f7496be8597b8dafb4d6e85a7b8dafb5d6f85a7c9dafc5d7f86a7c9eafc5d7f96a7c9e6a8b9daec6d7f96a8c9dbfc6d7f97a8c9dbfc6e8f97b8caebfc6e8f97b8caebfc4165815eef2f9fd00e43f3fec5d8d0f9cadbfc7e8f98b9cadbfd7e8fa8b9caebfd7e8fa8b9caecfd7e9fa8b9dbecfd7adbec8d9ea8b9cadbec8d9ea8b9cadbec8d9ea8b9cadbec8d9ea8b9cadbfc8d9ced8e9fa9bacbdced8e9fa9bacbdced8e9fa9bacbdced8e9fa9bacbdced8e9fad9eafb9cadbecfd9eafb9cadbecfd9eafb9cadbecfd9eafb9cadbecfd9eafb9c5218bb13f3f5f7fa0000003f0a0b0d0feafb9cadbecfd9eafb9cadbecfd9eafbacadbecfd9eafbacbdbecfdaeafbacbdfbacbdbecfd9eafbacbdcecfdaeafbacbdcedfdaebfbacbdcedfdaebfcacbdceacbdcecfdaebfbacbdcedfdaebfcacbdcedfdaebfcacbdcedfeaebfcadbdcedfbdcecfdaebfcacbdcecfdaebfcadbdcedfdaebfcadbdcedfdaebfcadbdcedfdafc18df0ef8f7feffc0cc00005cfd0e0fcedfeafbfcbccdcedfeafbfcbdcdcedfeafbfcbdcdcedfeafbfcbdcddedfebfbcedadaebacbcbdcedadbebacbdbdcedadbebacbdbdcedadbebacbdbdcedadbebebecfcbdcecedfebecfcbdcecedfebecfcbdcecedfebfcfcbdcededfebfcfcbdecfcbdcecedfebecfcbdcecedfebecfcbdcecedfebecfcbdcecedfebecfcbdce83190000fafbfcfc000000000d0e0e0ffcbdcecedfebecfcbdcecedfebecfcbdcecedfebecfcbdcecedfebecfcbdcecebdcdcedfebecfcbdcdcedfebecfcbdcecedfebecfcbdcededfebecfcbdcededfcecedfebecfcbdcecedfebecfcbdcecedfebecfcbdcecedfebecfcbdcecedfebcedfebecfcbdcecedfebecfcbdcecedfebecfdbdcecedfebecfdbdcecedfebec211a7f18f8f9ffff0000bf390edf3e5fdfebecfdbdcededfebecfdbdcededfebecfdbdcededfececfdbdcedfdfececfddbececbdcdcededbececbdcdcededbececbdcdcededbececbdcdcededbececbddbecbcbdcdcedbdbecbcbdcdcedbdbecbcbdcdcedbdbecbcbdcdcedbdbecbcbdecbdbdcecedbdcecbdbdcecedbdcecbdbdcecedbdcecbdbdcecedbdcecbdbdce231a761cfefffffe29d5d6277ffe4f09bdcecedfdcecedbdcecedfdcecedbdcecedfdcecedbdcecedfdcecedbdcecedfcddedeebecfccdcddedeebecfccdcddedeebecfccdcddedeebecfccdcddedeebddeeebfbfcccddddeeebfbfcccddddeeebfbfcccddddeeebfbfcccddddeeebfbdfececfdbdcededfececfdbdcededfececfdbdcededfececfdbdcededfececfd9c190000fffefdfd000000000d0c0b0bebecfcbdcededfebecfcbdcededfebecfcbdcededfebecfcbdcecedfebecfcbdecfdbdcededfebecfdbdcededfebecfdbdcededfebecfdbdcecedfebecfdbdcefcbdcecedfebecfcbdcecedfebecfcbdcecedfebecfcbdcecedfebecfcbdcecebdcecedfebecfdbdcecedfebecfdbdcecedfebecfcbdcecedfebecfcbdcecedf";
+    const W6_FIX: &str = "602be6915c17a26f1ad5904b06915f1ad5905b16915e19d48f4a05904d08c38e5b16824d08c48f4a06814c08c38e4a05814c07c28e5915703b06c28d4904703aa07c48053106d3af6c38043106c29f6b48153106d2af7b48143105d29e6b37043105d2ae7b47143005d1ae7a471320f4c19e6a370420f4c19d6a370310e4b08d12114145440410111141454404101111414544041011114144440410111141444144040010110140440400101101400404001011014004040010110140040400b4b3aeada8a5a19c9894928f8c868081650c471401e2bf9c69461401d1bf8c693613f1d1ae8c593603f0d1ae7b582603f0c0af8c593704f1c1ae7c592604f1c19e7b583603f0c0ad7b582503e0c09d7a4825e0ceac7a573512e0be9c79573512d0be9c7a573513d0be9c79573512d0be9b79573512d0be9b79573412d0bd9b79563412d0bd9b79573412d0bd9b79563412d000001001000004000010010000040000000100000400000001000004000000010000000000000000000000000000000000000000000000000000000000000000a5a49fa09a9b99979491908e87858380790e9a78563412c0ac8a78563412c0ac8a68563412c0ac8a68563412c0ac8a68462402b09c8a68462402b09c7a68462402b09c8a68462402b09c7a68462402b09b79362402a08b7957351402a08b6957351302a08b7957352402a08b7957352302a08b7a58362403a18b6958361403a18b6957352402a08a7957352302a08a68573500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000999795938e8d8e8c8b89848686838280ec0f12a08a7856452312a08a7856452311a08a6857352302908a685635230290896857352402918a6857352402918a6857351402917a6847351402917a6847351402897756442311908967564423119089675644231190896756442311908967564423119089675644231190896756442311817968473514028179584635140281790000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000093918e8d8b8c8b8c8a89888382818083b2104634230180785745341301807857453413018078574534130180785745341301807857453413018078574534130180785746341301807857453413018078574522118078665534221180786655342211807867453423118078674534231180785746351302816857463513028168574634231280786745342311807867453423000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008d8c8b8a898988878886828481818380221181786756352312817867563423128178574625130271685746251302716857463523128178674635231281786746342312817867563523128178675635231281564524120170675645241201706756453423128178674634231281786746342311807766453422118077664534221180685746251302716857462513027168570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000084838382828682818581848084808084551123120170675645231201706756452312118077664534221180776645342211806756452412017067564524120170675645342211807766453422118077664534118077664534221180776655342211806857462413027168574624130271685745342211807766453422118077664534231281786746342312817867563423120000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000085848484848084808481848181858282551178674634231281786746352312817867463523128178674635231281786746352312817867463423128178675635231281786746352312817867463523128178453412018078564534120180785645341302817857463413028178574635130280785745341301807857453413018078564524120180785645341201807856450000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080808181828383848885888a898a8b8c3c11";
+    const O4_FIX: &str = "b3b746417436634263a8c24202cc0643c4d6244371873843d1bb424353934043";
+    const O6_FIX: &str = "70524741a42c61425a39c34230ad06436a162443cba33843ccb7414360b64143";
 
     struct Q8KCase {
         name: &'static str,
@@ -779,6 +915,46 @@ mod tests {
                     "{name}: generic {got:?}, scalar dequant+dot {want:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn repacked_gemv_matches_ggml() {
+        fn unhex(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        let q8 = unhex(Q8K_FIX);
+        let q = Q8K {
+            d: f32::from_le_bytes(q8[0..4].try_into().unwrap()),
+            qs: std::array::from_fn(|i| q8[4 + i] as i8),
+            bsums: std::array::from_fn(|i| {
+                i16::from_le_bytes(q8[4 + 256 + 2 * i..4 + 256 + 2 * i + 2].try_into().unwrap())
+            }),
+        };
+        let w4 = unhex(W4_FIX);
+        let w6 = unhex(W6_FIX);
+        let o4 = unhex(O4_FIX);
+        let o6 = unhex(O6_FIX);
+        for c in 0..8 {
+            let want4 =
+                f32::from_bits(u32::from_le_bytes(o4[4 * c..4 * c + 4].try_into().unwrap()));
+            let got4 = dot_q4_k_q8_k_repack(&w4[c * 144..(c + 1) * 144], &q).unwrap();
+            assert_eq!(
+                got4.to_bits(),
+                want4.to_bits(),
+                "Q4_K column {c}: {got4} != {want4}"
+            );
+            let want6 =
+                f32::from_bits(u32::from_le_bytes(o6[4 * c..4 * c + 4].try_into().unwrap()));
+            let got6 = dot_q6_k_q8_k_repack(&w6[c * 210..(c + 1) * 210], &q).unwrap();
+            assert_eq!(
+                got6.to_bits(),
+                want6.to_bits(),
+                "Q6_K column {c}: {got6} != {want6}"
+            );
         }
     }
 }
