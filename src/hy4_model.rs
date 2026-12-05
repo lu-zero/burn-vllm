@@ -8,7 +8,6 @@
 
 use crate::cpu_moe::{QuantX, dot_q8};
 use crate::hy4::Config;
-use crate::q8k;
 use crate::quant::{GgmlType, dequant};
 use anyhow::{Result, ensure};
 use model_loader::{Gguf, TensorInfo};
@@ -18,6 +17,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Current forward position, used by HY4_DUMP_POS to isolate one prompt token.
 static DUMP_POS: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Selected layer for per-layer numeric dumps.
+static DUMP_LAYER: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// Route Q8_0 rows through the per-32 quantized-dot path (ggml's own scheme).
 /// HY4_NO_Q8DOT restores the exact dequantize-then-f32-dot path for A/B checks.
@@ -55,25 +56,6 @@ fn prefill_batch_size() -> usize {
 /// `qx` is the per-32 activation quantization of `x` (unused by scalar backends).
 fn q8dot_row(ty: GgmlType, row: &[u8], x: &[f32], qx: &QuantX) -> Option<f32> {
     (ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0).then(|| dot_q8(ty, row, qx, x))
-}
-
-/// Route K-quant expert rows through ggml's Q8_K dot kernels. Opt-in: the truncated-BF16
-/// scheme matches the oracle on some prompts but drifts on others, so the exact dequantize
-/// path stays the default until the remaining difference is understood.
-fn q8k_wire_enabled() -> bool {
-    std::env::var_os("HY4_Q8K_WIRE").is_some_and(|v| v == "1")
-        && std::env::var_os("HY4_NO_Q8K").is_none()
-}
-
-/// ggml's `ggml_cpu_bf16_to_vec_dot_type` widens BF16 activations to f32 by
-/// truncating the low 16 mantissa bits. llama.cpp's expert matmuls see those
-/// BF16-rounded values, so Q8_K must quantize the truncated form: round-to-nearest
-/// BF16 changes the q8 quants enough to break greedy parity.
-#[inline]
-fn bf16_truncate(x: &[f32]) -> Vec<f32> {
-    x.iter()
-        .map(|&v| f32::from_bits(v.to_bits() & 0xffff_0000))
-        .collect()
 }
 
 pub struct State {
@@ -115,7 +97,13 @@ fn dump(name: &str, data: &[f32]) {
             return;
         }
     }
-    let path = format!("{dir}/rust_s0_{name}.bin");
+    let cur_layer = DUMP_LAYER.load(std::sync::atomic::Ordering::Relaxed);
+    let suffix = if cur_layer == usize::MAX {
+        String::new()
+    } else {
+        format!("_l{cur_layer}")
+    };
+    let path = format!("{dir}/rust_s0_{name}{suffix}.bin");
     use std::io::Write;
     if let Ok(mut f) = std::fs::File::create(path) {
         for &v in data {
@@ -236,61 +224,6 @@ fn matvec_many(weights: &[(&TensorInfo, &[u8])], xs: &[&[f32]]) -> Vec<Vec<f32>>
 
 /// Expert slice of a 3-D [cols, rows, experts] weight.
 ///
-/// Q4_K/Q5_K/Q6_K rows use ggml's Q8_K kernel with BF16-truncated activations,
-/// matching llama.cpp's `ggml_mul_mat_id` path. `HY4_NO_Q8K` A/Bs against exact
-/// dequantize-then-f32-dot.
-fn expert_matvec(t: &TensorInfo, raw: &[u8], e: usize, x: &[f32]) -> Vec<f32> {
-    ensure_dims(t, x.len());
-    let cols = t.dims[0] as usize;
-    let rows = t.dims[1] as usize;
-    let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
-    let per = rows * rb;
-    let base = &raw[e * per..(e + 1) * per];
-    if t.ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0 {
-        let qx = QuantX::from_f32(x);
-        (0..rows)
-            .into_par_iter()
-            .map(|r| dot_q8(t.ty, &base[r * rb..(r + 1) * rb], &qx, x))
-            .collect()
-    } else if q8k_wire_enabled()
-        && matches!(t.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
-        && x.len() % q8k::QK_K == 0
-    {
-        let xq = bf16_truncate(x);
-        let blocks = q8k::quantize_q8_k_blocks(&xq).expect("q8k activation blocks");
-        let bb = t.ty.block().1;
-        (0..rows)
-            .into_par_iter()
-            .map(|r| {
-                let row = &base[r * rb..(r + 1) * rb];
-                let mut sum = 0.0f32;
-                for (bi, q) in blocks.iter().enumerate() {
-                    let w = &row[bi * bb..];
-                    sum += match t.ty {
-                        GgmlType::Q4K => q8k::dot_q4_k_q8_k(w, q),
-                        GgmlType::Q5K => q8k::dot_q5_k_q8_k(w, q),
-                        GgmlType::Q6K => q8k::dot_q6_k_q8_k(w, q),
-                        _ => unreachable!(),
-                    }
-                    .expect("q8k dot");
-                }
-                sum
-            })
-            .collect()
-    } else {
-        (0..rows)
-            .into_par_iter()
-            .map_init(
-                || vec![0.0f32; cols],
-                |scratch, r| {
-                    dequant(t.ty, &base[r * rb..(r + 1) * rb], scratch);
-                    scratch.iter().zip(x).map(|(a, b)| a * b).sum()
-                },
-            )
-            .collect()
-    }
-}
-
 fn ensure_dims(t: &TensorInfo, cols: usize) {
     assert_eq!(t.dims[0] as usize, cols, "{}: cols mismatch", t.name);
 }
@@ -449,11 +382,6 @@ fn heads_matvec_many(
 fn mv(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
     let (t, raw) = tensor(g, name)?;
     Ok(matvec(t, raw, x))
-}
-
-fn emv(g: &Gguf, name: &str, e: usize, x: &[f32]) -> Result<Vec<f32>> {
-    let (t, raw) = tensor(g, name)?;
-    Ok(expert_matvec(t, raw, e, x))
 }
 
 fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
@@ -798,6 +726,7 @@ impl<'a> Model<'a> {
             .map(|p| crate::hy4_engram::Engram::new(self.g, p, &self.cfg))
             .transpose()?;
         for il in 0..self.cfg.n_layers - self.cfg.nextn_layers {
+            DUMP_LAYER.store(il, Ordering::Relaxed);
             let b = format!("blk.{il}.");
             self.layer_pre(&mut w, il, &b, engram.as_ref())?;
             let (kt, kraw) = tensor(self.g, &format!("{b}attn_k_b.weight"))?;
@@ -822,6 +751,7 @@ impl<'a> Model<'a> {
                 dump("attn_kqv", &w.decompressed);
             }
             self.layer_post(&mut w, il, &b)?;
+            dump("l_out", &w.streams);
         }
         st.pos += 1;
         st.prev_token = token;
@@ -1214,18 +1144,6 @@ impl<'a> Model<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bf16_truncate_matches_ggml_widening() {
-        // ggml_cpu_bf16_to_fp32 widens a BF16 word by shifting it into the
-        // top half of an f32 (truncation, not round-to-nearest-even).
-        let x = [1.0f32, -1.5, 0.1, f32::from_bits(0x3f80_ffff)];
-        let got = bf16_truncate(&x);
-        for (&v, &g) in x.iter().zip(&got) {
-            assert_eq!(g.to_bits(), v.to_bits() & 0xffff_0000);
-        }
-        assert_ne!(got[3].to_bits(), f32::from_bits(0x3f80_ffff).to_bits());
-    }
 
     fn info(name: &str, ty: GgmlType, dims: Vec<u64>) -> TensorInfo {
         TensorInfo {
