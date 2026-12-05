@@ -457,6 +457,65 @@ pub(crate) fn powf(x: f32, y: f32) -> f32 {
     }
 }
 
+/// ggml's vectorized `expf` (`ggml_v_expf`, the "arm limited optimized routine"
+/// behind its NEON SiLU kernel): an f32 polynomial with fused multiply-adds. It
+/// differs from libm `expf` in the last ulp on roughly half of all inputs, so
+/// anything that goes through `ggml_swiglu_split` (the dense and shared-expert
+/// FFNs) needs this arithmetic rather than `expf`.
+fn ggml_v_expf(x: f32) -> f32 {
+    const R: f32 = 12582912.0; // 0x1.8p23
+    const LOG2E: f32 = f32::from_bits(0x3fb8_aa3b);
+    const LN2_HI: f32 = f32::from_bits(0x3f31_7200);
+    const LN2_LO: f32 = f32::from_bits(0x35bf_be8e);
+    const C0: f32 = f32::from_bits(0x3f7f_fff6);
+    const C1: f32 = f32::from_bits(0x3eff_fedb);
+    const C2: f32 = f32::from_bits(0x3e2a_af33);
+    const C3: f32 = f32::from_bits(0x3d2b_9f17);
+    const C4: f32 = f32::from_bits(0x3c07_2010);
+
+    let z = x.mul_add(LOG2E, R);
+    let n = z - R;
+    let b = (-n).mul_add(LN2_HI, x);
+    let b = (-n).mul_add(LN2_LO, b);
+    // 2^n through the exponent field: low 9 bits of `z`'s mantissa become the
+    // biased exponent once added to the bits of 1.0.
+    let e = z.to_bits() << 23;
+    let k = f32::from_bits(e.wrapping_add(1.0f32.to_bits()));
+    let u = b * b;
+    let p1 = C2.mul_add(b, C1);
+    let p2 = C4.mul_add(b, C3);
+    let big = p2.mul_add(u, p1);
+    let j = big.mul_add(u, C0 * b);
+    if n.abs() <= 126.0 {
+        return k.mul_add(j, k);
+    }
+    // Wide-exponent path: scale by 2^(+-126) to stay in range.
+    let d = if n <= 0.0 { 0x8200_0000u32 } else { 0 };
+    let s1 = f32::from_bits(d.wrapping_add(0x7f00_0000));
+    let s2 = f32::from_bits(e.wrapping_sub(d));
+    if n.abs() > 192.0 {
+        s1 * s1
+    } else {
+        s2.mul_add(s2, j) * s1
+    }
+}
+
+/// `ggml_vec_swiglu_f32`: groups of four go through the vector SiLU (polynomial
+/// `expf`, then a division), a scalar tail through libm `expf`.
+fn swiglu_split(gate: &[f32], up: &[f32]) -> Vec<f32> {
+    let n = gate.len();
+    debug_assert_eq!(n, up.len());
+    let mut out = vec![0.0f32; n];
+    let tail = n & !3;
+    for i in 0..tail {
+        out[i] = gate[i] / (1.0 + ggml_v_expf(-gate[i])) * up[i];
+    }
+    for i in tail..n {
+        out[i] = gate[i] / (1.0 + expf(-gate[i])) * up[i];
+    }
+    out
+}
+
 /// C library `cosf`/`sinf`, matching ggml's RoPE bit for bit (unlike Rust's).
 pub(crate) fn cos_sin_f32(x: f32) -> (f32, f32) {
     #[cfg(unix)]
@@ -639,12 +698,19 @@ fn dense_ffn(g: &Gguf, b: &str, x: &[f32]) -> Result<Vec<f32>> {
             mv(g, &format!("{b}ffn_gate.weight"), x)?,
         )
     };
-    let act: Vec<f32> = gate
-        .iter()
-        .zip(&up)
-        .map(|(&g, &u)| g / (1.0 + expf(-g)) * u)
-        .collect();
+    let act = swiglu_split(&gate, &up);
     mv(g, &format!("{b}ffn_down.weight"), &act)
+}
+
+/// Layer whose MoE intermediates are written to the dump directory (default 1).
+fn moe_dump_layer() -> usize {
+    static LAYER: OnceLock<usize> = OnceLock::new();
+    *LAYER.get_or_init(|| {
+        std::env::var("HY4_MOE_DUMP_LAYER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+    })
 }
 
 fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<f32>> {
@@ -659,14 +725,34 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
     sel.sort_by(|a, b| b.0.total_cmp(&a.0));
     sel.truncate(cfg.n_expert_used);
     let mut weights: Vec<f32> = sel.iter().map(|&(_, e)| sigmoid(logits[e])).collect();
-    let wsum: f32 = weights.iter().sum::<f32>().max(6.103515625e-5);
+    // ggml_sum_rows (ggml_vec_sum_f32) accumulates in `ggml_float` (double) and
+    // narrows once; a plain f32 running sum lands an ulp away.
+    let wsum: f32 = weights.iter().fold(0.0f64, |acc, &v| acc + f64::from(v)) as f32;
+    let wsum = wsum.max(6.103515625e-5);
+    if il == moe_dump_layer() {
+        dump("moe_raw_weights", &weights);
+        dump("moe_wsum_scale", &[wsum, cfg.expert_weights_scale]);
+    }
     for w in &mut weights {
         *w = *w / wsum * cfg.expert_weights_scale;
     }
+    let dbg = il == moe_dump_layer();
+    if dbg {
+        dump("moe_logits", &logits);
+        dump("ffn_norm_dbg", x);
+        dump(
+            "moe_selkeys",
+            &sel.iter().map(|&(k, _)| k).collect::<Vec<_>>(),
+        );
+        dump("moe_weights", &weights);
+        dump(
+            "moe_ids",
+            &sel.iter().map(|&(_, e)| e as f32).collect::<Vec<_>>(),
+        );
+    }
     let routed = mv(g, &format!("{b}ffn_routed_down.weight"), x)?;
-    if il == 1 {
-        dump("moe_routed_l1", &routed);
-        dump("ffn_norm_l1", x);
+    if dbg {
+        dump("moe_routed", &routed);
     }
     // One dispatch for up+gate across all selected experts (two before batching), then
     // a sequential activation/accumulation pass. Down stays its own dispatch.
@@ -698,12 +784,12 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
         .collect();
     let (dt, draw) = tensor(g, &format!("{b}ffn_down_exps.weight"))?;
     let downs = experts_matvec(dt, draw, &ids, &acts);
-    if il == 1 {
+    if dbg {
         for (idx, &(_, e)) in sel.iter().enumerate() {
-            dump(&format!("moe_up_l1_e{e}"), &ups[idx]);
-            dump(&format!("moe_gate_l1_e{e}"), &gates[idx]);
-            dump(&format!("moe_situ_l1_e{e}"), &acts[idx]);
-            dump(&format!("moe_down_l1_e{e}"), &downs[idx]);
+            dump(&format!("moe_up_e{e}"), &ups[idx]);
+            dump(&format!("moe_gate_e{e}"), &gates[idx]);
+            dump(&format!("moe_situ_e{e}"), &acts[idx]);
+            dump(&format!("moe_down_e{e}"), &downs[idx]);
         }
     }
     // routed_up is linear: apply once to the weighted sum of expert outputs.
@@ -713,7 +799,13 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
             *s += weights[idx] * v;
         }
     }
+    if dbg {
+        dump("moe_summed", &summed);
+    }
     let mut out = mv(g, &format!("{b}ffn_routed_up.weight"), &summed)?;
+    if dbg {
+        dump("moe_routed_up", &out);
+    }
     // Shared gate/up take the same ffn-normed input: one dispatch for both.
     let (sg, su) = if mv_many_enabled() {
         let (st, sraw) = tensor(g, &format!("{b}ffn_gate_shexp.weight"))?;
@@ -726,12 +818,14 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
             mv(g, &format!("{b}ffn_up_shexp.weight"), x)?,
         )
     };
-    let sa: Vec<f32> = sg
-        .iter()
-        .zip(&su)
-        .map(|(&g, &u)| g / (1.0 + expf(-g)) * u)
-        .collect();
+    let sa = swiglu_split(&sg, &su);
     let shared = mv(g, &format!("{b}ffn_down_shexp.weight"), &sa)?;
+    if dbg {
+        dump("moe_sh_gate", &sg);
+        dump("moe_sh_up", &su);
+        dump("moe_sh_act", &sa);
+        dump("moe_shared", &shared);
+    }
     for (o, &v) in out.iter_mut().zip(&shared) {
         *o += v;
     }
@@ -1191,6 +1285,8 @@ impl<'a> Model<'a> {
                     // ggml_vec_mad_f16_f32 uses a fused multiply-add on NEON.
                     *v = kv.mul_add(vs, *v);
                 }
+                // The oracle's build contracts the in-loop `S = S*ms + vs` into one
+                // fused multiply-add (verified against the kernel on real heads).
                 total = total.mul_add(ms, vs);
             }
             // Sink logit: same update, but it only affects the denominator.
@@ -1205,7 +1301,10 @@ impl<'a> Model<'a> {
             } else {
                 vs = expf(ss - m);
             }
-            total = total.mul_add(ms, vs);
+            // ... but the sink block's copy of that statement is NOT contracted:
+            // a plain multiply-add. Distinguishing the two fixed a one-ulp drift
+            // that appeared only when the sink raised the running maximum.
+            total = total * ms + vs;
             let inv = 1.0f32 / total;
             for i in 0..vdim {
                 attn[h * vdim + i] = vkq[i] * inv;
@@ -1495,6 +1594,95 @@ mod tests {
         }
         for (got, want) in post.iter().zip(want_post) {
             assert!((got - want).abs() < 1e-6, "post: {got} != {want}");
+        }
+    }
+
+    /// `ggml_v_expf` golden bits from the oracle's vector `expf`. Note 1.0:
+    /// libm returns 2.7182817, the oracle's polynomial 2.718282, one ulp up.
+    #[test]
+    fn ggml_vector_expf_matches_oracle() {
+        for (x, bits) in [
+            (0.0f32, 0x3f80_0000u32),
+            (1.0, 0x402d_f855),
+            (-1.0, 0x3ebc_5ab2),
+            (0.5, 0x3fd3_094c),
+            (-0.3486, 0x3f34_a723),
+            (2.0, 0x40ec_7326),
+            (7.0, 0x4489_1442),
+            (-7.0, 0x3a6f_0b5d),
+            (20.0, 0x4de7_5844),
+            (-20.0, 0x310d_a432),
+        ] {
+            assert_eq!(ggml_v_expf(x).to_bits(), bits, "v_expf({x})");
+        }
+        // It is a close approximation everywhere in the SiLU domain.
+        for i in -800..=800 {
+            let x = i as f32 / 10.0;
+            let err = (ggml_v_expf(x) - x.exp()).abs() / x.exp();
+            assert!(err < 1e-6, "v_expf({x}) off by {err}");
+        }
+    }
+
+    /// Shared-expert `ffn_swiglu` as the oracle computed it (layer 4). A SiLU
+    /// built on libm `expf` lands an ulp away on several of these.
+    #[test]
+    fn swiglu_split_matches_oracle() {
+        let pairs = [
+            (
+                0.509341835975647f32,
+                0.14487998187541962f32,
+                0.04609522968530655f32,
+            ),
+            (
+                -0.05717168748378754,
+                0.0017693970585241914,
+                -4.9134239816339687e-5,
+            ),
+            (
+                -0.11632166802883148,
+                0.25105804204940796,
+                -0.013753452338278294,
+            ),
+            (
+                -0.3486405909061432,
+                0.28360357880592346,
+                -0.040906086564064026,
+            ),
+            (
+                0.30851563811302185,
+                0.24801473319530487,
+                0.04411346837878227,
+            ),
+            (
+                -0.03281345218420029,
+                0.04021568223834038,
+                -0.0006489834049716592,
+            ),
+            (
+                -0.20192459225654602,
+                0.09503008425235748,
+                -0.008629055693745613,
+            ),
+            (
+                0.05970150604844093,
+                0.07934098690748215,
+                0.002439065370708704,
+            ),
+        ];
+        let gate: Vec<f32> = pairs.iter().map(|p| p.0).collect();
+        let up: Vec<f32> = pairs.iter().map(|p| p.1).collect();
+        let got = swiglu_split(&gate, &up);
+        for (i, (g, u, want)) in pairs.iter().enumerate() {
+            assert_eq!(got[i].to_bits(), want.to_bits(), "silu({g}) * {u}");
+        }
+        // Past a multiple of four the oracle's scalar tail takes libm `expf`.
+        let short = swiglu_split(&gate[..6], &up[..6]);
+        for i in 0..4 {
+            assert_eq!(short[i].to_bits(), got[i].to_bits());
+        }
+        for i in 4..6 {
+            let libm = gate[i] / (1.0 + expf(-gate[i])) * up[i];
+            assert_eq!(short[i].to_bits(), libm.to_bits());
         }
     }
 }
