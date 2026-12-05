@@ -1509,6 +1509,34 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 mod neon {
 
+    /// ggml `ggml_vec_dot_f32` on NEON: four `float32x4` accumulators over
+    /// 16-element blocks with fused multiply-add, a pairwise lane reduction,
+    /// then a scalar tail.
+    pub fn dot_f32(src: &[u8], x: &[f32]) -> f32 {
+        unsafe {
+            let n = x.len();
+            let np = n & !15;
+            let mut acc = [vdupq_n_f32(0.0); 4];
+            let mut i = 0;
+            while i < np {
+                for j in 0..4 {
+                    let xv = vld1q_f32(x.as_ptr().add(i + 4 * j));
+                    let wv = vld1q_f32(src.as_ptr().add(4 * (i + 4 * j)) as *const f32);
+                    acc[j] = vfmaq_f32(acc[j], xv, wv);
+                }
+                i += 16;
+            }
+            let s = vaddq_f32(vaddq_f32(acc[0], acc[2]), vaddq_f32(acc[1], acc[3]));
+            let mut sum = vaddvq_f32(s);
+            for k in np..n {
+                let w = f32::from_le_bytes(src[4 * k..4 * k + 4].try_into().unwrap());
+                sum += w * x[k];
+            }
+            sum
+        }
+    }
+
+
 
     use super::*;
     use std::arch::aarch64::*;
