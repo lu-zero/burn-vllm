@@ -377,11 +377,13 @@ fn heads_matvec_many(
                 let qx = QuantX::from_f32(xh);
                 let mut scratch = vec![0.0f32; cols];
                 for r in 0..rows {
-                    o[h * rows + r] = q8dot_row(t.ty, &base[r * rb..(r + 1) * rb], xh, &qx)
-                        .unwrap_or_else(|| {
-                            dequant(t.ty, &base[r * rb..(r + 1) * rb], &mut scratch);
-                            scratch.iter().zip(xh).map(|(a, b)| a * b).sum()
-                        });
+                    let row = &base[r * rb..(r + 1) * rb];
+                    o[h * rows + r] = if t.ty == GgmlType::Q8_0 && q8dot_enabled() {
+                        crate::cpu_moe::dot_q8_3d(t.ty, row, &qx, xh)
+                    } else {
+                        dequant(t.ty, row, &mut scratch);
+                        scratch.iter().zip(xh).map(|(a, b)| a * b).sum()
+                    };
                 }
             }
         }
@@ -407,16 +409,69 @@ fn heads_matvec_many(
             let base = &raw[h * per..(h + 1) * per];
             let xh = &inputs[ti][h * cols..(h + 1) * cols];
             let row = &base[r * rb..(r + 1) * rb];
-            *dst = q8dot_row(t.ty, row, xh, &qxs[ti * heads + h]).unwrap_or_else(|| {
+            *dst = if t.ty == GgmlType::Q8_0 && q8dot_enabled() {
+                crate::cpu_moe::dot_q8_3d(t.ty, row, &qxs[ti * heads + h], xh)
+            } else {
                 dequant(t.ty, row, scratch);
                 scratch.iter().zip(xh).map(|(a, b)| a * b).sum()
-            });
+            };
         },
     );
     for (ti, o) in out.iter_mut().enumerate() {
         o.copy_from_slice(&flat[ti * heads * rows..(ti + 1) * heads * rows]);
     }
     out
+}
+
+/// C library `expf`, bit-identical to ggml's `expf`. Rust's `f32::exp` uses its own
+/// implementation and differs in the last ulp.
+pub(crate) fn expf(x: f32) -> f32 {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn expf(x: f32) -> f32;
+        }
+        // SAFETY: libm expf is a pure function.
+        unsafe { expf(x) }
+    }
+    #[cfg(not(unix))]
+    {
+        x.exp()
+    }
+}
+
+/// C library `powf`, matching ggml's RoPE theta scale bit for bit (Rust's
+/// `f32::powf` uses its own implementation).
+pub(crate) fn powf(x: f32, y: f32) -> f32 {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn powf(x: f32, y: f32) -> f32;
+        }
+        // SAFETY: libm powf is a pure function.
+        unsafe { powf(x, y) }
+    }
+    #[cfg(not(unix))]
+    {
+        x.powf(y)
+    }
+}
+
+/// C library `cosf`/`sinf`, matching ggml's RoPE bit for bit (unlike Rust's).
+pub(crate) fn cos_sin_f32(x: f32) -> (f32, f32) {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn cosf(x: f32) -> f32;
+            fn sinf(x: f32) -> f32;
+        }
+        // SAFETY: libm cosf/sinf are pure functions.
+        unsafe { (cosf(x), sinf(x)) }
+    }
+    #[cfg(not(unix))]
+    {
+        (x.cos(), x.sin())
+    }
 }
 
 /// The oracle's KV cache stores cells as f16, so attention sees f16-rounded K/V.
@@ -490,22 +545,24 @@ fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
 }
 
 fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
+    1.0 / (1.0 + expf(-x))
 }
 
 fn rope_tail(v: &mut [f32], dim: usize, pos: usize, base: f64) {
     // ggml builds the angle in f32: `theta_scale = powf(freq_base, -2.0f/n_dims)`,
     // then `theta *= theta_scale` once per pair, with `cosf`/`sinf`.
-    let theta_scale = (base as f32).powf(-2.0f32 / dim as f32);
+    let theta_scale = powf(base as f32, -2.0f32 / dim as f32);
     let mut theta = pos as f32;
     let n = v.len();
     let start = n - dim;
     for i in 0..dim / 2 {
-        let (c, s) = (theta.cos(), theta.sin());
+        let (c, s) = cos_sin_f32(theta);
         let a = v[start + 2 * i];
         let b = v[start + 2 * i + 1];
-        v[start + 2 * i] = a * c - b * s;
-        v[start + 2 * i + 1] = a * s + b * c;
+        // The oracle is compiled with FMA contraction (clang's default), so each
+        // rotation is one rounded product plus one fused multiply-add.
+        v[start + 2 * i] = (-b).mul_add(s, a * c);
+        v[start + 2 * i + 1] = a.mul_add(s, b * c);
         theta *= theta_scale;
     }
 }
@@ -585,7 +642,7 @@ fn dense_ffn(g: &Gguf, b: &str, x: &[f32]) -> Result<Vec<f32>> {
     let act: Vec<f32> = gate
         .iter()
         .zip(&up)
-        .map(|(&g, &u)| g / (1.0 + (-g).exp()) * u)
+        .map(|(&g, &u)| g / (1.0 + expf(-g)) * u)
         .collect();
     mv(g, &format!("{b}ffn_down.weight"), &act)
 }
@@ -634,7 +691,7 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
                 .map(|(&g, &u)| {
                     let g = g.min(10.0);
                     let u = u.clamp(-10.0, 10.0);
-                    g / (1.0 + (-g).exp()) * u
+                    g / (1.0 + expf(-g)) * u
                 })
                 .collect()
         })
@@ -672,7 +729,7 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
     let sa: Vec<f32> = sg
         .iter()
         .zip(&su)
-        .map(|(&g, &u)| g / (1.0 + (-g).exp()) * u)
+        .map(|(&g, &u)| g / (1.0 + expf(-g)) * u)
         .collect();
     let shared = mv(g, &format!("{b}ffn_down_shexp.weight"), &sa)?;
     for (o, &v) in out.iter_mut().zip(&shared) {
@@ -846,6 +903,12 @@ impl<'a> Model<'a> {
             }
             self.layer_post(&mut w, il, &b)?;
             dump("l_out", &w.streams);
+        }
+        if std::env::var_os("HY4_DUMP_KV_CELLS").is_some() {
+            for (il, cells) in st.kv.iter().enumerate() {
+                let flat: Vec<f32> = cells.iter().flatten().copied().collect();
+                dump(&format!("kvcell_{il}"), &flat);
+            }
         }
         st.pos += 1;
         st.prev_token = token;
@@ -1103,20 +1166,49 @@ impl<'a> Model<'a> {
             if il == 0 && h == 0 {
                 dump("scores_h0", &scores);
             }
-            scores.push(sinks[h]); // sink logit
-            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
-            // ggml soft_max: sum is ggml_float (double), then every element is
-            // multiplied by the f32 reciprocal instead of being divided.
-            let sum: f64 = exps.iter().fold(0.0f64, |a, &v| a + f64::from(v));
-            let inv = (1.0 / sum) as f32;
-            let weights: Vec<f32> = exps[..keys.len()].iter().map(|&e| e * inv).collect();
-            // kqv = mul_mat(v_f16, probs_f32): per value element, a
-            // ggml_vec_dot_f16_f32 over the key axis.
+            // Flash-attention online softmax, exactly as ggml's CPU kernel loops:
+            // per key, rescale the VKQ accumulator on a new max, else accumulate
+            // v * expf(s - M), keeping the running sum in f32.
             let vdim = cfg.value_len;
+            let mut vkq = vec![0.0f32; vdim];
+            let mut m = f32::NEG_INFINITY;
+            let mut total = 0.0f32;
+            for (j, key) in keys.iter().enumerate() {
+                let s = scores[j];
+                let mut ms = 1.0f32;
+                let mut vs = 1.0f32;
+                if s > m {
+                    let mold = m;
+                    m = s;
+                    ms = expf(mold - m);
+                    for v in vkq.iter_mut() {
+                        *v *= ms;
+                    }
+                } else {
+                    vs = expf(s - m);
+                }
+                for (v, &kv) in vkq.iter_mut().zip(&key[..vdim]) {
+                    // ggml_vec_mad_f16_f32 uses a fused multiply-add on NEON.
+                    *v = kv.mul_add(vs, *v);
+                }
+                total = total.mul_add(ms, vs);
+            }
+            // Sink logit: same update, but it only affects the denominator.
+            let ss = sinks[h];
+            let mut ms = 1.0f32;
+            let mut vs = 1.0f32;
+            if ss > m {
+                ms = expf(m - ss);
+                for v in vkq.iter_mut() {
+                    *v *= ms;
+                }
+            } else {
+                vs = expf(ss - m);
+            }
+            total = total.mul_add(ms, vs);
+            let inv = 1.0f32 / total;
             for i in 0..vdim {
-                let xs: Vec<f32> = keys.iter().map(|k| k[i]).collect();
-                attn[h * vdim + i] = dot_f16_f32_ggml(&xs, &weights);
+                attn[h * vdim + i] = vkq[i] * inv;
             }
         }
         w.attn = attn;
