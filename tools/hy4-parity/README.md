@@ -26,13 +26,18 @@ cmake --build "$WORK/build" -j
 cd tools/hy4-parity
 INC="-I$WORK/include -I$WORK/ggml/include"
 LIB="-L$WORK/build/bin -lllama -lggml -lggml-cpu -lggml-base -Wl,-rpath,$WORK/build/bin"
-for tool in oracle_hy4 tokenize_hy4 dump_oracle_hy4_q8k; do
+for tool in oracle_hy4 tokenize_hy4 dump_oracle_hy4_q8k oracle_single; do
     g++ -O2 -std=c++17 $INC "$tool.cpp" -o "/tmp/opencode/$tool" $LIB
 done
 ```
 
 - `oracle_hy4 MODEL N token_ids...` prints `token logit` per greedy step (the
-  first column is the token chain; `N` must equal the golden chain length).
+  first column is the token chain; `N` must equal the golden chain length). The
+  prompt is decoded as one batch, llama.cpp's default regime.
+- `oracle_single MODEL N token_ids...` prints the `N` greedy tokens with every
+  token (prompt included) decoded one at a time on a single thread. This is the
+  regime burn-vllm's Hy4 CPU path implements; it regenerates
+  `golden-single-decode.txt` (ids are whitespace-separated here).
 - `tokenize_hy4 MODEL "text"` prints the oracle prompt IDs, comma-separated
   (no BOS, special tokens enabled).
 - `dump_oracle_hy4_q8k MODEL 1 token_ids...` dumps `cb()` tensors into
@@ -115,3 +120,58 @@ Root cause of those five divergences: the oracle produces different greedy
 answers for the same step depending on whether the token is in a prefill batch
 or decoded singly; our exact-dequant matvec tracks the batch regime. See PR #21
 for the logit-margin evidence.
+
+## Single-token decode regime
+
+burn-vllm decodes every token (prompt included) one at a time, so the apples-to-
+apples reference is the oracle doing the same. `golden-single-decode.txt` holds
+ten such chains: the five `golden.txt` prompts plus the five probes from
+`known-divergent.txt`, which are longer (18-21 token paths).
+
+```sh
+GOLDEN=tools/hy4-parity/golden-single-decode.txt BIN=/path/to/burn-vllm \
+    MODEL="$MODEL" sh tools/hy4-parity/check_parity.sh
+```
+
+Status on the `hy4-oracle-exact` branch (PR #30): **10 of 10 chains match**,
+and the match is bit-exact rather than argmax-deep. With the oracle and
+burn-vllm decoding the same tokens one at a time, every tensor both sides
+expose by name (520 per position: attention, FFN, iHC and Engram intermediates
+and outputs for all 43 layers) and every KV cell compare equal bit for bit
+along the `Hello, my name is` path for positions 0-12.
+
+Getting there needed the oracle's exact arithmetic, not merely close values:
+
+- Q8_0 activations: codes rounded to nearest-even, scale stored as f16, and
+  the product accumulated the way the repacked i8mm gemv does (one fused
+  multiply-add per block into a single f32 accumulator). 3-D weights are not
+  repacked by llama.cpp and use its plain NEON kernel instead.
+- Q8_K activations (routed experts): `nearest_int` is FMA-contracted in the
+  oracle's build, which matters for products that land exactly on `.5` after
+  rounding. Q4_K/Q6_K experts use the repacked 8x8 gemv arithmetic.
+- KV cache cells are f16; attention is llama.cpp's flash kernel with its online
+  softmax (fused running sum inside the key loop, unfused for the sink).
+- libm `expf`/`cosf`/`sinf`/`powf` where ggml calls them (Rust's own f32
+  implementations differ in the last ulp), and ggml's polynomial vector `expf`
+  for the dense and shared-expert SiLU.
+- Sums that ggml accumulates in double (RMS norm, softmax, router weights).
+
+### Why `golden.txt` can still differ
+
+`golden.txt` was captured with the prompt as one batch. For multi-token
+batches llama.cpp routes the prompt positions through gemm kernels whose
+rounding differs from the gemv kernels of single-token decode. The two regimes
+agree on the greedy chain for four of the five prompts; `2 + 2 = ` picks a
+different last token (`9863` batched, `6468` singly). burn-vllm does not
+replicate the batched kernels, so it reports `6468`, the same token the oracle
+produces when it decodes singly. Replicating llama.cpp's batched prefill
+arithmetic is the remaining gap to `golden.txt`.
+
+### Thread count
+
+burn-vllm's Hy4 result does not depend on `--cpu-threads`. The oracle's can:
+with 512 or more cached keys its flash-attention kernel splits the key range
+across threads and merges partial sums (`use_split_kv_path` in
+`ggml-cpu/ops.cpp`). `oracle_single` pins one thread, so the single-decode
+golden stays reproducible on any host. Treat `oracle_hy4` chains longer than
+512 tokens the same way.
