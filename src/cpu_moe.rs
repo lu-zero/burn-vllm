@@ -80,6 +80,10 @@ pub(crate) fn avx2_available() -> bool {
 /// plus per-block scale `d` and exact f32 block sum `bsum` (for Q5_K's `-m1 * sum(x)`).
 pub struct QuantX {
     pub qs: Vec<i8>,
+    /// Q8_0-style codes. ggml's Q8_0 quantizer rounds with `vcvtnq`/`cvtps_epi32`
+    /// (nearest-even), while the Q8_K reference quantizer uses `roundf` (half away
+    /// from zero). Keep both so each dot family sees the codes it would in ggml.
+    pub qs_q8: Vec<i8>,
     pub d: Vec<f32>,
     pub bsum: Vec<f32>,
 }
@@ -88,6 +92,7 @@ impl QuantX {
     pub fn new() -> Self {
         Self {
             qs: Vec::new(),
+            qs_q8: Vec::new(),
             d: Vec::new(),
             bsum: Vec::new(),
         }
@@ -97,9 +102,20 @@ impl QuantX {
         debug_assert_eq!(x.len() % 32, 0);
         let nb = x.len() / 32;
         self.qs.resize(x.len(), 0);
+        self.qs_q8.resize(x.len(), 0);
         self.d.resize(nb, 0.0);
         self.bsum.resize(nb, 0.0);
         crate::vec::backend().quantize_into(x, &mut self.qs, &mut self.d, &mut self.bsum);
+        for (bi, xc) in x.chunks_exact(32).enumerate() {
+            let inv = if self.d[bi] > 0.0 {
+                1.0 / self.d[bi]
+            } else {
+                0.0
+            };
+            for (o, &v) in self.qs_q8[bi * 32..(bi + 1) * 32].iter_mut().zip(xc) {
+                *o = (v * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+            }
+        }
     }
 
     pub fn from_f32(x: &[f32]) -> Self {
@@ -195,6 +211,7 @@ pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX) -> Option<f32> 
     match ty {
         GgmlType::Q6K => neon::dot_q6k_q8(src, qx),
         GgmlType::Q4K => neon::dot_q4k_q8(src, qx),
+        GgmlType::Q8_0 => neon::dot_q8_0_q8(src, qx),
         _ => None,
     }
 }
@@ -276,8 +293,15 @@ pub(crate) fn dot_scalar(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
             }
         }
         GgmlType::F32 => {
-            for (&xv, c) in x.iter().zip(src.chunks_exact(4)) {
-                sum += f32::from_le_bytes(c.try_into().unwrap()) * xv;
+            #[cfg(target_arch = "aarch64")]
+            {
+                sum = neon::dot_f32(src, x);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                for (&xv, c) in x.iter().zip(src.chunks_exact(4)) {
+                    sum += f32::from_le_bytes(c.try_into().unwrap()) * xv;
+                }
             }
         }
         GgmlType::F16 => {
@@ -763,7 +787,7 @@ mod avx2 {
             let ones = _mm256_set1_epi16(1);
             let mut acc = _mm256_setzero_ps();
             let mut bp = src.as_ptr();
-            let mut qp = qx.qs.as_ptr();
+            let mut qp = qx.qs_q8.as_ptr();
             let dp = qx.d.as_ptr();
             for b in 0..nb {
                 let dw = f16_bits_to_f32(u16::from_le_bytes([*bp, *bp.add(1)]));
@@ -771,11 +795,10 @@ mod avx2 {
                 let x = _mm256_loadu_si256(qp as *const __m256i);
                 // x is in [-127, 127], so abs(x) never overflows i8.
                 let p32 = dot32_i8_i8(x, q, ones);
-                acc = _mm256_fmadd_ps(
-                    _mm256_set1_ps(dw * *dp.add(b)),
-                    _mm256_cvtepi32_ps(p32),
-                    acc,
-                );
+                // ggml stores a Q8_0 activation scale as ggml_half, so the dot sees the
+                // f16-rounded scale even though our QuantX keeps the exact f32 value.
+                let da = f16::from_f32(*dp.add(b)).to_f32();
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(dw * da), _mm256_cvtepi32_ps(p32), acc);
                 bp = bp.add(34);
                 qp = qp.add(32);
             }
@@ -1450,6 +1473,33 @@ mod neon {
         *AVAILABLE.get_or_init(|| is_aarch64_feature_detected!("dotprod"))
     }
 
+    /// ggml `ggml_vec_dot_f32` on NEON: four `float32x4` accumulators over
+    /// 16-element blocks with fused multiply-add, a pairwise lane reduction,
+    /// then a scalar tail.
+    pub fn dot_f32(src: &[u8], x: &[f32]) -> f32 {
+        unsafe {
+            let n = x.len();
+            let np = n & !15;
+            let mut acc = [vdupq_n_f32(0.0); 4];
+            let mut i = 0;
+            while i < np {
+                for j in 0..4 {
+                    let xv = vld1q_f32(x.as_ptr().add(i + 4 * j));
+                    let wv = vld1q_f32(src.as_ptr().add(4 * (i + 4 * j)) as *const f32);
+                    acc[j] = vfmaq_f32(acc[j], xv, wv);
+                }
+                i += 16;
+            }
+            let s = vaddq_f32(vaddq_f32(acc[0], acc[2]), vaddq_f32(acc[1], acc[3]));
+            let mut sum = vaddvq_f32(s);
+            for k in np..n {
+                let w = f32::from_le_bytes(src[4 * k..4 * k + 4].try_into().unwrap());
+                sum += w * x[k];
+            }
+            sum
+        }
+    }
+
     /// Q6_K superblocks against our per-32 Q8 activations. `None` means DotProd is absent
     /// and the caller should fall back to `dot_scalar`.
     pub fn dot_q6k_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
@@ -1469,6 +1519,49 @@ mod neon {
         }
         // SAFETY: the runtime check above confirmed DotProd support.
         Some(unsafe { dot_q4k_q8_dotprod(src, qx) })
+    }
+
+    /// Q8_0 rows against our per-32 Q8 activations, matching the arithmetic of the
+    /// repacked MMLA gemv the oracle uses on this class of CPU: a single f32
+    /// accumulator per output element, fed by one fused multiply-add per block with
+    /// `scale = f16(weight d) * f16(activation d)`. The integer dot is exact, so only
+    /// this accumulation order matters for bit-exactness.
+    /// `None` means DotProd is absent and the caller falls back to `dot_scalar`.
+    pub fn dot_q8_0_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_q8_0_q8_dotprod(src, qx) })
+    }
+
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_q8_0_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        unsafe {
+            let nb = qx.d.len();
+            debug_assert!(src.len() >= nb * 34);
+            let zero = vdupq_n_s32(0);
+            let mut acc = 0.0f32;
+            let mut bp = src.as_ptr();
+            let mut qp = qx.qs_q8.as_ptr();
+            let dp = qx.d.as_ptr();
+            for b in 0..nb {
+                let dw = f16::from_le_bytes([*bp, *bp.add(1)]).to_f32();
+                let da = f16::from_f32(*dp.add(b)).to_f32();
+                let q0 = vld1q_s8(bp.add(2) as *const i8);
+                let q0h = vld1q_s8(bp.add(18) as *const i8);
+                let x0 = vld1q_s8(qp);
+                let x0h = vld1q_s8(qp.add(16));
+                let p = vaddvq_s32(vaddq_s32(
+                    vdotq_s32(zero, q0, x0),
+                    vdotq_s32(zero, q0h, x0h),
+                ));
+                acc = (dw * da).mul_add(p as f32, acc);
+                bp = bp.add(34);
+                qp = qp.add(32);
+            }
+            acc
+        }
     }
 
     #[target_feature(enable = "dotprod")]
