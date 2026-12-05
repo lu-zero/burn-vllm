@@ -87,7 +87,7 @@ pub struct Model<'a> {
     shard2: Option<std::path::PathBuf>,
 }
 
-fn dump(name: &str, data: &[f32]) {
+pub(crate) fn dump(name: &str, data: &[f32]) {
     let Ok(dir) = std::env::var("HY4_DUMP") else {
         return;
     };
@@ -715,7 +715,7 @@ impl<'a> Model<'a> {
                 for (w, a) in works.iter_mut().zip(absorbed) {
                     DUMP_POS.store(w.pos, Ordering::Relaxed);
                     w.qabsorbed = a;
-                    if il == 0 {
+                    if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
                         dump("qabsorbed", &w.qabsorbed);
                     }
                 }
@@ -737,7 +737,7 @@ impl<'a> Model<'a> {
                 for (w, d) in works.iter_mut().zip(decompressed) {
                     DUMP_POS.store(w.pos, Ordering::Relaxed);
                     w.decompressed = d;
-                    if il == 0 {
+                    if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
                         dump("attn_values", &w.attn);
                         dump("attn_kqv", &w.decompressed);
                     }
@@ -775,7 +775,7 @@ impl<'a> Model<'a> {
             w.qabsorbed = heads_matvec_many(kt, kraw, self.cfg.head_counts[il], &[w.qnope.clone()])
                 .pop()
                 .unwrap();
-            if il == 0 {
+            if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
                 dump("qabsorbed", &w.qabsorbed);
             }
             st.kv[il].push(kv_cell(&w.krow));
@@ -788,7 +788,7 @@ impl<'a> Model<'a> {
                 heads_matvec_many(vt, vraw, self.cfg.head_counts[il], &[w.attn.clone()])
                     .pop()
                     .unwrap();
-            if il == 0 {
+            if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
                 dump("attn_values", &w.attn);
                 dump("attn_kqv", &w.decompressed);
             }
@@ -874,6 +874,7 @@ impl<'a> Model<'a> {
                 let n_prev = cfg.ple_ngram.saturating_sub(1);
                 let start = w.history.len().saturating_sub(n_prev);
                 let delta = en.delta(il, w.token, &w.history[start..], &w.streams)?;
+                dump("engram_delta", &delta);
                 for (s, &d) in w.streams.iter_mut().zip(&delta) {
                     *s += d;
                 }
@@ -919,7 +920,7 @@ impl<'a> Model<'a> {
         };
         let qan = f32_vec(g, &format!("{b}attn_q_a_norm.weight"))?;
         let qr = rms_norm(&qa, &qan, cfg.eps);
-        if il == 0 {
+        if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
             dump("q_resid", &qr);
         }
         let heads = cfg.head_counts[il];
@@ -940,7 +941,7 @@ impl<'a> Model<'a> {
         }
 
         // MLA kv path: compressed [512] + rope tail [64].
-        if il == 0 {
+        if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
             dump("kva_raw", &kva);
         }
         let kvn = f32_vec(g, &format!("{b}attn_kv_a_norm.weight"))?;
@@ -950,7 +951,7 @@ impl<'a> Model<'a> {
         let mut kpe = vec![0.0f32; cfg.qk_rope_dim];
         kpe.copy_from_slice(&kva[cfg.kv_lora_rank..]);
         rope_tail(&mut kpe, cfg.qk_rope_dim, pos, rope_base);
-        if il == 0 {
+        if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
             dump("k_pe", &kpe);
             dump("kv_cmpr", &kv);
         }
@@ -981,7 +982,7 @@ impl<'a> Model<'a> {
         }
 
         let sinks = f32_vec(g, &format!("{b}attn_sinks.weight"))?;
-        if il == 0 {
+        if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
             dump("sinks", &sinks);
             dump("q_pe", &qb);
         }
@@ -1080,11 +1081,11 @@ impl<'a> Model<'a> {
         for (a, &gval) in gated.iter_mut().zip(&gate) {
             *a *= sigmoid(gval);
         }
-        if il == 0 {
+        if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
             dump("attn_gated", &gated);
         }
         let mut ao = mv(g, &format!("{b}attn_output.weight"), &gated)?;
-        if il == 0 {
+        if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
             dump("attn_out_raw", &ao);
         }
         let pan = f32_vec(g, &format!("{b}post_attention_norm.weight"))?;
