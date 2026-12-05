@@ -70,6 +70,16 @@ fn nearest_int(fval: f32) -> i32 {
     (i & 0x007fffff) - 0x00400000
 }
 
+/// `nearest_int(a * b)` as the oracle computes it: its build contracts the
+/// inlined `a*b + 12582912` into one fused rounding, so a product that lands
+/// exactly on `.5` only after rounding (exact value just below) rounds inward.
+/// The unfused form flips such codes by one, e.g. `-225.40256 * 0.2284801`.
+#[inline]
+fn nearest_int_prod(a: f32, b: f32) -> i32 {
+    let i = a.mul_add(b, 12582912.0f32).to_bits() as i32;
+    (i & 0x007fffff) - 0x00400000
+}
+
 /// Quantize exactly one 256-element activation block (`quantize_row_q8_K_ref`).
 ///
 /// `iscale = -127/max` is computed over the whole block; `d = 1/iscale` is
@@ -100,7 +110,7 @@ pub fn quantize_q8_k(x: &[f32]) -> Result<Q8K> {
     let iscale = -127.0f32 / max;
     let mut qs = [0i8; QK_K];
     for (q, &v) in qs.iter_mut().zip(x.iter()) {
-        let v = nearest_int(iscale * v);
+        let v = nearest_int_prod(iscale, v);
         *q = if v < 127 { v as i8 } else { 127i8 };
     }
     let mut bsums = [0i16; QK_K / 16];
@@ -954,6 +964,68 @@ mod tests {
                 got6.to_bits(),
                 want6.to_bits(),
                 "Q6_K column {c}: {got6} != {want6}"
+            );
+        }
+    }
+
+    #[test]
+    fn nearest_int_prod_is_fused_like_the_oracle() {
+        // Rounded product is exactly -51.5 (half away from zero would give -52);
+        // the exact product is -51.49999899..., which rounds to -51.
+        assert_eq!(nearest_int(-51.5), -52);
+        assert_eq!(nearest_int_prod(-225.40256f32, 0.2284801f32), -51);
+        // Ordinary values are unaffected by the fusion.
+        for &(a, b) in &[(1.0f32, 3.4f32), (-0.5, 7.25), (12582912.0, 1.0)] {
+            assert_eq!(nearest_int_prod(a, b), nearest_int(a * b));
+        }
+    }
+
+    /// Real-data check, enabled with Q6K_REAL_DIR: first weight row (6 Q6_K blocks),
+    /// one 1536-wide activation and the oracle library's repacked gemv output for it.
+    #[test]
+    fn repacked_q6_k_real_row() {
+        let Ok(dir) = std::env::var("Q6K_REAL_DIR") else {
+            return;
+        };
+        let w = std::fs::read(format!("{dir}/e113-down-w.bin")).unwrap();
+        let act = std::fs::read(format!("{dir}/e113-down-act.bin")).unwrap();
+        let cout = std::fs::read(format!("{dir}/e113-down-repack.bin")).unwrap();
+        let x: Vec<f32> = act
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(x.len(), 1536);
+        let q8s = quantize_q8_k_blocks(&x).unwrap();
+        if let Ok(cq) = std::fs::read(format!("{dir}/e113-down-q8k.bin")) {
+            for (b, q) in q8s.iter().enumerate() {
+                let cd = f32::from_le_bytes(cq[b * 292..b * 292 + 4].try_into().unwrap());
+                let cqs = &cq[b * 292 + 4..b * 292 + 4 + QK_K];
+                let mut qdiff = 0usize;
+                for j in 0..QK_K {
+                    if cqs[j] as i8 != q.qs[j] {
+                        qdiff += 1;
+                    }
+                }
+                eprintln!(
+                    "block {b}: d ours {:.9} (bits {:08x}) C {:.9} (bits {:08x}) qs diffs {qdiff}",
+                    q.d,
+                    q.d.to_bits(),
+                    cd,
+                    cd.to_bits()
+                );
+            }
+        }
+        for r in 0..4 {
+            let q8s = quantize_q8_k_blocks(&x).unwrap();
+            let got = dot_q6_k_q8_k_repack_blocks(&w[r * 1260..(r + 1) * 1260], &q8s).unwrap();
+            let want = f32::from_le_bytes(cout[4 * r..4 * r + 4].try_into().unwrap());
+            eprintln!(
+                "row {r}: got {got:.9} want {want:.9}{}",
+                if got.to_bits() == want.to_bits() {
+                    ""
+                } else {
+                    "  <-- MISMATCH"
+                }
             );
         }
     }
