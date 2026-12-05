@@ -15,7 +15,7 @@
 #![allow(dead_code)] // staged API: the main forward will call it in a later change
 
 use crate::hy4::Config;
-use crate::quant::{GgmlType, dequant};
+use crate::quant::GgmlType;
 use anyhow::{Context, Result, bail, ensure};
 use memmap2::Mmap;
 use lm_loader::Gguf;
@@ -373,12 +373,13 @@ impl<'a> Engram<'a> {
         let rb = kt.ty.row_bytes(cols).expect("hy4: row_bytes");
         let bias = self.f32_vec(&format!("blk.{layer}.engram_kv_b.weight"), out_rows)?;
         let mut kv = vec![0.0f32; out_rows];
+        let qx = crate::cpu_moe::QuantX::from_f32(&rows);
         kv.par_iter_mut().enumerate().for_each(|(i, y)| {
-            let mut scratch = vec![0.0f32; cols];
-            dequant(GgmlType::Q8_0, &raw[i * rb..(i + 1) * rb], &mut scratch);
-            *y = scratch.iter().zip(&rows).map(|(a, b)| a * b).sum::<f32>() + bias[i];
+            *y = crate::cpu_moe::dot_q8(GgmlType::Q8_0, &raw[i * rb..(i + 1) * rb], &qx, &rows)
+                + bias[i];
         });
 
+        crate::hy4_model::dump("engram_kv", &kv);
         // Gate: dot(rms(x), rms(key), gate weight) per stream, signed sqrt, sigmoid.
         let mut xn = vec![0.0f32; n * hc];
         let mut kn = vec![0.0f32; n * hc];
@@ -393,12 +394,15 @@ impl<'a> Engram<'a> {
         let egate = self.f32_vec(&format!("blk.{layer}.engram_gate.weight"), n * hc)?;
         let inv_sqrt = 1.0 / (n as f32).sqrt();
         let mut gate = vec![0.0f32; hc];
+        let mut dots = vec![0.0f32; hc];
         for s in 0..hc {
-            let mut dot = 0.0f32;
+            // ggml_sum_rows uses ggml_vec_sum_f32: f32 products, double accumulator.
+            let mut sum = 0.0f64;
             for j in 0..n {
-                dot += xn[s * n + j] * kn[s * n + j] * egate[s * n + j];
+                sum += f64::from(xn[s * n + j] * kn[s * n + j] * egate[s * n + j]);
             }
-            dot *= inv_sqrt;
+            let dot = (sum as f32) * inv_sqrt;
+            dots[s] = dot;
             let x = if dot < 0.0 {
                 -dot.abs().max(1e-6).sqrt()
             } else {
@@ -406,6 +410,8 @@ impl<'a> Engram<'a> {
             };
             gate[s] = sigmoid(x);
         }
+        crate::hy4_model::dump("engram_dot", &dots);
+        crate::hy4_model::dump("engram_gate", &gate);
 
         // Value is the last of the hc+1 projected streams.
         let value = &kv[n * hc..n * (hc + 1)];
@@ -423,22 +429,22 @@ impl<'a> Engram<'a> {
                 delta[s * n + j] = signal[j] * (gate[s] + hs[s * n + j]) * any;
             }
         }
+        crate::hy4_model::dump("engram_out", &delta);
         Ok(delta)
     }
 }
 
 fn sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
+    // ggml_sigmoid: no numerically-stable branch, so match its rounding exactly.
+    1.0 / (1.0 + (-x).exp())
 }
 
 fn rms_scale(x: &[f32], eps: f32) -> f32 {
-    let sum: f32 = x.iter().map(|v| v * v).sum();
-    1.0 / (sum / x.len() as f32 + eps).sqrt()
+    // ggml `rms_norm_f32`: f32 products accumulated in `ggml_float` (double),
+    // mean narrowed to f32, then `1/sqrtf(mean + eps)`.
+    let sum: f64 = x.iter().fold(0.0f64, |s, &v| s + f64::from(v * v));
+    let mean = (sum / x.len() as f64) as f32;
+    1.0 / (mean + eps).sqrt()
 }
 
 /// Host-side transcription of `llama_model_hy_v4_flash::engram_hash` for one token.
