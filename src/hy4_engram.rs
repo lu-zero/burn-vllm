@@ -436,7 +436,7 @@ impl<'a> Engram<'a> {
 
 fn sigmoid(x: f32) -> f32 {
     // ggml_sigmoid: no numerically-stable branch, so match its rounding exactly.
-    1.0 / (1.0 + (-x).exp())
+    1.0 / (1.0 + crate::hy4_model::expf(-x))
 }
 
 fn rms_scale(x: &[f32], eps: f32) -> f32 {
