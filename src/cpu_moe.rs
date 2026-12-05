@@ -1509,6 +1509,25 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 mod neon {
 
+    /// ggml's Q8_0 activation quantizer rounds ties to even. With the block
+    /// maximum at 127 the scale is exactly 1, so the codes are the values
+    /// themselves up to that rounding.
+    #[test]
+    fn quantx_q8_0_codes_round_ties_to_even() {
+        let head = [
+            127.0f32, 4.5, 5.5, 6.5, 126.5, -4.5, -5.5, -126.5, -0.5, 0.5,
+        ];
+        let mut x = vec![0.0f32; 32];
+        x[..head.len()].copy_from_slice(&head);
+        let qx = QuantX::from_f32(&x);
+        assert_eq!(qx.d, [1.0]);
+        assert_eq!(
+            &qx.qs_q8[..head.len()],
+            [127, 4, 6, 6, 126, -4, -6, -126, 0, 0]
+        );
+    }
+
+
     /// Q8_0 rows against Q8 activations, matching ggml's plain NEON
     /// `ggml_vec_dot_q8_0_q8_0`. This is the kernel used for 3-D weights (which
     /// cannot be repacked): four-lane integer partial sums (lane `l` covers byte
