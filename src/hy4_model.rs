@@ -970,6 +970,23 @@ fn hc_ffn(g: &Gguf, b: &str, streams: &[f32], cfg: &Config) -> Result<(Vec<f32>,
     ))
 }
 
+/// `dense_ffn` for a whole prefill chunk: the three dense matmuls run batched
+/// (rows x tokens, same per-row dots), swiglu stays per token.
+fn dense_ffn_many(g: &Gguf, b: &str, xs: &[&[f32]]) -> Result<Vec<Vec<f32>>> {
+    let (ut, uraw) = tensor(g, &format!("{b}ffn_up.weight"))?;
+    let ups = Model::matvec_batched(ut, uraw, xs);
+    let (gt, graw) = tensor(g, &format!("{b}ffn_gate.weight"))?;
+    let gates = Model::matvec_batched(gt, graw, xs);
+    let acts: Vec<Vec<f32>> = gates
+        .into_iter()
+        .zip(ups)
+        .map(|(gate, up)| swiglu_split(&gate, &up))
+        .collect();
+    let refs: Vec<&[f32]> = acts.iter().map(|v| v.as_slice()).collect();
+    let (dt, draw) = tensor(g, &format!("{b}ffn_down.weight"))?;
+    Ok(Model::matvec_batched(dt, draw, &refs))
+}
+
 fn dense_ffn(g: &Gguf, b: &str, x: &[f32]) -> Result<Vec<f32>> {
     let (up, gate) = if mv_many_enabled() {
         let (ut, uraw) = tensor(g, &format!("{b}ffn_up.weight"))?;
@@ -1024,6 +1041,22 @@ fn normalize_expert_weights(raw: &[f32], min_sum: f32, scale: f32) -> Vec<f32> {
 }
 fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<f32>> {
     let logits = mv(g, &format!("{b}ffn_gate_inp.weight"), x)?;
+    let routed = mv(g, &format!("{b}ffn_routed_down.weight"), x)?;
+    moe_ffn_from(g, b, x, &logits, &routed, cfg, il)
+}
+
+/// As `moe_ffn`, with the router logits and routed-down projection supplied:
+/// a prefill chunk computes both as batched matvecs (same per-row dots,
+/// weight rows streamed once for the chunk).
+fn moe_ffn_from(
+    g: &Gguf,
+    b: &str,
+    x: &[f32],
+    logits: &[f32],
+    routed: &[f32],
+    cfg: &Config,
+    il: usize,
+) -> Result<Vec<f32>> {
     let bias = f32_vec(g, &format!("{b}exp_probs_b.bias"))?;
     let (ids, raw) = select_experts(&logits, &bias, cfg.n_expert_used);
     let weights = normalize_expert_weights(&raw, 6.103515625e-5, cfg.expert_weights_scale);
@@ -1037,9 +1070,8 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
             &ids.iter().map(|&e| e as f32).collect::<Vec<_>>(),
         );
     }
-    let routed = mv(g, &format!("{b}ffn_routed_down.weight"), x)?;
     if dbg {
-        dump("moe_routed", &routed);
+        dump("moe_routed", routed);
     }
     // One dispatch for up+gate across all selected experts (two before batching), then
     // a sequential activation/accumulation pass. Down stays its own dispatch.
@@ -1048,7 +1080,7 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
     let (ups, gates) = if mv_many_enabled() {
         experts_matvec_pair(ut, uraw, gt, graw, &ids, &routed)
     } else {
-        let xs = vec![routed.clone(); ids.len()];
+        let xs = vec![routed.to_vec(); ids.len()];
         (
             experts_matvec(ut, uraw, &ids, &xs),
             experts_matvec(gt, graw, &ids, &xs),
@@ -1193,12 +1225,9 @@ impl<'a> Model<'a> {
             for il in 0..self.cfg.n_layers - self.cfg.nextn_layers {
                 DUMP_LAYER.store(il, Ordering::Relaxed);
                 let b = format!("blk.{il}.");
-                // Phase 1: all per-token pre-attention projections. These depend only on
-                // the token's own embeddings and iHC streams, not on the KV cache.
-                for w in &mut works {
-                    DUMP_POS.store(w.pos, Ordering::Relaxed);
-                    self.layer_pre(w, il, &b, engram.as_ref())?;
-                }
+                // Phase 1: Engram per token; iHC gates and the attention
+                // projections batched across the chunk (same per-row dots).
+                self.layer_pre_many(&mut works, il, &b, engram.as_ref())?;
                 // Phase 2: one Rayon dispatch for q_nope @ wk_b across every token/head.
                 let (kt, kraw) = tensor(self.g, &format!("{b}attn_k_b.weight"))?;
                 let qnope: Vec<Vec<f32>> = works.iter().map(|w| w.qnope.clone()).collect();
@@ -1233,11 +1262,9 @@ impl<'a> Model<'a> {
                         dump("attn_kqv", &w.decompressed);
                     }
                 }
-                // Phase 5: post-attention scatter and the FFN/MoE recurrence.
-                for w in &mut works {
-                    DUMP_POS.store(w.pos, Ordering::Relaxed);
-                    self.layer_post(w, il, &b)?;
-                }
+                // Phase 5: attention gate/output per token; iHC FFN gates,
+                // router and routed-down batched; experts per token.
+                self.layer_post_many(&mut works, il, &b)?;
             }
             // Commit cross-token state only once every layer has seen the whole chunk,
             // so the next chunk's Engram history and RoPE positions stay identical.
@@ -1367,6 +1394,97 @@ impl<'a> Model<'a> {
     /// Attention-side work up to (but excluding) q_nope @ wk_b. Also builds the new
     /// MLA KV cell and, optionally, the indexer LID row; the caller appends them to the
     /// cache before running attention so causality is preserved.
+    /// T matvecs against one weight: per (weight row, token) exactly the dot the
+    /// per-token `matvec` computes, with the weight rows streamed once for the
+    /// whole chunk instead of once per token. Row chunking keeps Rayon
+    /// bookkeeping amortized; outputs are bit-identical to `T` separate calls.
+    fn matvec_batched(t: &TensorInfo, raw: &[u8], xs: &[&[f32]]) -> Vec<Vec<f32>> {
+        ensure_dims(t, xs[0].len());
+        let cols = t.dims[0] as usize;
+        let rows = t.dims[1] as usize;
+        let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
+        let nt = xs.len();
+        let qxs: Vec<Option<QuantX>> = xs
+            .iter()
+            .map(|x| {
+                (t.ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0)
+                    .then(|| QuantX::from_f32(x))
+            })
+            .collect();
+        // Flat [row][token]: a weight row's bytes are read once and reused across
+        // the chunk's tokens.
+        let mut flat = vec![0.0f32; rows * nt];
+        let row_chunk = rayon_chunk_size(rows).max(1);
+        flat.par_chunks_mut(row_chunk * nt)
+            .enumerate()
+            .for_each_init(
+                || vec![0.0f32; cols],
+                |scratch, (ci, slice)| {
+                    for (k, o) in slice.iter_mut().enumerate() {
+                        let r = ci * row_chunk + k / nt;
+                        let ti = k % nt;
+                        let row = &raw[r * rb..(r + 1) * rb];
+                        *o = if let Some(qx) = &qxs[ti] {
+                            dot_q8(t.ty, row, qx, xs[ti])
+                        } else if t.ty == GgmlType::F32 {
+                            crate::cpu_moe::dot_scalar(t.ty, row, xs[ti])
+                        } else {
+                            dequant(t.ty, row, scratch).expect("hy4: row length");
+                            scratch.iter().zip(xs[ti]).map(|(a, b)| a * b).sum()
+                        };
+                    }
+                },
+            );
+        let mut out = vec![vec![0.0f32; rows]; nt];
+        for (r, chunk) in flat.chunks(nt).enumerate() {
+            for (ti, o) in out.iter_mut().enumerate() {
+                o[r] = chunk[ti];
+            }
+        }
+        out
+    }
+
+    /// iHC gates for a whole prefill chunk. The `hc_{attn,ffn}_fn` matmul runs
+    /// batched (rows x tokens, same per-row dots); the gate arithmetic is per
+    /// token.
+    fn hc_gates_many(
+        g: &Gguf,
+        b: &str,
+        streams_all: &[&[f32]],
+        cfg: &Config,
+        ffn: bool,
+    ) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
+        let hc = cfg.hc_count;
+        let (ft, fraw) = tensor(
+            g,
+            &format!("{b}hc_{}_fn.weight", if ffn { "ffn" } else { "attn" }),
+        )?;
+        let normed: Vec<Vec<f32>> = streams_all
+            .iter()
+            .map(|x| {
+                let mut flat = Vec::with_capacity(cfg.hidden * hc);
+                for s in 0..hc {
+                    flat.extend_from_slice(&x[s * cfg.hidden..(s + 1) * cfg.hidden]);
+                }
+                rms_norm(&flat, &vec![1.0; flat.len()], cfg.eps)
+            })
+            .collect();
+        let refs: Vec<&[f32]> = normed.iter().map(|v| v.as_slice()).collect();
+        let mixes_all = Self::matvec_batched(ft, fraw, &refs);
+        let base = f32_vec(
+            g,
+            &format!("{b}hc_{}_base.weight", if ffn { "ffn" } else { "attn" }),
+        )?;
+        let scale = f32_vec(
+            g,
+            &format!("{b}hc_{}_scale.weight", if ffn { "ffn" } else { "attn" }),
+        )?;
+        Ok(mixes_all
+            .into_iter()
+            .map(|m| hc_gates(&m, &base, &scale, hc, cfg.hc_eps, cfg.hc_magnitude))
+            .collect())
+    }
+
     fn layer_pre(
         &self,
         w: &mut TokenWork,
@@ -1374,22 +1492,48 @@ impl<'a> Model<'a> {
         b: &str,
         engram: Option<&crate::hy4_engram::Engram>,
     ) -> Result<()> {
-        let g = self.g;
-        let cfg = &self.cfg;
         if let Some(en) = engram {
-            if en.has_layer(il) {
-                let n_prev = cfg.ple_ngram.saturating_sub(1);
-                let start = w.history.len().saturating_sub(n_prev);
-                let delta = en.delta(il, w.token, &w.history[start..], &w.streams)?;
-                if dump_layer(il) {
-                    dump("engram_delta", &delta);
-                }
-                for (s, &d) in w.streams.iter_mut().zip(&delta) {
-                    *s += d;
-                }
+            self.engram_apply(en, w, il)?;
+        }
+        let (pre, post) = hc_pre(self.g, b, &w.streams, &self.cfg)?;
+        self.layer_pre_gated(w, il, b, pre, post)
+    }
+
+    /// The Engram/PLE recurrence for one token: an all-elementwise adjustment of
+    /// the streams (its only projection is 2-D Q8_0, whose batched and per-row
+    /// orders agree), so the prefill chunk applies it per token.
+    fn engram_apply(
+        &self,
+        en: &crate::hy4_engram::Engram,
+        w: &mut TokenWork,
+        il: usize,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        if en.has_layer(il) {
+            let n_prev = cfg.ple_ngram.saturating_sub(1);
+            let start = w.history.len().saturating_sub(n_prev);
+            let delta = en.delta(il, w.token, &w.history[start..], &w.streams)?;
+            if dump_layer(il) {
+                dump("engram_delta", &delta);
+            }
+            for (s, &d) in w.streams.iter_mut().zip(&delta) {
+                *s += d;
             }
         }
-        let (pre, post) = hc_pre(g, b, &w.streams, cfg)?;
+        Ok(())
+    }
+
+    /// From gated streams through the attention projections.
+    fn layer_pre_gated(
+        &self,
+        w: &mut TokenWork,
+        il: usize,
+        b: &str,
+        pre: Vec<f32>,
+        post: Vec<f32>,
+    ) -> Result<()> {
+        let g = self.g;
+        let cfg = &self.cfg;
         let mut cur = vec![0.0f32; cfg.hidden];
         for s in 0..cfg.hc_count {
             for (c, &v) in cur
@@ -1408,36 +1552,163 @@ impl<'a> Model<'a> {
         self.layer_attn(g, b, w, il)
     }
 
+    /// `layer_pre` for a whole prefill chunk. The Engram recurrence stays per
+    /// token; the iHC gate projection is the one value-changing matmul here, so
+    /// it is computed across the chunk (`hc_gates_many`).
+    fn layer_pre_many(
+        &self,
+        works: &mut [TokenWork],
+        il: usize,
+        b: &str,
+        engram: Option<&crate::hy4_engram::Engram>,
+    ) -> Result<()> {
+        let g = self.g;
+        let cfg = &self.cfg;
+        // 1. Engram recurrence per token (modifies streams).
+        for w in works.iter_mut() {
+            DUMP_POS.store(w.pos, Ordering::Relaxed);
+            if let Some(en) = engram {
+                self.engram_apply(en, w, il)?;
+            }
+        }
+        // 2. iHC gates batched; then per token: the gated reduction and dumps.
+        let streams: Vec<&[f32]> = works.iter().map(|w| w.streams.as_slice()).collect();
+        let gates = Self::hc_gates_many(g, b, &streams, cfg, false)?;
+        for (w, (pre, post)) in works.iter_mut().zip(gates) {
+            DUMP_POS.store(w.pos, Ordering::Relaxed);
+            let mut cur = vec![0.0f32; cfg.hidden];
+            for s in 0..cfg.hc_count {
+                for (c, &v) in cur
+                    .iter_mut()
+                    .zip(&w.streams[s * cfg.hidden..(s + 1) * cfg.hidden])
+                {
+                    *c += v * pre[s];
+                }
+            }
+            if dump_layer(il) {
+                dump("hc_attn_pre", &pre);
+                dump("hc_attn_post_gate", &post);
+            }
+            w.post = post;
+            w.cur = cur;
+        }
+        // 3. Attention norm per token.
+        let an = f32_vec(g, &format!("{b}attn_norm.weight"))?;
+        let normed: Vec<Vec<f32>> = works
+            .iter()
+            .map(|w| {
+                let c = rms_norm(&w.cur, &an, cfg.eps);
+                if dump_layer(il) {
+                    dump("attn_norm", &c);
+                }
+                c
+            })
+            .collect();
+        // 4. q_a + kv_a batched.
+        let (qat, qaraw) = tensor(g, &format!("{b}attn_q_a.weight"))?;
+        let (kvt, kvraw) = tensor(g, &format!("{b}attn_kv_a_mqa.weight"))?;
+        let refs: Vec<&[f32]> = normed.iter().map(|v| v.as_slice()).collect();
+        let qa_all = Self::matvec_batched(qat, qaraw, &refs);
+        let kva_all = Self::matvec_batched(kvt, kvraw, &refs);
+        // 5. q_a norm per token.
+        let mut qrs = Vec::with_capacity(works.len());
+        for qa in &qa_all {
+            qrs.push(self.layer_attn_mid(g, b, il, qa)?);
+        }
+        // 6. q_b batched.
+        let (qbt, qbraw) = tensor(g, &format!("{b}attn_q_b.weight"))?;
+        let qr_refs: Vec<&[f32]> = qrs.iter().map(|v| v.as_slice()).collect();
+        let mut qb_all = Self::matvec_batched(qbt, qbraw, &qr_refs);
+        // 7. RoPE, KV assembly, indexer per token.
+        for (ti, w) in works.iter_mut().enumerate() {
+            DUMP_POS.store(w.pos, Ordering::Relaxed);
+            self.layer_attn_tail(
+                g,
+                b,
+                w,
+                il,
+                &normed[ti],
+                &qrs[ti],
+                std::mem::take(&mut qb_all[ti]),
+                &kva_all[ti],
+            )?;
+        }
+        Ok(())
+    }
+
     /// MLA q/kv projections, RoPE, KV cell assembly and indexer LID row.
     fn layer_attn(&self, g: &Gguf, b: &str, w: &mut TokenWork, il: usize) -> Result<()> {
+        let cur_normed = self.layer_attn_norm(g, b, w, il)?;
+        let (qa, kva) = self.layer_attn_projs(g, b, il, &cur_normed)?;
+        let qr = self.layer_attn_mid(g, b, il, &qa)?;
+        let qb = self.layer_attn_qb(g, b, &qr)?;
+        self.layer_attn_tail(g, b, w, il, &cur_normed, &qr, qb, &kva)
+    }
+
+    /// Attention-norm of `w.cur` (the iHC reduction).
+    fn layer_attn_norm(&self, g: &Gguf, b: &str, w: &TokenWork, il: usize) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
-        let pos = w.pos;
-        let cur = w.cur.clone();
         let an = f32_vec(g, &format!("{b}attn_norm.weight"))?;
-        let cur = rms_norm(&cur, &an, cfg.eps);
+        let cur = rms_norm(&w.cur, &an, cfg.eps);
         if dump_layer(il) {
             dump("attn_norm", &cur);
         }
+        Ok(cur)
+    }
 
-        // MLA q/kv compressions share `cur`: one dispatch for both.
-        let (qa, kva) = if mv_many_enabled() {
+    /// The MLA q/kv compressions sharing the normed reduction.
+    fn layer_attn_projs(
+        &self,
+        g: &Gguf,
+        b: &str,
+        il: usize,
+        cur: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if mv_many_enabled() {
             let (qat, qaraw) = tensor(g, &format!("{b}attn_q_a.weight"))?;
             let (kvt, kvraw) = tensor(g, &format!("{b}attn_kv_a_mqa.weight"))?;
-            let mut outs = matvec_many(&[(qat, qaraw), (kvt, kvraw)], &[&cur, &cur]).into_iter();
-            (outs.next().unwrap(), outs.next().unwrap())
+            let mut outs = matvec_many(&[(qat, qaraw), (kvt, kvraw)], &[cur, cur]).into_iter();
+            Ok((outs.next().unwrap(), outs.next().unwrap()))
         } else {
-            (
-                mv(g, &format!("{b}attn_q_a.weight"), &cur)?,
-                mv(g, &format!("{b}attn_kv_a_mqa.weight"), &cur)?,
-            )
-        };
+            Ok((
+                mv(g, &format!("{b}attn_q_a.weight"), cur)?,
+                mv(g, &format!("{b}attn_kv_a_mqa.weight"), cur)?,
+            ))
+        }
+    }
+
+    /// q_a norm -> `qr`.
+    fn layer_attn_mid(&self, g: &Gguf, b: &str, il: usize, qa: &[f32]) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
         let qan = f32_vec(g, &format!("{b}attn_q_a_norm.weight"))?;
-        let qr = rms_norm(&qa, &qan, cfg.eps);
+        let qr = rms_norm(qa, &qan, cfg.eps);
         if dump_layer(il) {
             dump("q_resid", &qr);
         }
+        Ok(qr)
+    }
+
+    /// The q_b projection.
+    fn layer_attn_qb(&self, g: &Gguf, b: &str, qr: &[f32]) -> Result<Vec<f32>> {
+        mv(g, &format!("{b}attn_q_b.weight"), qr)
+    }
+
+    /// RoPE, KV-cell assembly, q_nope, sinks, indexer and the work-item
+    /// assignments. `cur_normed` is stored on `w.cur` (as in the combined form).
+    fn layer_attn_tail(
+        &self,
+        g: &Gguf,
+        b: &str,
+        w: &mut TokenWork,
+        il: usize,
+        cur_normed: &[f32],
+        qr: &[f32],
+        mut qb: Vec<f32>,
+        kva: &[f32],
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let pos = w.pos;
         let heads = cfg.head_counts[il];
-        let mut qb = mv(g, &format!("{b}attn_q_b.weight"), &qr)?;
         let qdim = cfg.key_len_mla; // 256 per head
         let rope_base = if cfg.swa_pattern[il] {
             cfg.freq_base_swa
@@ -1455,7 +1726,7 @@ impl<'a> Model<'a> {
 
         // MLA kv path: compressed [512] + rope tail [64].
         if dump_layer(il) {
-            dump("kva_raw", &kva);
+            dump("kva_raw", kva);
         }
         let kvn = f32_vec(g, &format!("{b}attn_kv_a_norm.weight"))?;
         let mut kv = vec![0.0f32; cfg.kv_lora_rank];
@@ -1509,12 +1780,12 @@ impl<'a> Model<'a> {
             && cfg.indexer_types.get(il).copied().unwrap_or(false)
         {
             let idx = crate::hy4_indexer::Indexer::new(g, b, cfg)?;
-            Some(idx.lid_row(&cur)?)
+            Some(idx.lid_row(cur_normed)?)
         } else {
             None
         };
-        w.cur = cur;
-        w.qr = qr;
+        w.cur = cur_normed.to_vec();
+        w.qr = qr.to_vec();
         w.qb = qb;
         w.qnope = qnope;
         w.krow = krow;
@@ -1586,6 +1857,127 @@ impl<'a> Model<'a> {
         } else {
             self.cfg.freq_base
         }
+    }
+
+    /// `layer_post` for a whole prefill chunk: the attention gate/output, the
+    /// iHC FFN gates, the router and the routed-down projection run batched
+    /// (rows x tokens, same per-row dots -- bit-identical outputs); gating,
+    /// scatters, expert selection and the expert path stay per token.
+    fn layer_post_many(&self, works: &mut [TokenWork], il: usize, b: &str) -> Result<()> {
+        let g = self.g;
+        let cfg = &self.cfg;
+        // 1. Attention gate batched over the normed reduction.
+        let (gt_t, gt_raw) = tensor(g, &format!("{b}attn_gate.weight"))?;
+        let cur_refs: Vec<&[f32]> = works.iter().map(|w| w.cur.as_slice()).collect();
+        let gate_all = Self::matvec_batched(gt_t, gt_raw, &cur_refs);
+        // 2. Gating per token.
+        let mut gated_all = Vec::with_capacity(works.len());
+        for (w, gate) in works.iter_mut().zip(gate_all) {
+            DUMP_POS.store(w.pos, Ordering::Relaxed);
+            let mut gated = w.decompressed.clone();
+            for (a, &gval) in gated.iter_mut().zip(&gate) {
+                *a *= sigmoid(gval);
+            }
+            if dump_layer(il) {
+                dump("attn_gated", &gated);
+            }
+            gated_all.push(gated);
+        }
+        // 3. Attention output batched.
+        let (ao_t, ao_raw) = tensor(g, &format!("{b}attn_output.weight"))?;
+        let gated_refs: Vec<&[f32]> = gated_all.iter().map(|v| v.as_slice()).collect();
+        let ao_all = Self::matvec_batched(ao_t, ao_raw, &gated_refs);
+        // 4. Norm + scatter per token.
+        let pan = f32_vec(g, &format!("{b}post_attention_norm.weight"))?;
+        for (w, ao) in works.iter_mut().zip(ao_all) {
+            DUMP_POS.store(w.pos, Ordering::Relaxed);
+            if dump_layer(il) {
+                dump("attn_out_raw", &ao);
+            }
+            let ao = rms_norm(&ao, &pan, cfg.eps);
+            if dump_layer(il) {
+                dump("attn_out", &ao);
+            }
+            let post = w.post.clone();
+            for s in 0..cfg.hc_count {
+                for i in 0..cfg.hidden {
+                    w.streams[s * cfg.hidden + i] += post[s] * ao[i];
+                }
+            }
+        }
+        // 5. iHC FFN gates batched.
+        let streams: Vec<&[f32]> = works.iter().map(|w| w.streams.as_slice()).collect();
+        let ffn_gates = Self::hc_gates_many(g, b, &streams, cfg, true)?;
+        // 6. FFN input per token.
+        let fnorm = f32_vec(g, &format!("{b}ffn_norm.weight"))?;
+        let mut ffn_normed = Vec::with_capacity(works.len());
+        let mut ffn_post = Vec::with_capacity(works.len());
+        for (w, (pre_ffn, post_ffn)) in works.iter_mut().zip(ffn_gates) {
+            DUMP_POS.store(w.pos, Ordering::Relaxed);
+            // The oracle's cb_eval dump_cb writes every tensor whose name
+            // matches, so duplicate `hc_pre-0` / `hc_post_gate-0` names leave
+            // the FFN values in the file; keep the same names here.
+            if dump_layer(il) {
+                dump("hc_pre", &pre_ffn);
+                dump("hc_post_gate", &post_ffn);
+            }
+            let mut ffn_in = vec![0.0f32; cfg.hidden];
+            for s in 0..cfg.hc_count {
+                for i in 0..cfg.hidden {
+                    ffn_in[i] += w.streams[s * cfg.hidden + i] * pre_ffn[s];
+                }
+            }
+            let ffn_in = rms_norm(&ffn_in, &fnorm, cfg.eps);
+            if dump_layer(il) {
+                dump("ffn_norm", &ffn_in);
+            }
+            ffn_normed.push(ffn_in);
+            ffn_post.push(post_ffn);
+        }
+        // 7. Dense (layer 0) batched, or router + routed-down batched for MoE
+        //    layers; experts stay per token, then norm + scatter per token.
+        let pfn = f32_vec(g, &format!("{b}post_ffw_norm.weight"))?;
+        let ffn_refs: Vec<&[f32]> = ffn_normed.iter().map(|v| v.as_slice()).collect();
+        if il < cfg.leading_dense {
+            let outs = dense_ffn_many(g, b, &ffn_refs)?;
+            for ((ti, w), ffn_out_raw) in works.iter_mut().enumerate().zip(outs) {
+                DUMP_POS.store(w.pos, Ordering::Relaxed);
+                let post_ffn = &ffn_post[ti];
+                let ffn_out = rms_norm(&ffn_out_raw, &pfn, cfg.eps);
+                if dump_layer(il) {
+                    dump("ffn_out", &ffn_out);
+                }
+                for s in 0..cfg.hc_count {
+                    for i in 0..cfg.hidden {
+                        w.streams[s * cfg.hidden + i] += post_ffn[s] * ffn_out[i];
+                    }
+                }
+            }
+        } else {
+            let (ro_t, ro_raw) = tensor(g, &format!("{b}ffn_gate_inp.weight"))?;
+            let logits_all = Self::matvec_batched(ro_t, ro_raw, &ffn_refs);
+            let (rd_t, rd_raw) = tensor(g, &format!("{b}ffn_routed_down.weight"))?;
+            let routed_all = Self::matvec_batched(rd_t, rd_raw, &ffn_refs);
+            for ((ti, w), (logits, routed)) in works
+                .iter_mut()
+                .enumerate()
+                .zip(logits_all.into_iter().zip(routed_all))
+            {
+                DUMP_POS.store(w.pos, Ordering::Relaxed);
+                let ffn_out = moe_ffn_from(g, b, &ffn_normed[ti], &logits, &routed, cfg, il)?;
+                let ffn_out = rms_norm(&ffn_out, &pfn, cfg.eps);
+                if dump_layer(il) {
+                    dump("ffn_out", &ffn_out);
+                }
+                let post_ffn = &ffn_post[ti];
+                for s in 0..cfg.hc_count {
+                    for i in 0..cfg.hidden {
+                        w.streams[s * cfg.hidden + i] += post_ffn[s] * ffn_out[i];
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Post-attention scatter + FFN/MoE. `w.decompressed` must be ready.
