@@ -1024,11 +1024,7 @@ impl<'a> Model<'a> {
             // Engram n-gram hash must see them just as the sequential path would.
             let mut seen: Vec<u32> = Vec::with_capacity(chunk.len());
             for (i, &token) in chunk.iter().enumerate() {
-                // Tag dumps with the token's position before token_work runs,
-                // so per-position dumps see their own token's embedding.
-                DUMP_POS.store(st.pos + i, Ordering::Relaxed);
-                let mut w = self.token_work(st, token)?;
-                w.pos = st.pos + i; // st.pos is only committed at the end of the chunk
+                let mut w = self.token_work(st, token, st.pos + i)?;
                 w.history.extend_from_slice(&seen);
                 works.push(w);
                 seen.push(token);
@@ -1095,7 +1091,7 @@ impl<'a> Model<'a> {
     }
 
     fn forward_one(&self, st: &mut State, token: u32, need_logits: bool) -> Result<Vec<f32>> {
-        let mut w = self.token_work(st, token)?;
+        let mut w = self.token_work(st, token, st.pos)?;
         let engram = self
             .shard2
             .as_ref()
@@ -1148,10 +1144,12 @@ impl<'a> Model<'a> {
     }
 
     /// Embedding + initial iHC streams for one token. Does not touch `st`.
-    fn token_work(&self, st: &State, token: u32) -> Result<TokenWork> {
+    /// `pos` is the token's absolute position: in a prefill chunk that is the
+    /// chunk base plus the offset (st.pos is only committed at the end), and
+    /// token_work tags its dumps with it.
+    fn token_work(&self, st: &State, token: u32, pos: usize) -> Result<TokenWork> {
         let g = self.g;
         let cfg = &self.cfg;
-        let pos = st.pos;
         DUMP_POS.store(pos, Ordering::Relaxed);
         let (te, traw) = tensor(g, "token_embd.weight")?;
         if std::env::var_os("HY4_DEBUG_OFFSETS").is_some() {
