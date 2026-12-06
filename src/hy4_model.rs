@@ -1024,6 +1024,9 @@ impl<'a> Model<'a> {
             // Engram n-gram hash must see them just as the sequential path would.
             let mut seen: Vec<u32> = Vec::with_capacity(chunk.len());
             for (i, &token) in chunk.iter().enumerate() {
+                // Tag dumps with the token's position before token_work runs,
+                // so per-position dumps see their own token's embedding.
+                DUMP_POS.store(st.pos + i, Ordering::Relaxed);
                 let mut w = self.token_work(st, token)?;
                 w.pos = st.pos + i; // st.pos is only committed at the end of the chunk
                 w.history.extend_from_slice(&seen);
