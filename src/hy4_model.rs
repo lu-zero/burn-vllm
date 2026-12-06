@@ -1653,6 +1653,8 @@ mod tests {
         // SAFETY: only this test touches HY4_PREFILL_BATCH.
         unsafe { std::env::set_var("HY4_PREFILL_BATCH", "1") };
         let got = heads_matvec_many(&t, &raw, heads, &xs);
+        // An even-count batch takes the oracle's nrc=2 MMLA tile.
+        let two = heads_matvec_many(&t, &raw, heads, &xs[..2]);
         unsafe { std::env::remove_var("HY4_PREFILL_BATCH") };
         for (out, x) in got.iter().zip(&xs) {
             for h in 0..heads {
@@ -1671,7 +1673,6 @@ mod tests {
             }
         }
         // An even-count batch takes the oracle's nrc=2 MMLA tile.
-        let two = heads_matvec_many(&t, &raw, heads, &xs[..2]);
         for (ti, out) in two.iter().enumerate() {
             for h in 0..heads {
                 let qx = QuantX::from_f32(&xs[ti][h * cols..(h + 1) * cols]);
