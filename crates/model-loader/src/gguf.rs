@@ -206,6 +206,26 @@ impl Backing {
     }
 }
 
+/// Split-shard notice derived from metadata: `None` unless the file declares
+/// `split.count > 1`.
+fn gguf_split_notice(
+    meta: &HashMap<String, Value>,
+    tensors_in_shard: usize,
+) -> Option<SplitNotice> {
+    let count = meta.get("split.count").and_then(Value::as_u64)?;
+    if count <= 1 {
+        return None;
+    }
+    let no = meta.get("split.no").and_then(Value::as_u64).unwrap_or(0);
+    let tensors_declared = meta.get("split.tensors.count").and_then(Value::as_u64);
+    Some(SplitNotice {
+        no,
+        count,
+        tensors_in_shard,
+        tensors_declared,
+    })
+}
+
 /// Parsed GGUF (v2/v3) file backed by an immutable memory map or owned byte buffer.
 pub struct Gguf {
     backing: Backing,
@@ -214,6 +234,22 @@ pub struct Gguf {
     data_offset: usize,
     pub meta: HashMap<String, Value>,
     pub tensors: HashMap<String, TensorInfo>,
+    split: Option<SplitNotice>,
+}
+
+/// Split-shard context for a file that declares `split.count > 1` and was
+/// opened in per-shard mode: only the tensors listed in *this* shard are
+/// present; the rest live in the other shards of the set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitNotice {
+    /// Zero-based shard index (`split.no`).
+    pub no: u64,
+    /// Total shards in the set (`split.count`).
+    pub count: u64,
+    /// Tensors listed in this shard's header.
+    pub tensors_in_shard: usize,
+    /// Tensors declared for the whole set (`split.tensors.count`), if present.
+    pub tensors_declared: Option<u64>,
 }
 
 struct Cursor<'a> {
@@ -481,6 +517,7 @@ impl Gguf {
             version,
             alignment,
             data_offset,
+            split: gguf_split_notice(&meta, tensors.len()),
             meta,
             tensors,
         };
@@ -528,6 +565,13 @@ impl Gguf {
             .and_then(Value::as_u64)
             .unwrap_or(0);
         Some((no, count))
+    }
+
+    /// Split-shard context when this file declares `split.count > 1` and was
+    /// opened in per-shard mode (`open_allow_split`): only this shard's
+    /// tensors are present in [`Gguf::tensors`].
+    pub fn split(&self) -> Option<SplitNotice> {
+        self.split
     }
 
     /// Return a raw metadata [`Value`] or [`ValidationError::MissingMetadata`].
@@ -686,12 +730,23 @@ impl Gguf {
     }
 
     /// Look up tensor `name` or return [`ValidationError::MissingTensor`].
+    ///
+    /// For a file opened in per-shard mode that declares `split.count > 1`,
+    /// a missing name returns [`ValidationError::MissingTensorInSplitShard`]:
+    /// the tensor may live in another shard of the set.
     pub fn tensor(&self, name: &str) -> std::result::Result<&TensorInfo, ValidationError> {
-        self.tensors
-            .get(name)
-            .ok_or_else(|| ValidationError::MissingTensor {
+        self.tensors.get(name).ok_or_else(|| match self.split {
+            Some(SplitNotice { no, count, .. }) if count > 1 => {
+                ValidationError::MissingTensorInSplitShard {
+                    name: name.to_owned(),
+                    split_no: no,
+                    split_count: count,
+                }
+            }
+            _ => ValidationError::MissingTensor {
                 name: name.to_owned(),
-            })
+            },
+        })
     }
 
     pub fn tensor_with_rank(
@@ -1291,12 +1346,14 @@ mod tests {
                 actual: ValueKind::Str,
             }
         );
-        assert_eq!(
+        assert!(matches!(
             g.tensor("missing").unwrap_err(),
-            ValidationError::MissingTensor {
-                name: "missing".into()
-            }
-        );
+            ValidationError::MissingTensorInSplitShard {
+                ref name,
+                split_no: 0,
+                split_count: 2,
+            } if name == "missing"
+        ));
         assert_eq!(
             g.forbid_tensor("a.weight").unwrap_err(),
             ValidationError::UnexpectedTensor {
@@ -1381,5 +1438,65 @@ mod tests {
             14
         );
         assert_eq!(g.tensor("token_embd.weight").unwrap().dims[0], 2304);
+    }
+    #[test]
+    fn split_shard_files_expose_notice_and_enriched_missing_tensor() {
+        // A split-shard header: split.count/split.no as u16 (as some writers
+        // emit them), split.tensors.count as i32, one shard-local tensor.
+        let mut b = GgufBuilder::new(3);
+        b.add_meta_str("general.architecture", "test_arch");
+        b.add_meta_raw(b"split.count", 2, 2u16.to_le_bytes().to_vec());
+        b.add_meta_raw(b"split.no", 2, 0u16.to_le_bytes().to_vec());
+        b.add_meta_raw(b"split.tensors.count", 5, 1416i32.to_le_bytes().to_vec());
+        let w_bytes = [1.0f32.to_le_bytes(), (-2.0f32).to_le_bytes()].concat();
+        b.add_tensor(b"w.weight", &[2], GgmlType::F32, w_bytes);
+        let bytes = b.build();
+
+        // Strict open rejects split files outright.
+        let err = Gguf::from_bytes(bytes.clone()).err().unwrap();
+        assert!(matches!(
+            err,
+            Error::Validation(ValidationError::UnsupportedSplitFile {
+                split_no: 0,
+                split_count: 2
+            })
+        ));
+
+        // Per-shard mode loads it and exposes the notice.
+        let g = Gguf::from_bytes_allow_split(bytes).unwrap();
+        let notice = g.split().expect("split notice");
+        assert_eq!(notice.no, 0);
+        assert_eq!(notice.count, 2);
+        assert_eq!(notice.tensors_in_shard, 1);
+        assert_eq!(notice.tensors_declared, Some(1416));
+        assert!(g.tensor("w.weight").is_ok());
+
+        // A tensor that is not in this shard gets the shard-aware error.
+        let err = g.tensor("other_shard.weight").err().unwrap();
+        assert!(matches!(
+            err,
+            ValidationError::MissingTensorInSplitShard {
+                split_no: 0,
+                split_count: 2,
+                ..
+            }
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains("shard 0 of 2"), "message: {msg}");
+        assert!(msg.contains("other_shard.weight"), "message: {msg}");
+    }
+
+    #[test]
+    fn single_file_missing_tensor_keeps_plain_error() {
+        let mut b = GgufBuilder::new(3);
+        b.add_meta_str("general.architecture", "test_arch");
+        let w_bytes = [1.0f32.to_le_bytes()].concat();
+        b.add_tensor(b"w.weight", &[1], GgmlType::F32, w_bytes);
+        let g = Gguf::from_bytes(b.build()).unwrap();
+        assert!(g.split().is_none());
+        assert!(matches!(
+            g.tensor("nope.weight"),
+            Err(ValidationError::MissingTensor { .. })
+        ));
     }
 }

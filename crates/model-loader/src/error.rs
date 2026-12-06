@@ -265,6 +265,11 @@ pub enum ValidationError {
     MissingTensor {
         name: String,
     },
+    MissingTensorInSplitShard {
+        name: String,
+        split_no: u64,
+        split_count: u64,
+    },
     UnexpectedTensor {
         name: String,
     },
@@ -323,6 +328,15 @@ impl fmt::Display for ValidationError {
                 "gguf: split GGUF files are not supported (shard {split_no} of {split_count})"
             ),
             Self::MissingTensor { name } => write!(f, "gguf: missing required tensor {name:?}"),
+            Self::MissingTensorInSplitShard {
+                name,
+                split_no,
+                split_count,
+            } => write!(
+                f,
+                "gguf: missing tensor {name:?} (this file is shard {split_no} of {split_count}; \
+                 only its own tensors are listed, so the tensor may live in another shard)"
+            ),
             Self::UnexpectedTensor { name } => {
                 write!(f, "gguf: unexpected tensor {name:?} present in checkpoint")
             }
