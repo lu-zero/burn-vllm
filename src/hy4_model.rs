@@ -241,35 +241,42 @@ fn tensor<'a>(g: &'a Gguf, name: &str) -> Result<(&'a TensorInfo, &'a [u8])> {
 /// Q8_0 rows go through `dot_q8` with per-32 quantized activations, so the dequantized
 /// scratch row disappears and the optimized backends can fuse the dot. Every other
 /// format keeps the exact dequantize-then-f32-dot path.
+/// Items per Rayon task. The per-row dots are small enough that one task per
+/// row costs more in Rayon bookkeeping than in the dot itself, so each task
+/// gets a contiguous span (~4 tasks per thread left for load balancing).
+fn rayon_chunk_size(items: usize) -> usize {
+    let threads = rayon::current_num_threads().max(1);
+    (items / (threads * 4)).clamp(64, 16_384).max(1)
+}
+
 fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
     ensure_dims(t, x.len());
     let cols = t.dims[0] as usize;
     let rows = t.dims[1] as usize;
     let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
-    if t.ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0 {
-        let qx = QuantX::from_f32(x);
-        (0..rows)
-            .into_par_iter()
-            .map(|r| dot_q8(t.ty, &raw[r * rb..(r + 1) * rb], &qx, x))
-            .collect()
-    } else {
-        (0..rows)
-            .into_par_iter()
-            .map_init(
-                || vec![0.0f32; cols],
-                |scratch, r| {
-                    let row = &raw[r * rb..(r + 1) * rb];
-                    if t.ty == GgmlType::F32 {
-                        return crate::cpu_moe::dot_scalar(t.ty, row, x);
-                    }
+    let qx = (t.ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0)
+        .then(|| QuantX::from_f32(x));
+    let mut out = vec![0.0f32; rows];
+    let chunk = rayon_chunk_size(rows);
+    out.par_chunks_mut(chunk).enumerate().for_each_init(
+        || vec![0.0f32; cols],
+        |scratch, (ci, dst)| {
+            for (k, o) in dst.iter_mut().enumerate() {
+                let r = ci * chunk + k;
+                let row = &raw[r * rb..(r + 1) * rb];
+                *o = if let Some(qx) = &qx {
+                    dot_q8(t.ty, row, qx, x)
+                } else if t.ty == GgmlType::F32 {
+                    crate::cpu_moe::dot_scalar(t.ty, row, x)
+                } else {
                     dequant(t.ty, row, scratch).expect("hy4: row length");
                     scratch.iter().zip(x).map(|(a, b)| a * b).sum()
-                },
-            )
-            .collect()
-    }
+                };
+            }
+        },
+    );
+    out
 }
-
 /// Per-tensor plan for `matvec_many`: row geometry plus the optional Q8_0 activation
 /// quantization. Reproduces `matvec`'s per-row math exactly.
 struct MatvecPlan {
@@ -311,23 +318,27 @@ fn matvec_many(weights: &[(&TensorInfo, &[u8])], xs: &[&[f32]]) -> Vec<Vec<f32>>
     // Write into a preallocated flat output instead of collecting: one Rayon dispatch,
     // one output allocation, no per-row intermediate Vec.
     let mut values = vec![0.0f32; total];
-    values.par_iter_mut().enumerate().for_each_init(
+    let chunk = rayon_chunk_size(total);
+    values.par_chunks_mut(chunk).enumerate().for_each_init(
         || vec![0.0f32; scratch_cols],
-        |scratch, (idx, dst)| {
-            let ti = starts.partition_point(|&s| s <= idx) - 1;
-            let r = idx - starts[ti];
-            let plan = &plans[ti];
-            let (t, raw) = weights[ti];
-            let row = &raw[r * plan.rb..(r + 1) * plan.rb];
-            let x = xs[ti];
-            *dst = match &plan.qx {
-                Some(qx) => dot_q8(t.ty, row, qx, x),
-                None => {
-                    let scratch = &mut scratch[..plan.cols];
-                    dequant(t.ty, row, scratch).expect("hy4: row length");
-                    scratch.iter().zip(x).map(|(a, b)| a * b).sum()
-                }
-            };
+        |scratch, (ci, slice)| {
+            for (k, dst) in slice.iter_mut().enumerate() {
+                let idx = ci * chunk + k;
+                let ti = starts.partition_point(|&s| s <= idx) - 1;
+                let r = idx - starts[ti];
+                let plan = &plans[ti];
+                let (t, raw) = weights[ti];
+                let row = &raw[r * plan.rb..(r + 1) * plan.rb];
+                let x = xs[ti];
+                *dst = match &plan.qx {
+                    Some(qx) => dot_q8(t.ty, row, qx, x),
+                    None => {
+                        let scratch = &mut scratch[..plan.cols];
+                        dequant(t.ty, row, scratch).expect("hy4: row length");
+                        scratch.iter().zip(x).map(|(a, b)| a * b).sum()
+                    }
+                };
+            }
         },
     );
     (0..weights.len())
@@ -365,25 +376,29 @@ fn experts_matvec(t: &TensorInfo, raw: &[u8], experts: &[usize], xs: &[Vec<f32>]
     } else {
         Vec::new()
     };
-    let values: Vec<f32> = (0..experts.len() * rows)
-        .into_par_iter()
-        .map_init(
-            || vec![0.0f32; cols],
-            |scratch, idx| {
+    let items = experts.len() * rows;
+    let mut values = vec![0.0f32; items];
+    let chunk = rayon_chunk_size(items);
+    values.par_chunks_mut(chunk).enumerate().for_each_init(
+        || vec![0.0f32; cols],
+        |scratch, (ci, slice)| {
+            for (k, dst) in slice.iter_mut().enumerate() {
+                let idx = ci * chunk + k;
                 let ei = idx / rows;
                 let r = idx % rows;
                 let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
                 let row = &base[r * rb..(r + 1) * rb];
                 if kquant {
                     if let Some(v) = kquant_row(t.ty, row, &q8s[ei]) {
-                        return v;
+                        *dst = v;
+                        continue;
                     }
                 }
                 dequant(t.ty, row, scratch).expect("hy4: row length");
-                scratch.iter().zip(&xs[ei]).map(|(a, b)| a * b).sum()
-            },
-        )
-        .collect();
+                *dst = scratch.iter().zip(&xs[ei]).map(|(a, b)| a * b).sum();
+            }
+        },
+    );
     (0..experts.len())
         .map(|ei| values[ei * rows..(ei + 1) * rows].to_vec())
         .collect()
@@ -415,31 +430,36 @@ fn experts_matvec_pair(
         && matches!(tb.ty, GgmlType::Q4K | GgmlType::Q6K))
     .then(|| crate::q8k::quantize_q8_k_blocks(x).expect("hy4: 256-aligned activation"));
     let mut values = vec![0.0f32; split + experts.len() * rows_b];
-    values.par_iter_mut().enumerate().for_each_init(
+    let items = values.len();
+    let chunk = rayon_chunk_size(items);
+    values.par_chunks_mut(chunk).enumerate().for_each_init(
         || vec![0.0f32; cols],
-        |scratch, (idx, dst)| {
-            let (first, local) = if idx < split {
-                (true, idx)
-            } else {
-                (false, idx - split)
-            };
-            let (t, raw, row_bytes, rows, per) = if first {
-                (ta, ra, ra_bytes, rows_a, per_a)
-            } else {
-                (tb, rb, rb_bytes, rows_b, per_b)
-            };
-            let ei = local / rows;
-            let r = local % rows;
-            let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
-            let row = &base[r * row_bytes..(r + 1) * row_bytes];
-            if let Some(q8s) = &q8s {
-                if let Some(v) = kquant_row(t.ty, row, q8s) {
-                    *dst = v;
-                    return;
+        |scratch, (ci, slice)| {
+            for (k, dst) in slice.iter_mut().enumerate() {
+                let idx = ci * chunk + k;
+                let (first, local) = if idx < split {
+                    (true, idx)
+                } else {
+                    (false, idx - split)
+                };
+                let (t, raw, row_bytes, rows, per) = if first {
+                    (ta, ra, ra_bytes, rows_a, per_a)
+                } else {
+                    (tb, rb, rb_bytes, rows_b, per_b)
+                };
+                let ei = local / rows;
+                let r = local % rows;
+                let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
+                let row = &base[r * row_bytes..(r + 1) * row_bytes];
+                if let Some(q8s) = &q8s {
+                    if let Some(v) = kquant_row(t.ty, row, q8s) {
+                        *dst = v;
+                        continue;
+                    }
                 }
+                dequant(t.ty, row, scratch).expect("hy4: row length");
+                *dst = scratch.iter().zip(x).map(|(a, b)| a * b).sum();
             }
-            dequant(t.ty, row, scratch).expect("hy4: row length");
-            *dst = scratch.iter().zip(x).map(|(a, b)| a * b).sum();
         },
     );
     let a = (0..experts.len())
@@ -508,30 +528,35 @@ fn heads_matvec_many(
         })
         .collect();
     let mut flat = vec![0.0f32; inputs.len() * heads * rows];
-    flat.par_iter_mut().enumerate().for_each_init(
+    let items = flat.len();
+    let chunk = rayon_chunk_size(items);
+    flat.par_chunks_mut(chunk).enumerate().for_each_init(
         || vec![0.0f32; cols],
-        |scratch, (idx, dst)| {
-            let r = idx % rows;
-            let h = (idx / rows) % heads;
-            let ti = idx / (heads * rows);
-            let base = &raw[h * per..(h + 1) * per];
-            let xh = &inputs[ti][h * cols..(h + 1) * cols];
-            let row = &base[r * rb..(r + 1) * rb];
-            *dst = if t.ty == GgmlType::Q8_0 && q8dot_enabled() {
-                if inputs.len() % 2 == 0 && inputs.len() >= 2 && tile_enabled() {
-                    // The oracle's mul_mat runs its nrc=2 MMLA tile whenever
-                    // the row counts are even -- for these per-head
-                    // projections that is every batched prefill.
-                    crate::cpu_moe::q8_0_tile_dot(row, &qxs[ti * heads + h])
+        |scratch, (ci, slice)| {
+            for (k, dst) in slice.iter_mut().enumerate() {
+                let idx = ci * chunk + k;
+                let r = idx % rows;
+                let h = (idx / rows) % heads;
+                let ti = idx / (heads * rows);
+                let base = &raw[h * per..(h + 1) * per];
+                let xh = &inputs[ti][h * cols..(h + 1) * cols];
+                let row = &base[r * rb..(r + 1) * rb];
+                *dst = if t.ty == GgmlType::Q8_0 && q8dot_enabled() {
+                    if inputs.len() % 2 == 0 && inputs.len() >= 2 && tile_enabled() {
+                        // The oracle's mul_mat runs its nrc=2 MMLA tile whenever
+                        // the row counts are even -- for these per-head
+                        // projections that is every batched prefill.
+                        crate::cpu_moe::q8_0_tile_dot(row, &qxs[ti * heads + h])
+                    } else {
+                        // Odd row counts take the oracle's nrc=1 path: the
+                        // per-row plain dot, identical to single-token decode.
+                        crate::cpu_moe::dot_q8_3d(t.ty, row, &qxs[ti * heads + h], xh)
+                    }
                 } else {
-                    // Odd row counts take the oracle's nrc=1 path: the
-                    // per-row plain dot, identical to single-token decode.
-                    crate::cpu_moe::dot_q8_3d(t.ty, row, &qxs[ti * heads + h], xh)
-                }
-            } else {
-                dequant(t.ty, row, scratch).expect("hy4: row length");
-                scratch.iter().zip(xh).map(|(a, b)| a * b).sum()
-            };
+                    dequant(t.ty, row, scratch).expect("hy4: row length");
+                    scratch.iter().zip(xh).map(|(a, b)| a * b).sum()
+                };
+            }
         },
     );
     for (ti, o) in out.iter_mut().enumerate() {
