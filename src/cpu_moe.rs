@@ -1509,6 +1509,7 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 mod neon {
 
+
     /// One output of llama.cpp's float tinyBLAS (`llamafile_sgemm` F32xF32) --
     /// what a batched prompt with >= 4 activation rows hits for every
     /// F32-weight matmul in the graph (the MoE router, the engram F32
