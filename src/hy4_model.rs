@@ -2203,6 +2203,54 @@ mod tests {
         }
     }
 
+    /// The batched GEMM path must be bit-identical to the per-row fallback at
+    /// an expert-shaped size (rows not covered by the unit tile test: full
+    /// quads + token tails through dot_q8).
+    #[test]
+    fn matvec_batched_gemm_matches_per_row_fallback() {
+        let cols = 3072usize;
+        let rows = 576usize;
+        let nt = 5usize;
+        let mut s = 0x1234_5678u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let raw: Vec<u8> = (0..rows * cols * 34 / 32).map(|_| next() as u8).collect();
+        let xs: Vec<Vec<f32>> = (0..nt)
+            .map(|t| {
+                (0..cols)
+                    .map(|j| (((j * 7 + t * 13) % 251) as f32 / 251.0 - 0.5))
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[f32]> = xs.iter().map(|x| x.as_slice()).collect();
+        let mk = || TensorInfo {
+            name: "kv_a".into(),
+            offset: 0,
+            ty: GgmlType::Q8_0,
+            dims: vec![cols as u64, rows as u64],
+            nbytes: raw.len(),
+        };
+        let with = Model::matvec_batched(&mk(), &raw, &refs);
+        // SAFETY: only this test touches HY4_NO_PREFILL_TILE.
+        unsafe { std::env::set_var("HY4_NO_PREFILL_TILE", "1") };
+        let without = Model::matvec_batched(&mk(), &raw, &refs);
+        // SAFETY: see above.
+        unsafe { std::env::remove_var("HY4_NO_PREFILL_TILE") };
+        let mut bad = 0usize;
+        for t in 0..nt {
+            for r in 0..rows {
+                if with[t][r].to_bits() != without[t][r].to_bits() {
+                    bad += 1;
+                }
+            }
+        }
+        assert_eq!(bad, 0, "gemm tiles diverge from per-row dots");
+    }
+
     #[test]
     fn matvec_many_is_bit_identical_to_separate_dispatches() {
         let x: Vec<f32> = (0..32).map(|i| (i as f32 - 8.0) * 0.125).collect();
