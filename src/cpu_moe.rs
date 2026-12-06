@@ -1539,6 +1539,15 @@ mod neon {
     /// `scale = f16(weight d) * f16(activation d)`. The integer dot is exact, so only
     /// this accumulation order matters for bit-exactness.
     /// `None` means DotProd is absent and the caller falls back to `dot_scalar`.
+    ///
+    /// This is also the batched kernel: llama.cpp's repacked 4x8 GEMM (`ggml_gemm_
+    /// q8_0_4x8_q8_0`, used for >= 4 activation rows of a 2-D repacked weight)
+    /// produces bit-identical outputs -- same integer dots, one fused multiply-add
+    /// per block, same scales (verified 32/32 via the `gemm_q8` harness), and the
+    /// 4x8 interleaved activation quantizer rounds identically to the plain one.
+    /// The batched prefill therefore calls this per (weight row, activation row).
+    /// (3-D weights are different: batched they go through tinyBLAS, see
+    /// `dot_q8_0_q8_tinyblas` below.)
     pub fn dot_q8_0_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
         if !dotprod_available() {
             return None;
