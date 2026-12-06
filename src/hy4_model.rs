@@ -657,59 +657,85 @@ fn kv_cell(v: &[f32]) -> Vec<f32> {
 
 /// Reduction order of ggml's NEON `ggml_vec_dot_f32`: four `float32x4`
 /// accumulators over 16-element blocks with fused multiply-add, a pairwise
-/// lane reduction, then a scalar tail.
+/// lane reduction, then a scalar tail. On aarch64 the four accumulators are
+/// real `float32x4` `vfmaq` lanes -- per element a fused multiply-add into the
+/// same lane, which is exactly what the scalar pattern spells out -- so the
+/// two forms are bit-identical.
 fn dot_f32_ggml_n(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     let n = a.len();
     let np = n & !15;
-    let mut acc = [[0.0f32; 4]; 4];
-    for i in (0..np).step_by(16) {
-        for j in 0..4 {
-            for l in 0..4 {
-                let k = i + 4 * j + l;
-                acc[j][l] = a[k].mul_add(b[k], acc[j][l]);
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64; the lane mapping below matches
+        // the scalar pattern element for element.
+        unsafe {
+            use core::arch::aarch64::*;
+            let mut acc = [vdupq_n_f32(0.0f32); 4];
+            let mut i = 0usize;
+            while i < np {
+                for j in 0..4 {
+                    let o = i + 4 * j;
+                    let va = vld1q_f32(a.as_ptr().add(o));
+                    let vb = vld1q_f32(b.as_ptr().add(o));
+                    acc[j] = vfmaq_f32(acc[j], va, vb);
+                }
+                i += 16;
+            }
+            for j in 0..2 {
+                acc[j] = vaddq_f32(acc[j], acc[j + 2]);
+            }
+            acc[0] = vaddq_f32(acc[0], acc[1]);
+            // vaddvq_f32: pairwise within the vector, i.e. (v0+v1) + (v2+v3).
+            let mut sum = vaddvq_f32(acc[0]);
+            for k in np..n {
+                sum += a[k] * b[k];
+            }
+            sum
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut acc = [[0.0f32; 4]; 4];
+        for i in (0..np).step_by(16) {
+            for j in 0..4 {
+                for l in 0..4 {
+                    let k = i + 4 * j + l;
+                    acc[j][l] = a[k].mul_add(b[k], acc[j][l]);
+                }
             }
         }
-    }
-    for j in 0..2 {
-        for l in 0..4 {
-            acc[j][l] += acc[j + 2][l];
+        for j in 0..2 {
+            for l in 0..4 {
+                acc[j][l] += acc[j + 2][l];
+            }
         }
+        for l in 0..4 {
+            acc[0][l] += acc[1][l];
+        }
+        // vaddvq_f32: pairwise within the vector, i.e. (v0+v1) + (v2+v3).
+        let mut sum = (acc[0][0] + acc[0][1]) + (acc[0][2] + acc[0][3]);
+        for k in np..n {
+            sum += a[k] * b[k];
+        }
+        sum
     }
-    for l in 0..4 {
-        acc[0][l] += acc[1][l];
-    }
-    // vaddvq_f32: pairwise within the vector, i.e. (v0+v1) + (v2+v3).
-    let mut sum = (acc[0][0] + acc[0][1]) + (acc[0][2] + acc[0][3]);
-    for k in np..n {
-        sum += a[k] * b[k];
-    }
-    sum
 }
 
-/// ggml `ggml_vec_dot_f16_f32` on NEON for two logical vectors handed over as
-/// pairs of slices: the f16 side is widened to f32 and the dot is evaluated in
-/// 64-element chunks, each reduced to one f32 and summed in a double accumulator.
-fn dot_f16_f32_ggml<'a>(pairs: impl Iterator<Item = (&'a f32, &'a f32)>) -> f32 {
-    let mut pairs = pairs;
-    let (mut a, mut b) = ([0.0f32; 64], [0.0f32; 64]);
+/// ggml `ggml_vec_dot_f16_f32` over two contiguous vectors: the same
+/// 64-element chunking with a double accumulator as the pair-iterator form
+/// (the cache cells are already f16-rounded at write time, so reading them as
+/// f32 is value-identical to widening from f16).
+fn dot_f16_f32_ggml_slices(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
     let mut sumf = 0.0f64;
-    loop {
-        let mut n = 0usize;
-        for i in 0..64 {
-            match pairs.next() {
-                Some((&x, &y)) => {
-                    a[i] = x;
-                    b[i] = y;
-                    n += 1;
-                }
-                None => break,
-            }
-        }
-        if n == 0 {
-            break;
-        }
-        sumf += f64::from(dot_f32_ggml_n(&a[..n], &b[..n]));
+    let mut c = 0usize;
+    while c + 64 <= a.len() {
+        sumf += f64::from(dot_f32_ggml_n(&a[c..c + 64], &b[c..c + 64]));
+        c += 64;
+    }
+    if c < a.len() {
+        sumf += f64::from(dot_f32_ggml_n(&a[c..], &b[c..]));
     }
     sumf as f32
 }
@@ -740,30 +766,83 @@ fn flash_attention<'a>(
             let mold = m;
             m = s;
             ms = expf(mold - m);
-            for v in &mut vkq {
-                *v *= ms;
-            }
+            flash_rescale(&mut vkq, ms);
         } else {
             vs = expf(s - m);
         }
-        for (v, &kv) in vkq.iter_mut().zip(value) {
-            *v = kv.mul_add(vs, *v);
-        }
+        flash_accum(&mut vkq, value, vs);
         total = total.mul_add(ms, vs);
     }
     let mut ms = 1.0f32;
     let mut vs = 1.0f32;
     if sink > m {
         ms = expf(m - sink);
-        for v in &mut vkq {
-            *v *= ms;
-        }
+        flash_rescale(&mut vkq, ms);
     } else {
         vs = expf(sink - m);
     }
     total = total * ms + vs;
     let inv = 1.0f32 / total;
     vkq.iter().map(|v| v * inv).collect()
+}
+
+/// `*v *= ms` over the accumulator. On aarch64 a `vmulq` lane pattern --
+/// a plain multiply per element, bit-identical to the scalar spelling.
+fn flash_rescale(vkq: &mut [f32], ms: f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe {
+            use core::arch::aarch64::*;
+            let vms = vdupq_n_f32(ms);
+            let mut i = 0usize;
+            while i + 4 <= vkq.len() {
+                let v = vld1q_f32(vkq.as_ptr().add(i));
+                vst1q_f32(vkq.as_mut_ptr().add(i), vmulq_f32(v, vms));
+                i += 4;
+            }
+            for v in &mut vkq[i..] {
+                *v *= ms;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for v in vkq.iter_mut() {
+            *v *= ms;
+        }
+    }
+}
+
+/// `*v = kv.mul_add(vs, *v)` over the accumulator. On aarch64 a `vfmaq` lane
+/// pattern -- per element a fused multiply-add, bit-identical to the scalar
+/// spelling.
+fn flash_accum(vkq: &mut [f32], value: &[f32], vs: f32) {
+    debug_assert_eq!(vkq.len(), value.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe {
+            use core::arch::aarch64::*;
+            let vvs = vdupq_n_f32(vs);
+            let mut i = 0usize;
+            while i + 4 <= vkq.len() {
+                let v = vld1q_f32(vkq.as_ptr().add(i));
+                let kv = vld1q_f32(value.as_ptr().add(i));
+                vst1q_f32(vkq.as_mut_ptr().add(i), vfmaq_f32(v, kv, vvs));
+                i += 4;
+            }
+            for (v, &kv) in vkq[i..].iter_mut().zip(&value[i..]) {
+                *v = kv.mul_add(vs, *v);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (v, &kv) in vkq.iter_mut().zip(value) {
+            *v = kv.mul_add(vs, *v);
+        }
+    }
 }
 fn mv(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
     let (t, raw) = tensor(g, name)?;
@@ -1425,9 +1504,6 @@ impl<'a> Model<'a> {
         let g = self.g;
         let cfg = &self.cfg;
         let heads = cfg.head_counts[il];
-        let qdim = cfg.key_len_mla;
-        let qnope_dim = qdim - cfg.qk_rope_dim;
-        let kr = cfg.kv_lora_rank;
         let selected_keys: Option<Vec<Vec<f32>>> = if std::env::var_os("HY4_USE_INDEXER").is_some()
             && cfg.indexer_types.get(il).copied().unwrap_or(false)
         {
@@ -1447,31 +1523,34 @@ impl<'a> Model<'a> {
         let keys: &[Vec<f32>] = selected_keys.as_deref().unwrap_or(&st.kv[il]);
         let sinks = f32_vec(g, &format!("{b}attn_sinks.weight"))?;
         let scale = 1.0 / (cfg.key_len_mla as f32).sqrt();
-        let mut attn = vec![0.0f32; heads * cfg.value_len];
-        for h in 0..heads {
+        // Heads are independent: score dot, flash accumulation and sink per
+        // head, in parallel. The per-head math is unchanged.
+        let qabs = &w.qabsorbed;
+        let qb = &w.qb;
+        let per_head = |h: usize| -> Vec<f32> {
+            let kr = cfg.kv_lora_rank;
+            let qdim = cfg.key_len_mla;
+            let qnope_dim = qdim - cfg.qk_rope_dim;
             // kq = mul_mat(k_f16, q_f32) over one 576-wide row: the cell is
             // [kv_cmpr | rope], the query [q_nope @ w_k_b | q_pe].
             let mut qv = Vec::with_capacity(qdim);
-            qv.extend_from_slice(&w.qabsorbed[h * kr..(h + 1) * kr]);
-            qv.extend_from_slice(&w.qb[h * qdim + qnope_dim..h * qdim + qdim]);
+            qv.extend_from_slice(&qabs[h * kr..(h + 1) * kr]);
+            qv.extend_from_slice(&qb[h * qdim + qnope_dim..h * qdim + qdim]);
             let scores: Vec<f32> = keys
                 .iter()
-                .map(|key| {
-                    dot_f16_f32_ggml(
-                        key[..kr]
-                            .iter()
-                            .zip(&qv[..kr])
-                            .chain(key[kr..].iter().zip(&qv[kr..])),
-                    ) * scale
-                })
+                .map(|key| dot_f16_f32_ggml_slices(key, &qv) * scale)
                 .collect();
             if dump_layer(il) && h == 0 {
                 dump("scores_h0", &scores);
             }
             let vdim = cfg.value_len;
-            let out = flash_attention(&scores, keys.iter().map(|k| &k[..vdim]), vdim, sinks[h]);
-            attn[h * vdim..(h + 1) * vdim].copy_from_slice(&out);
-        }
+            flash_attention(&scores, keys.iter().map(|k| &k[..vdim]), vdim, sinks[h])
+        };
+        let per_head = &per_head;
+        let attn: Vec<f32> = (0..heads)
+            .into_par_iter()
+            .flat_map_iter(per_head)
+            .collect::<Vec<f32>>();
         w.attn = attn;
         Ok(())
     }
@@ -1911,7 +1990,7 @@ mod tests {
             .collect();
         let scores: Vec<f32> = cells
             .iter()
-            .map(|cell| dot_f16_f32_ggml(cell.iter().zip(&q)) * 0.0625)
+            .map(|cell| dot_f16_f32_ggml_slices(cell, &q) * 0.0625)
             .collect();
         (scores, cells, sink)
     }
