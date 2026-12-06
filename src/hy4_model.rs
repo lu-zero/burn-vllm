@@ -70,6 +70,13 @@ fn mv_many_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("HY4_NO_MV_MANY").is_none())
 }
 
+/// The oracle's nrc=2 MMLA tile for even-count Q8_0 matmuls in the batched
+/// prefill. `HY4_NO_PREFILL_TILE` forces the per-row order for A/B checks.
+fn tile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("HY4_NO_PREFILL_TILE").is_none())
+}
+
 /// Batched prompt prefill. Off by default: `forward` is used verbatim. With
 /// `HY4_PREFILL_BATCH=1`, main.rs feeds prompt tokens through `forward_prompt_batch`,
 /// which batches the two dominant serial head projections (q_nope @ wk_b and the MLA
@@ -107,6 +114,63 @@ impl State {
             prev_token: 0,
             tokens: Vec::new(),
             lid: vec![Vec::new(); cfg.n_layers - cfg.nextn_layers],
+        }
+    }
+}
+
+/// Coarse decode phase timing (`HY4_PHASE_TIME=1`): aggregates wall time per
+/// phase across `forward_one` calls and prints running per-token averages
+/// every 32 calls. Zero cost when the env var is unset.
+mod phase_time {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    const NAMES: [&str; 6] = ["pre", "absorb_k", "scores", "decompress_v", "post", "head"];
+    static NANOS: [AtomicU64; 6] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+    fn enabled() -> bool {
+        *ON.get_or_init(|| std::env::var_os("HY4_PHASE_TIME").is_some())
+    }
+
+    /// Runs `f` and, when timing is on, adds its wall time to phase `p`.
+    pub fn time<R>(p: usize, f: impl FnOnce() -> R) -> R {
+        if !enabled() {
+            return f();
+        }
+        let t = Instant::now();
+        let r = f();
+        NANOS[p].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        r
+    }
+
+    /// Bumps the call counter and prints running per-token averages every 32 calls.
+    pub fn tick() {
+        if !enabled() {
+            return;
+        }
+        let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 32 == 0 {
+            let parts: Vec<String> = NAMES
+                .iter()
+                .zip(NANOS.iter())
+                .map(|(name, c)| {
+                    format!(
+                        "{}={:.1}ms",
+                        name,
+                        c.load(Ordering::Relaxed) as f64 / n as f64 / 1e6
+                    )
+                })
+                .collect();
+            eprintln!("hy4 phases over {n} tokens: {}", parts.join(" "));
         }
     }
 }
@@ -177,35 +241,42 @@ fn tensor<'a>(g: &'a Gguf, name: &str) -> Result<(&'a TensorInfo, &'a [u8])> {
 /// Q8_0 rows go through `dot_q8` with per-32 quantized activations, so the dequantized
 /// scratch row disappears and the optimized backends can fuse the dot. Every other
 /// format keeps the exact dequantize-then-f32-dot path.
+/// Items per Rayon task. The per-row dots are small enough that one task per
+/// row costs more in Rayon bookkeeping than in the dot itself, so each task
+/// gets a contiguous span (~4 tasks per thread left for load balancing).
+fn rayon_chunk_size(items: usize) -> usize {
+    let threads = rayon::current_num_threads().max(1);
+    (items / (threads * 4)).clamp(64, 16_384).max(1)
+}
+
 fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
     ensure_dims(t, x.len());
     let cols = t.dims[0] as usize;
     let rows = t.dims[1] as usize;
     let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
-    if t.ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0 {
-        let qx = QuantX::from_f32(x);
-        (0..rows)
-            .into_par_iter()
-            .map(|r| dot_q8(t.ty, &raw[r * rb..(r + 1) * rb], &qx, x))
-            .collect()
-    } else {
-        (0..rows)
-            .into_par_iter()
-            .map_init(
-                || vec![0.0f32; cols],
-                |scratch, r| {
-                    let row = &raw[r * rb..(r + 1) * rb];
-                    if t.ty == GgmlType::F32 {
-                        return crate::cpu_moe::dot_scalar(t.ty, row, x);
-                    }
+    let qx = (t.ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0)
+        .then(|| QuantX::from_f32(x));
+    let mut out = vec![0.0f32; rows];
+    let chunk = rayon_chunk_size(rows);
+    out.par_chunks_mut(chunk).enumerate().for_each_init(
+        || vec![0.0f32; cols],
+        |scratch, (ci, dst)| {
+            for (k, o) in dst.iter_mut().enumerate() {
+                let r = ci * chunk + k;
+                let row = &raw[r * rb..(r + 1) * rb];
+                *o = if let Some(qx) = &qx {
+                    dot_q8(t.ty, row, qx, x)
+                } else if t.ty == GgmlType::F32 {
+                    crate::cpu_moe::dot_scalar(t.ty, row, x)
+                } else {
                     dequant(t.ty, row, scratch).expect("hy4: row length");
                     scratch.iter().zip(x).map(|(a, b)| a * b).sum()
-                },
-            )
-            .collect()
-    }
+                };
+            }
+        },
+    );
+    out
 }
-
 /// Per-tensor plan for `matvec_many`: row geometry plus the optional Q8_0 activation
 /// quantization. Reproduces `matvec`'s per-row math exactly.
 struct MatvecPlan {
@@ -247,23 +318,27 @@ fn matvec_many(weights: &[(&TensorInfo, &[u8])], xs: &[&[f32]]) -> Vec<Vec<f32>>
     // Write into a preallocated flat output instead of collecting: one Rayon dispatch,
     // one output allocation, no per-row intermediate Vec.
     let mut values = vec![0.0f32; total];
-    values.par_iter_mut().enumerate().for_each_init(
+    let chunk = rayon_chunk_size(total);
+    values.par_chunks_mut(chunk).enumerate().for_each_init(
         || vec![0.0f32; scratch_cols],
-        |scratch, (idx, dst)| {
-            let ti = starts.partition_point(|&s| s <= idx) - 1;
-            let r = idx - starts[ti];
-            let plan = &plans[ti];
-            let (t, raw) = weights[ti];
-            let row = &raw[r * plan.rb..(r + 1) * plan.rb];
-            let x = xs[ti];
-            *dst = match &plan.qx {
-                Some(qx) => dot_q8(t.ty, row, qx, x),
-                None => {
-                    let scratch = &mut scratch[..plan.cols];
-                    dequant(t.ty, row, scratch).expect("hy4: row length");
-                    scratch.iter().zip(x).map(|(a, b)| a * b).sum()
-                }
-            };
+        |scratch, (ci, slice)| {
+            for (k, dst) in slice.iter_mut().enumerate() {
+                let idx = ci * chunk + k;
+                let ti = starts.partition_point(|&s| s <= idx) - 1;
+                let r = idx - starts[ti];
+                let plan = &plans[ti];
+                let (t, raw) = weights[ti];
+                let row = &raw[r * plan.rb..(r + 1) * plan.rb];
+                let x = xs[ti];
+                *dst = match &plan.qx {
+                    Some(qx) => dot_q8(t.ty, row, qx, x),
+                    None => {
+                        let scratch = &mut scratch[..plan.cols];
+                        dequant(t.ty, row, scratch).expect("hy4: row length");
+                        scratch.iter().zip(x).map(|(a, b)| a * b).sum()
+                    }
+                };
+            }
         },
     );
     (0..weights.len())
@@ -301,25 +376,29 @@ fn experts_matvec(t: &TensorInfo, raw: &[u8], experts: &[usize], xs: &[Vec<f32>]
     } else {
         Vec::new()
     };
-    let values: Vec<f32> = (0..experts.len() * rows)
-        .into_par_iter()
-        .map_init(
-            || vec![0.0f32; cols],
-            |scratch, idx| {
+    let items = experts.len() * rows;
+    let mut values = vec![0.0f32; items];
+    let chunk = rayon_chunk_size(items);
+    values.par_chunks_mut(chunk).enumerate().for_each_init(
+        || vec![0.0f32; cols],
+        |scratch, (ci, slice)| {
+            for (k, dst) in slice.iter_mut().enumerate() {
+                let idx = ci * chunk + k;
                 let ei = idx / rows;
                 let r = idx % rows;
                 let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
                 let row = &base[r * rb..(r + 1) * rb];
                 if kquant {
                     if let Some(v) = kquant_row(t.ty, row, &q8s[ei]) {
-                        return v;
+                        *dst = v;
+                        continue;
                     }
                 }
                 dequant(t.ty, row, scratch).expect("hy4: row length");
-                scratch.iter().zip(&xs[ei]).map(|(a, b)| a * b).sum()
-            },
-        )
-        .collect();
+                *dst = scratch.iter().zip(&xs[ei]).map(|(a, b)| a * b).sum();
+            }
+        },
+    );
     (0..experts.len())
         .map(|ei| values[ei * rows..(ei + 1) * rows].to_vec())
         .collect()
@@ -351,31 +430,36 @@ fn experts_matvec_pair(
         && matches!(tb.ty, GgmlType::Q4K | GgmlType::Q6K))
     .then(|| crate::q8k::quantize_q8_k_blocks(x).expect("hy4: 256-aligned activation"));
     let mut values = vec![0.0f32; split + experts.len() * rows_b];
-    values.par_iter_mut().enumerate().for_each_init(
+    let items = values.len();
+    let chunk = rayon_chunk_size(items);
+    values.par_chunks_mut(chunk).enumerate().for_each_init(
         || vec![0.0f32; cols],
-        |scratch, (idx, dst)| {
-            let (first, local) = if idx < split {
-                (true, idx)
-            } else {
-                (false, idx - split)
-            };
-            let (t, raw, row_bytes, rows, per) = if first {
-                (ta, ra, ra_bytes, rows_a, per_a)
-            } else {
-                (tb, rb, rb_bytes, rows_b, per_b)
-            };
-            let ei = local / rows;
-            let r = local % rows;
-            let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
-            let row = &base[r * row_bytes..(r + 1) * row_bytes];
-            if let Some(q8s) = &q8s {
-                if let Some(v) = kquant_row(t.ty, row, q8s) {
-                    *dst = v;
-                    return;
+        |scratch, (ci, slice)| {
+            for (k, dst) in slice.iter_mut().enumerate() {
+                let idx = ci * chunk + k;
+                let (first, local) = if idx < split {
+                    (true, idx)
+                } else {
+                    (false, idx - split)
+                };
+                let (t, raw, row_bytes, rows, per) = if first {
+                    (ta, ra, ra_bytes, rows_a, per_a)
+                } else {
+                    (tb, rb, rb_bytes, rows_b, per_b)
+                };
+                let ei = local / rows;
+                let r = local % rows;
+                let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
+                let row = &base[r * row_bytes..(r + 1) * row_bytes];
+                if let Some(q8s) = &q8s {
+                    if let Some(v) = kquant_row(t.ty, row, q8s) {
+                        *dst = v;
+                        continue;
+                    }
                 }
+                dequant(t.ty, row, scratch).expect("hy4: row length");
+                *dst = scratch.iter().zip(x).map(|(a, b)| a * b).sum();
             }
-            dequant(t.ty, row, scratch).expect("hy4: row length");
-            *dst = scratch.iter().zip(x).map(|(a, b)| a * b).sum();
         },
     );
     let a = (0..experts.len())
@@ -444,21 +528,35 @@ fn heads_matvec_many(
         })
         .collect();
     let mut flat = vec![0.0f32; inputs.len() * heads * rows];
-    flat.par_iter_mut().enumerate().for_each_init(
+    let items = flat.len();
+    let chunk = rayon_chunk_size(items);
+    flat.par_chunks_mut(chunk).enumerate().for_each_init(
         || vec![0.0f32; cols],
-        |scratch, (idx, dst)| {
-            let r = idx % rows;
-            let h = (idx / rows) % heads;
-            let ti = idx / (heads * rows);
-            let base = &raw[h * per..(h + 1) * per];
-            let xh = &inputs[ti][h * cols..(h + 1) * cols];
-            let row = &base[r * rb..(r + 1) * rb];
-            *dst = if t.ty == GgmlType::Q8_0 && q8dot_enabled() {
-                crate::cpu_moe::dot_q8_3d(t.ty, row, &qxs[ti * heads + h], xh)
-            } else {
-                dequant(t.ty, row, scratch).expect("hy4: row length");
-                scratch.iter().zip(xh).map(|(a, b)| a * b).sum()
-            };
+        |scratch, (ci, slice)| {
+            for (k, dst) in slice.iter_mut().enumerate() {
+                let idx = ci * chunk + k;
+                let r = idx % rows;
+                let h = (idx / rows) % heads;
+                let ti = idx / (heads * rows);
+                let base = &raw[h * per..(h + 1) * per];
+                let xh = &inputs[ti][h * cols..(h + 1) * cols];
+                let row = &base[r * rb..(r + 1) * rb];
+                *dst = if t.ty == GgmlType::Q8_0 && q8dot_enabled() {
+                    if inputs.len() % 2 == 0 && inputs.len() >= 2 && tile_enabled() {
+                        // The oracle's mul_mat runs its nrc=2 MMLA tile whenever
+                        // the row counts are even -- for these per-head
+                        // projections that is every batched prefill.
+                        crate::cpu_moe::q8_0_tile_dot(row, &qxs[ti * heads + h])
+                    } else {
+                        // Odd row counts take the oracle's nrc=1 path: the
+                        // per-row plain dot, identical to single-token decode.
+                        crate::cpu_moe::dot_q8_3d(t.ty, row, &qxs[ti * heads + h], xh)
+                    }
+                } else {
+                    dequant(t.ty, row, scratch).expect("hy4: row length");
+                    scratch.iter().zip(xh).map(|(a, b)| a * b).sum()
+                };
+            }
         },
     );
     for (ti, o) in out.iter_mut().enumerate() {
@@ -584,59 +682,85 @@ fn kv_cell(v: &[f32]) -> Vec<f32> {
 
 /// Reduction order of ggml's NEON `ggml_vec_dot_f32`: four `float32x4`
 /// accumulators over 16-element blocks with fused multiply-add, a pairwise
-/// lane reduction, then a scalar tail.
+/// lane reduction, then a scalar tail. On aarch64 the four accumulators are
+/// real `float32x4` `vfmaq` lanes -- per element a fused multiply-add into the
+/// same lane, which is exactly what the scalar pattern spells out -- so the
+/// two forms are bit-identical.
 fn dot_f32_ggml_n(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     let n = a.len();
     let np = n & !15;
-    let mut acc = [[0.0f32; 4]; 4];
-    for i in (0..np).step_by(16) {
-        for j in 0..4 {
-            for l in 0..4 {
-                let k = i + 4 * j + l;
-                acc[j][l] = a[k].mul_add(b[k], acc[j][l]);
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64; the lane mapping below matches
+        // the scalar pattern element for element.
+        unsafe {
+            use core::arch::aarch64::*;
+            let mut acc = [vdupq_n_f32(0.0f32); 4];
+            let mut i = 0usize;
+            while i < np {
+                for j in 0..4 {
+                    let o = i + 4 * j;
+                    let va = vld1q_f32(a.as_ptr().add(o));
+                    let vb = vld1q_f32(b.as_ptr().add(o));
+                    acc[j] = vfmaq_f32(acc[j], va, vb);
+                }
+                i += 16;
+            }
+            for j in 0..2 {
+                acc[j] = vaddq_f32(acc[j], acc[j + 2]);
+            }
+            acc[0] = vaddq_f32(acc[0], acc[1]);
+            // vaddvq_f32: pairwise within the vector, i.e. (v0+v1) + (v2+v3).
+            let mut sum = vaddvq_f32(acc[0]);
+            for k in np..n {
+                sum += a[k] * b[k];
+            }
+            sum
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut acc = [[0.0f32; 4]; 4];
+        for i in (0..np).step_by(16) {
+            for j in 0..4 {
+                for l in 0..4 {
+                    let k = i + 4 * j + l;
+                    acc[j][l] = a[k].mul_add(b[k], acc[j][l]);
+                }
             }
         }
-    }
-    for j in 0..2 {
-        for l in 0..4 {
-            acc[j][l] += acc[j + 2][l];
+        for j in 0..2 {
+            for l in 0..4 {
+                acc[j][l] += acc[j + 2][l];
+            }
         }
+        for l in 0..4 {
+            acc[0][l] += acc[1][l];
+        }
+        // vaddvq_f32: pairwise within the vector, i.e. (v0+v1) + (v2+v3).
+        let mut sum = (acc[0][0] + acc[0][1]) + (acc[0][2] + acc[0][3]);
+        for k in np..n {
+            sum += a[k] * b[k];
+        }
+        sum
     }
-    for l in 0..4 {
-        acc[0][l] += acc[1][l];
-    }
-    // vaddvq_f32: pairwise within the vector, i.e. (v0+v1) + (v2+v3).
-    let mut sum = (acc[0][0] + acc[0][1]) + (acc[0][2] + acc[0][3]);
-    for k in np..n {
-        sum += a[k] * b[k];
-    }
-    sum
 }
 
-/// ggml `ggml_vec_dot_f16_f32` on NEON for two logical vectors handed over as
-/// pairs of slices: the f16 side is widened to f32 and the dot is evaluated in
-/// 64-element chunks, each reduced to one f32 and summed in a double accumulator.
-fn dot_f16_f32_ggml<'a>(pairs: impl Iterator<Item = (&'a f32, &'a f32)>) -> f32 {
-    let mut pairs = pairs;
-    let (mut a, mut b) = ([0.0f32; 64], [0.0f32; 64]);
+/// ggml `ggml_vec_dot_f16_f32` over two contiguous vectors: the same
+/// 64-element chunking with a double accumulator as the pair-iterator form
+/// (the cache cells are already f16-rounded at write time, so reading them as
+/// f32 is value-identical to widening from f16).
+fn dot_f16_f32_ggml_slices(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
     let mut sumf = 0.0f64;
-    loop {
-        let mut n = 0usize;
-        for i in 0..64 {
-            match pairs.next() {
-                Some((&x, &y)) => {
-                    a[i] = x;
-                    b[i] = y;
-                    n += 1;
-                }
-                None => break,
-            }
-        }
-        if n == 0 {
-            break;
-        }
-        sumf += f64::from(dot_f32_ggml_n(&a[..n], &b[..n]));
+    let mut c = 0usize;
+    while c + 64 <= a.len() {
+        sumf += f64::from(dot_f32_ggml_n(&a[c..c + 64], &b[c..c + 64]));
+        c += 64;
+    }
+    if c < a.len() {
+        sumf += f64::from(dot_f32_ggml_n(&a[c..], &b[c..]));
     }
     sumf as f32
 }
@@ -667,30 +791,83 @@ fn flash_attention<'a>(
             let mold = m;
             m = s;
             ms = expf(mold - m);
-            for v in &mut vkq {
-                *v *= ms;
-            }
+            flash_rescale(&mut vkq, ms);
         } else {
             vs = expf(s - m);
         }
-        for (v, &kv) in vkq.iter_mut().zip(value) {
-            *v = kv.mul_add(vs, *v);
-        }
+        flash_accum(&mut vkq, value, vs);
         total = total.mul_add(ms, vs);
     }
     let mut ms = 1.0f32;
     let mut vs = 1.0f32;
     if sink > m {
         ms = expf(m - sink);
-        for v in &mut vkq {
-            *v *= ms;
-        }
+        flash_rescale(&mut vkq, ms);
     } else {
         vs = expf(sink - m);
     }
     total = total * ms + vs;
     let inv = 1.0f32 / total;
     vkq.iter().map(|v| v * inv).collect()
+}
+
+/// `*v *= ms` over the accumulator. On aarch64 a `vmulq` lane pattern --
+/// a plain multiply per element, bit-identical to the scalar spelling.
+fn flash_rescale(vkq: &mut [f32], ms: f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe {
+            use core::arch::aarch64::*;
+            let vms = vdupq_n_f32(ms);
+            let mut i = 0usize;
+            while i + 4 <= vkq.len() {
+                let v = vld1q_f32(vkq.as_ptr().add(i));
+                vst1q_f32(vkq.as_mut_ptr().add(i), vmulq_f32(v, vms));
+                i += 4;
+            }
+            for v in &mut vkq[i..] {
+                *v *= ms;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for v in vkq.iter_mut() {
+            *v *= ms;
+        }
+    }
+}
+
+/// `*v = kv.mul_add(vs, *v)` over the accumulator. On aarch64 a `vfmaq` lane
+/// pattern -- per element a fused multiply-add, bit-identical to the scalar
+/// spelling.
+fn flash_accum(vkq: &mut [f32], value: &[f32], vs: f32) {
+    debug_assert_eq!(vkq.len(), value.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe {
+            use core::arch::aarch64::*;
+            let vvs = vdupq_n_f32(vs);
+            let mut i = 0usize;
+            while i + 4 <= vkq.len() {
+                let v = vld1q_f32(vkq.as_ptr().add(i));
+                let kv = vld1q_f32(value.as_ptr().add(i));
+                vst1q_f32(vkq.as_mut_ptr().add(i), vfmaq_f32(v, kv, vvs));
+                i += 4;
+            }
+            for (v, &kv) in vkq[i..].iter_mut().zip(&value[i..]) {
+                *v = kv.mul_add(vs, *v);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (v, &kv) in vkq.iter_mut().zip(value) {
+            *v = kv.mul_add(vs, *v);
+        }
+    }
 }
 fn mv(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
     let (t, raw) = tensor(g, name)?;
@@ -793,6 +970,23 @@ fn hc_ffn(g: &Gguf, b: &str, streams: &[f32], cfg: &Config) -> Result<(Vec<f32>,
     ))
 }
 
+/// `dense_ffn` for a whole prefill chunk: the three dense matmuls run batched
+/// (rows x tokens, same per-row dots), swiglu stays per token.
+fn dense_ffn_many(g: &Gguf, b: &str, xs: &[&[f32]]) -> Result<Vec<Vec<f32>>> {
+    let (ut, uraw) = tensor(g, &format!("{b}ffn_up.weight"))?;
+    let ups = Model::matvec_batched(ut, uraw, xs);
+    let (gt, graw) = tensor(g, &format!("{b}ffn_gate.weight"))?;
+    let gates = Model::matvec_batched(gt, graw, xs);
+    let acts: Vec<Vec<f32>> = gates
+        .into_iter()
+        .zip(ups)
+        .map(|(gate, up)| swiglu_split(&gate, &up))
+        .collect();
+    let refs: Vec<&[f32]> = acts.iter().map(|v| v.as_slice()).collect();
+    let (dt, draw) = tensor(g, &format!("{b}ffn_down.weight"))?;
+    Ok(Model::matvec_batched(dt, draw, &refs))
+}
+
 fn dense_ffn(g: &Gguf, b: &str, x: &[f32]) -> Result<Vec<f32>> {
     let (up, gate) = if mv_many_enabled() {
         let (ut, uraw) = tensor(g, &format!("{b}ffn_up.weight"))?;
@@ -847,6 +1041,22 @@ fn normalize_expert_weights(raw: &[f32], min_sum: f32, scale: f32) -> Vec<f32> {
 }
 fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<f32>> {
     let logits = mv(g, &format!("{b}ffn_gate_inp.weight"), x)?;
+    let routed = mv(g, &format!("{b}ffn_routed_down.weight"), x)?;
+    moe_ffn_from(g, b, x, &logits, &routed, cfg, il)
+}
+
+/// As `moe_ffn`, with the router logits and routed-down projection supplied:
+/// a prefill chunk computes both as batched matvecs (same per-row dots,
+/// weight rows streamed once for the chunk).
+fn moe_ffn_from(
+    g: &Gguf,
+    b: &str,
+    x: &[f32],
+    logits: &[f32],
+    routed: &[f32],
+    cfg: &Config,
+    il: usize,
+) -> Result<Vec<f32>> {
     let bias = f32_vec(g, &format!("{b}exp_probs_b.bias"))?;
     let (ids, raw) = select_experts(&logits, &bias, cfg.n_expert_used);
     let weights = normalize_expert_weights(&raw, 6.103515625e-5, cfg.expert_weights_scale);
@@ -860,9 +1070,8 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
             &ids.iter().map(|&e| e as f32).collect::<Vec<_>>(),
         );
     }
-    let routed = mv(g, &format!("{b}ffn_routed_down.weight"), x)?;
     if dbg {
-        dump("moe_routed", &routed);
+        dump("moe_routed", routed);
     }
     // One dispatch for up+gate across all selected experts (two before batching), then
     // a sequential activation/accumulation pass. Down stays its own dispatch.
@@ -871,7 +1080,7 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
     let (ups, gates) = if mv_many_enabled() {
         experts_matvec_pair(ut, uraw, gt, graw, &ids, &routed)
     } else {
-        let xs = vec![routed.clone(); ids.len()];
+        let xs = vec![routed.to_vec(); ids.len()];
         (
             experts_matvec(ut, uraw, &ids, &xs),
             experts_matvec(gt, graw, &ids, &xs),
@@ -1008,20 +1217,17 @@ impl<'a> Model<'a> {
             // Engram n-gram hash must see them just as the sequential path would.
             let mut seen: Vec<u32> = Vec::with_capacity(chunk.len());
             for (i, &token) in chunk.iter().enumerate() {
-                let mut w = self.token_work(st, token)?;
-                w.pos = st.pos + i; // st.pos is only committed at the end of the chunk
+                let mut w = self.token_work(st, token, st.pos + i)?;
                 w.history.extend_from_slice(&seen);
                 works.push(w);
                 seen.push(token);
             }
             for il in 0..self.cfg.n_layers - self.cfg.nextn_layers {
+                DUMP_LAYER.store(il, Ordering::Relaxed);
                 let b = format!("blk.{il}.");
-                // Phase 1: all per-token pre-attention projections. These depend only on
-                // the token's own embeddings and iHC streams, not on the KV cache.
-                for w in &mut works {
-                    DUMP_POS.store(w.pos, Ordering::Relaxed);
-                    self.layer_pre(w, il, &b, engram.as_ref())?;
-                }
+                // Phase 1: Engram per token; iHC gates and the attention
+                // projections batched across the chunk (same per-row dots).
+                self.layer_pre_many(&mut works, il, &b, engram.as_ref())?;
                 // Phase 2: one Rayon dispatch for q_nope @ wk_b across every token/head.
                 let (kt, kraw) = tensor(self.g, &format!("{b}attn_k_b.weight"))?;
                 let qnope: Vec<Vec<f32>> = works.iter().map(|w| w.qnope.clone()).collect();
@@ -1056,11 +1262,9 @@ impl<'a> Model<'a> {
                         dump("attn_kqv", &w.decompressed);
                     }
                 }
-                // Phase 5: post-attention scatter and the FFN/MoE recurrence.
-                for w in &mut works {
-                    DUMP_POS.store(w.pos, Ordering::Relaxed);
-                    self.layer_post(w, il, &b)?;
-                }
+                // Phase 5: attention gate/output per token; iHC FFN gates,
+                // router and routed-down batched; experts per token.
+                self.layer_post_many(&mut works, il, &b)?;
             }
             // Commit cross-token state only once every layer has seen the whole chunk,
             // so the next chunk's Engram history and RoPE positions stay identical.
@@ -1075,20 +1279,23 @@ impl<'a> Model<'a> {
     }
 
     fn forward_one(&self, st: &mut State, token: u32, need_logits: bool) -> Result<Vec<f32>> {
-        let mut w = self.token_work(st, token)?;
-        let engram = self
-            .shard2
-            .as_ref()
-            .map(|p| crate::hy4_engram::Engram::new(self.g, p, &self.cfg))
-            .transpose()?;
+        let mut w = phase_time::time(0, || self.token_work(st, token, st.pos))?;
+        let engram = phase_time::time(0, || {
+            self.shard2
+                .as_ref()
+                .map(|p| crate::hy4_engram::Engram::new(self.g, p, &self.cfg))
+                .transpose()
+        })?;
         for il in 0..self.cfg.n_layers - self.cfg.nextn_layers {
             DUMP_LAYER.store(il, Ordering::Relaxed);
             let b = format!("blk.{il}.");
-            self.layer_pre(&mut w, il, &b, engram.as_ref())?;
+            phase_time::time(0, || self.layer_pre(&mut w, il, &b, engram.as_ref()))?;
             let (kt, kraw) = tensor(self.g, &format!("{b}attn_k_b.weight"))?;
-            w.qabsorbed = heads_matvec_many(kt, kraw, self.cfg.head_counts[il], &[w.qnope.clone()])
-                .pop()
-                .unwrap();
+            w.qabsorbed = phase_time::time(1, || {
+                heads_matvec_many(kt, kraw, self.cfg.head_counts[il], &[w.qnope.clone()])
+                    .pop()
+                    .unwrap()
+            });
             if dump_layer(il) {
                 dump("qabsorbed", &w.qabsorbed);
             }
@@ -1096,17 +1303,18 @@ impl<'a> Model<'a> {
             if let Some(row) = w.lid_row.take() {
                 st.lid[il].push(row);
             }
-            self.layer_scores(st, &mut w, il, &b)?;
+            phase_time::time(2, || self.layer_scores(st, &mut w, il, &b))?;
             let (vt, vraw) = tensor(self.g, &format!("{b}attn_v_b.weight"))?;
-            w.decompressed =
+            w.decompressed = phase_time::time(3, || {
                 heads_matvec_many(vt, vraw, self.cfg.head_counts[il], &[w.attn.clone()])
                     .pop()
-                    .unwrap();
+                    .unwrap()
+            });
             if dump_layer(il) {
                 dump("attn_values", &w.attn);
                 dump("attn_kqv", &w.decompressed);
             }
-            self.layer_post(&mut w, il, &b)?;
+            phase_time::time(4, || self.layer_post(&mut w, il, &b))?;
             if dump_layer(il) {
                 dump("l_out", &w.streams);
             }
@@ -1120,18 +1328,21 @@ impl<'a> Model<'a> {
         st.pos += 1;
         st.prev_token = token;
         st.tokens.push(token);
+        phase_time::tick();
         if need_logits {
-            self.head(&w)
+            phase_time::time(5, || self.head(&w))
         } else {
             Ok(Vec::new())
         }
     }
 
     /// Embedding + initial iHC streams for one token. Does not touch `st`.
-    fn token_work(&self, st: &State, token: u32) -> Result<TokenWork> {
+    /// `pos` is the token's absolute position: in a prefill chunk that is the
+    /// chunk base plus the offset (st.pos is only committed at the end), and
+    /// token_work tags its dumps with it.
+    fn token_work(&self, st: &State, token: u32, pos: usize) -> Result<TokenWork> {
         let g = self.g;
         let cfg = &self.cfg;
-        let pos = st.pos;
         DUMP_POS.store(pos, Ordering::Relaxed);
         let (te, traw) = tensor(g, "token_embd.weight")?;
         if std::env::var_os("HY4_DEBUG_OFFSETS").is_some() {
@@ -1183,6 +1394,97 @@ impl<'a> Model<'a> {
     /// Attention-side work up to (but excluding) q_nope @ wk_b. Also builds the new
     /// MLA KV cell and, optionally, the indexer LID row; the caller appends them to the
     /// cache before running attention so causality is preserved.
+    /// T matvecs against one weight: per (weight row, token) exactly the dot the
+    /// per-token `matvec` computes, with the weight rows streamed once for the
+    /// whole chunk instead of once per token. Row chunking keeps Rayon
+    /// bookkeeping amortized; outputs are bit-identical to `T` separate calls.
+    fn matvec_batched(t: &TensorInfo, raw: &[u8], xs: &[&[f32]]) -> Vec<Vec<f32>> {
+        ensure_dims(t, xs[0].len());
+        let cols = t.dims[0] as usize;
+        let rows = t.dims[1] as usize;
+        let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
+        let nt = xs.len();
+        let qxs: Vec<Option<QuantX>> = xs
+            .iter()
+            .map(|x| {
+                (t.ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0)
+                    .then(|| QuantX::from_f32(x))
+            })
+            .collect();
+        // Flat [row][token]: a weight row's bytes are read once and reused across
+        // the chunk's tokens.
+        let mut flat = vec![0.0f32; rows * nt];
+        let row_chunk = rayon_chunk_size(rows).max(1);
+        flat.par_chunks_mut(row_chunk * nt)
+            .enumerate()
+            .for_each_init(
+                || vec![0.0f32; cols],
+                |scratch, (ci, slice)| {
+                    for (k, o) in slice.iter_mut().enumerate() {
+                        let r = ci * row_chunk + k / nt;
+                        let ti = k % nt;
+                        let row = &raw[r * rb..(r + 1) * rb];
+                        *o = if let Some(qx) = &qxs[ti] {
+                            dot_q8(t.ty, row, qx, xs[ti])
+                        } else if t.ty == GgmlType::F32 {
+                            crate::cpu_moe::dot_scalar(t.ty, row, xs[ti])
+                        } else {
+                            dequant(t.ty, row, scratch).expect("hy4: row length");
+                            scratch.iter().zip(xs[ti]).map(|(a, b)| a * b).sum()
+                        };
+                    }
+                },
+            );
+        let mut out = vec![vec![0.0f32; rows]; nt];
+        for (r, chunk) in flat.chunks(nt).enumerate() {
+            for (ti, o) in out.iter_mut().enumerate() {
+                o[r] = chunk[ti];
+            }
+        }
+        out
+    }
+
+    /// iHC gates for a whole prefill chunk. The `hc_{attn,ffn}_fn` matmul runs
+    /// batched (rows x tokens, same per-row dots); the gate arithmetic is per
+    /// token.
+    fn hc_gates_many(
+        g: &Gguf,
+        b: &str,
+        streams_all: &[&[f32]],
+        cfg: &Config,
+        ffn: bool,
+    ) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
+        let hc = cfg.hc_count;
+        let (ft, fraw) = tensor(
+            g,
+            &format!("{b}hc_{}_fn.weight", if ffn { "ffn" } else { "attn" }),
+        )?;
+        let normed: Vec<Vec<f32>> = streams_all
+            .iter()
+            .map(|x| {
+                let mut flat = Vec::with_capacity(cfg.hidden * hc);
+                for s in 0..hc {
+                    flat.extend_from_slice(&x[s * cfg.hidden..(s + 1) * cfg.hidden]);
+                }
+                rms_norm(&flat, &vec![1.0; flat.len()], cfg.eps)
+            })
+            .collect();
+        let refs: Vec<&[f32]> = normed.iter().map(|v| v.as_slice()).collect();
+        let mixes_all = Self::matvec_batched(ft, fraw, &refs);
+        let base = f32_vec(
+            g,
+            &format!("{b}hc_{}_base.weight", if ffn { "ffn" } else { "attn" }),
+        )?;
+        let scale = f32_vec(
+            g,
+            &format!("{b}hc_{}_scale.weight", if ffn { "ffn" } else { "attn" }),
+        )?;
+        Ok(mixes_all
+            .into_iter()
+            .map(|m| hc_gates(&m, &base, &scale, hc, cfg.hc_eps, cfg.hc_magnitude))
+            .collect())
+    }
+
     fn layer_pre(
         &self,
         w: &mut TokenWork,
@@ -1190,22 +1492,48 @@ impl<'a> Model<'a> {
         b: &str,
         engram: Option<&crate::hy4_engram::Engram>,
     ) -> Result<()> {
-        let g = self.g;
-        let cfg = &self.cfg;
         if let Some(en) = engram {
-            if en.has_layer(il) {
-                let n_prev = cfg.ple_ngram.saturating_sub(1);
-                let start = w.history.len().saturating_sub(n_prev);
-                let delta = en.delta(il, w.token, &w.history[start..], &w.streams)?;
-                if dump_layer(il) {
-                    dump("engram_delta", &delta);
-                }
-                for (s, &d) in w.streams.iter_mut().zip(&delta) {
-                    *s += d;
-                }
+            self.engram_apply(en, w, il)?;
+        }
+        let (pre, post) = hc_pre(self.g, b, &w.streams, &self.cfg)?;
+        self.layer_pre_gated(w, il, b, pre, post)
+    }
+
+    /// The Engram/PLE recurrence for one token: an all-elementwise adjustment of
+    /// the streams (its only projection is 2-D Q8_0, whose batched and per-row
+    /// orders agree), so the prefill chunk applies it per token.
+    fn engram_apply(
+        &self,
+        en: &crate::hy4_engram::Engram,
+        w: &mut TokenWork,
+        il: usize,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        if en.has_layer(il) {
+            let n_prev = cfg.ple_ngram.saturating_sub(1);
+            let start = w.history.len().saturating_sub(n_prev);
+            let delta = en.delta(il, w.token, &w.history[start..], &w.streams)?;
+            if dump_layer(il) {
+                dump("engram_delta", &delta);
+            }
+            for (s, &d) in w.streams.iter_mut().zip(&delta) {
+                *s += d;
             }
         }
-        let (pre, post) = hc_pre(g, b, &w.streams, cfg)?;
+        Ok(())
+    }
+
+    /// From gated streams through the attention projections.
+    fn layer_pre_gated(
+        &self,
+        w: &mut TokenWork,
+        il: usize,
+        b: &str,
+        pre: Vec<f32>,
+        post: Vec<f32>,
+    ) -> Result<()> {
+        let g = self.g;
+        let cfg = &self.cfg;
         let mut cur = vec![0.0f32; cfg.hidden];
         for s in 0..cfg.hc_count {
             for (c, &v) in cur
@@ -1224,36 +1552,163 @@ impl<'a> Model<'a> {
         self.layer_attn(g, b, w, il)
     }
 
+    /// `layer_pre` for a whole prefill chunk. The Engram recurrence stays per
+    /// token; the iHC gate projection is the one value-changing matmul here, so
+    /// it is computed across the chunk (`hc_gates_many`).
+    fn layer_pre_many(
+        &self,
+        works: &mut [TokenWork],
+        il: usize,
+        b: &str,
+        engram: Option<&crate::hy4_engram::Engram>,
+    ) -> Result<()> {
+        let g = self.g;
+        let cfg = &self.cfg;
+        // 1. Engram recurrence per token (modifies streams).
+        for w in works.iter_mut() {
+            DUMP_POS.store(w.pos, Ordering::Relaxed);
+            if let Some(en) = engram {
+                self.engram_apply(en, w, il)?;
+            }
+        }
+        // 2. iHC gates batched; then per token: the gated reduction and dumps.
+        let streams: Vec<&[f32]> = works.iter().map(|w| w.streams.as_slice()).collect();
+        let gates = Self::hc_gates_many(g, b, &streams, cfg, false)?;
+        for (w, (pre, post)) in works.iter_mut().zip(gates) {
+            DUMP_POS.store(w.pos, Ordering::Relaxed);
+            let mut cur = vec![0.0f32; cfg.hidden];
+            for s in 0..cfg.hc_count {
+                for (c, &v) in cur
+                    .iter_mut()
+                    .zip(&w.streams[s * cfg.hidden..(s + 1) * cfg.hidden])
+                {
+                    *c += v * pre[s];
+                }
+            }
+            if dump_layer(il) {
+                dump("hc_attn_pre", &pre);
+                dump("hc_attn_post_gate", &post);
+            }
+            w.post = post;
+            w.cur = cur;
+        }
+        // 3. Attention norm per token.
+        let an = f32_vec(g, &format!("{b}attn_norm.weight"))?;
+        let normed: Vec<Vec<f32>> = works
+            .iter()
+            .map(|w| {
+                let c = rms_norm(&w.cur, &an, cfg.eps);
+                if dump_layer(il) {
+                    dump("attn_norm", &c);
+                }
+                c
+            })
+            .collect();
+        // 4. q_a + kv_a batched.
+        let (qat, qaraw) = tensor(g, &format!("{b}attn_q_a.weight"))?;
+        let (kvt, kvraw) = tensor(g, &format!("{b}attn_kv_a_mqa.weight"))?;
+        let refs: Vec<&[f32]> = normed.iter().map(|v| v.as_slice()).collect();
+        let qa_all = Self::matvec_batched(qat, qaraw, &refs);
+        let kva_all = Self::matvec_batched(kvt, kvraw, &refs);
+        // 5. q_a norm per token.
+        let mut qrs = Vec::with_capacity(works.len());
+        for qa in &qa_all {
+            qrs.push(self.layer_attn_mid(g, b, il, qa)?);
+        }
+        // 6. q_b batched.
+        let (qbt, qbraw) = tensor(g, &format!("{b}attn_q_b.weight"))?;
+        let qr_refs: Vec<&[f32]> = qrs.iter().map(|v| v.as_slice()).collect();
+        let mut qb_all = Self::matvec_batched(qbt, qbraw, &qr_refs);
+        // 7. RoPE, KV assembly, indexer per token.
+        for (ti, w) in works.iter_mut().enumerate() {
+            DUMP_POS.store(w.pos, Ordering::Relaxed);
+            self.layer_attn_tail(
+                g,
+                b,
+                w,
+                il,
+                &normed[ti],
+                &qrs[ti],
+                std::mem::take(&mut qb_all[ti]),
+                &kva_all[ti],
+            )?;
+        }
+        Ok(())
+    }
+
     /// MLA q/kv projections, RoPE, KV cell assembly and indexer LID row.
     fn layer_attn(&self, g: &Gguf, b: &str, w: &mut TokenWork, il: usize) -> Result<()> {
+        let cur_normed = self.layer_attn_norm(g, b, w, il)?;
+        let (qa, kva) = self.layer_attn_projs(g, b, il, &cur_normed)?;
+        let qr = self.layer_attn_mid(g, b, il, &qa)?;
+        let qb = self.layer_attn_qb(g, b, &qr)?;
+        self.layer_attn_tail(g, b, w, il, &cur_normed, &qr, qb, &kva)
+    }
+
+    /// Attention-norm of `w.cur` (the iHC reduction).
+    fn layer_attn_norm(&self, g: &Gguf, b: &str, w: &TokenWork, il: usize) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
-        let pos = w.pos;
-        let cur = w.cur.clone();
         let an = f32_vec(g, &format!("{b}attn_norm.weight"))?;
-        let cur = rms_norm(&cur, &an, cfg.eps);
+        let cur = rms_norm(&w.cur, &an, cfg.eps);
         if dump_layer(il) {
             dump("attn_norm", &cur);
         }
+        Ok(cur)
+    }
 
-        // MLA q/kv compressions share `cur`: one dispatch for both.
-        let (qa, kva) = if mv_many_enabled() {
+    /// The MLA q/kv compressions sharing the normed reduction.
+    fn layer_attn_projs(
+        &self,
+        g: &Gguf,
+        b: &str,
+        il: usize,
+        cur: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if mv_many_enabled() {
             let (qat, qaraw) = tensor(g, &format!("{b}attn_q_a.weight"))?;
             let (kvt, kvraw) = tensor(g, &format!("{b}attn_kv_a_mqa.weight"))?;
-            let mut outs = matvec_many(&[(qat, qaraw), (kvt, kvraw)], &[&cur, &cur]).into_iter();
-            (outs.next().unwrap(), outs.next().unwrap())
+            let mut outs = matvec_many(&[(qat, qaraw), (kvt, kvraw)], &[cur, cur]).into_iter();
+            Ok((outs.next().unwrap(), outs.next().unwrap()))
         } else {
-            (
-                mv(g, &format!("{b}attn_q_a.weight"), &cur)?,
-                mv(g, &format!("{b}attn_kv_a_mqa.weight"), &cur)?,
-            )
-        };
+            Ok((
+                mv(g, &format!("{b}attn_q_a.weight"), cur)?,
+                mv(g, &format!("{b}attn_kv_a_mqa.weight"), cur)?,
+            ))
+        }
+    }
+
+    /// q_a norm -> `qr`.
+    fn layer_attn_mid(&self, g: &Gguf, b: &str, il: usize, qa: &[f32]) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
         let qan = f32_vec(g, &format!("{b}attn_q_a_norm.weight"))?;
-        let qr = rms_norm(&qa, &qan, cfg.eps);
+        let qr = rms_norm(qa, &qan, cfg.eps);
         if dump_layer(il) {
             dump("q_resid", &qr);
         }
+        Ok(qr)
+    }
+
+    /// The q_b projection.
+    fn layer_attn_qb(&self, g: &Gguf, b: &str, qr: &[f32]) -> Result<Vec<f32>> {
+        mv(g, &format!("{b}attn_q_b.weight"), qr)
+    }
+
+    /// RoPE, KV-cell assembly, q_nope, sinks, indexer and the work-item
+    /// assignments. `cur_normed` is stored on `w.cur` (as in the combined form).
+    fn layer_attn_tail(
+        &self,
+        g: &Gguf,
+        b: &str,
+        w: &mut TokenWork,
+        il: usize,
+        cur_normed: &[f32],
+        qr: &[f32],
+        mut qb: Vec<f32>,
+        kva: &[f32],
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let pos = w.pos;
         let heads = cfg.head_counts[il];
-        let mut qb = mv(g, &format!("{b}attn_q_b.weight"), &qr)?;
         let qdim = cfg.key_len_mla; // 256 per head
         let rope_base = if cfg.swa_pattern[il] {
             cfg.freq_base_swa
@@ -1271,7 +1726,7 @@ impl<'a> Model<'a> {
 
         // MLA kv path: compressed [512] + rope tail [64].
         if dump_layer(il) {
-            dump("kva_raw", &kva);
+            dump("kva_raw", kva);
         }
         let kvn = f32_vec(g, &format!("{b}attn_kv_a_norm.weight"))?;
         let mut kv = vec![0.0f32; cfg.kv_lora_rank];
@@ -1325,12 +1780,12 @@ impl<'a> Model<'a> {
             && cfg.indexer_types.get(il).copied().unwrap_or(false)
         {
             let idx = crate::hy4_indexer::Indexer::new(g, b, cfg)?;
-            Some(idx.lid_row(&cur)?)
+            Some(idx.lid_row(cur_normed)?)
         } else {
             None
         };
-        w.cur = cur;
-        w.qr = qr;
+        w.cur = cur_normed.to_vec();
+        w.qr = qr.to_vec();
         w.qb = qb;
         w.qnope = qnope;
         w.krow = krow;
@@ -1345,9 +1800,6 @@ impl<'a> Model<'a> {
         let g = self.g;
         let cfg = &self.cfg;
         let heads = cfg.head_counts[il];
-        let qdim = cfg.key_len_mla;
-        let qnope_dim = qdim - cfg.qk_rope_dim;
-        let kr = cfg.kv_lora_rank;
         let selected_keys: Option<Vec<Vec<f32>>> = if std::env::var_os("HY4_USE_INDEXER").is_some()
             && cfg.indexer_types.get(il).copied().unwrap_or(false)
         {
@@ -1367,31 +1819,34 @@ impl<'a> Model<'a> {
         let keys: &[Vec<f32>] = selected_keys.as_deref().unwrap_or(&st.kv[il]);
         let sinks = f32_vec(g, &format!("{b}attn_sinks.weight"))?;
         let scale = 1.0 / (cfg.key_len_mla as f32).sqrt();
-        let mut attn = vec![0.0f32; heads * cfg.value_len];
-        for h in 0..heads {
+        // Heads are independent: score dot, flash accumulation and sink per
+        // head, in parallel. The per-head math is unchanged.
+        let qabs = &w.qabsorbed;
+        let qb = &w.qb;
+        let per_head = |h: usize| -> Vec<f32> {
+            let kr = cfg.kv_lora_rank;
+            let qdim = cfg.key_len_mla;
+            let qnope_dim = qdim - cfg.qk_rope_dim;
             // kq = mul_mat(k_f16, q_f32) over one 576-wide row: the cell is
             // [kv_cmpr | rope], the query [q_nope @ w_k_b | q_pe].
             let mut qv = Vec::with_capacity(qdim);
-            qv.extend_from_slice(&w.qabsorbed[h * kr..(h + 1) * kr]);
-            qv.extend_from_slice(&w.qb[h * qdim + qnope_dim..h * qdim + qdim]);
+            qv.extend_from_slice(&qabs[h * kr..(h + 1) * kr]);
+            qv.extend_from_slice(&qb[h * qdim + qnope_dim..h * qdim + qdim]);
             let scores: Vec<f32> = keys
                 .iter()
-                .map(|key| {
-                    dot_f16_f32_ggml(
-                        key[..kr]
-                            .iter()
-                            .zip(&qv[..kr])
-                            .chain(key[kr..].iter().zip(&qv[kr..])),
-                    ) * scale
-                })
+                .map(|key| dot_f16_f32_ggml_slices(key, &qv) * scale)
                 .collect();
             if dump_layer(il) && h == 0 {
                 dump("scores_h0", &scores);
             }
             let vdim = cfg.value_len;
-            let out = flash_attention(&scores, keys.iter().map(|k| &k[..vdim]), vdim, sinks[h]);
-            attn[h * vdim..(h + 1) * vdim].copy_from_slice(&out);
-        }
+            flash_attention(&scores, keys.iter().map(|k| &k[..vdim]), vdim, sinks[h])
+        };
+        let per_head = &per_head;
+        let attn: Vec<f32> = (0..heads)
+            .into_par_iter()
+            .flat_map_iter(per_head)
+            .collect::<Vec<f32>>();
         w.attn = attn;
         Ok(())
     }
@@ -1402,6 +1857,127 @@ impl<'a> Model<'a> {
         } else {
             self.cfg.freq_base
         }
+    }
+
+    /// `layer_post` for a whole prefill chunk: the attention gate/output, the
+    /// iHC FFN gates, the router and the routed-down projection run batched
+    /// (rows x tokens, same per-row dots -- bit-identical outputs); gating,
+    /// scatters, expert selection and the expert path stay per token.
+    fn layer_post_many(&self, works: &mut [TokenWork], il: usize, b: &str) -> Result<()> {
+        let g = self.g;
+        let cfg = &self.cfg;
+        // 1. Attention gate batched over the normed reduction.
+        let (gt_t, gt_raw) = tensor(g, &format!("{b}attn_gate.weight"))?;
+        let cur_refs: Vec<&[f32]> = works.iter().map(|w| w.cur.as_slice()).collect();
+        let gate_all = Self::matvec_batched(gt_t, gt_raw, &cur_refs);
+        // 2. Gating per token.
+        let mut gated_all = Vec::with_capacity(works.len());
+        for (w, gate) in works.iter_mut().zip(gate_all) {
+            DUMP_POS.store(w.pos, Ordering::Relaxed);
+            let mut gated = w.decompressed.clone();
+            for (a, &gval) in gated.iter_mut().zip(&gate) {
+                *a *= sigmoid(gval);
+            }
+            if dump_layer(il) {
+                dump("attn_gated", &gated);
+            }
+            gated_all.push(gated);
+        }
+        // 3. Attention output batched.
+        let (ao_t, ao_raw) = tensor(g, &format!("{b}attn_output.weight"))?;
+        let gated_refs: Vec<&[f32]> = gated_all.iter().map(|v| v.as_slice()).collect();
+        let ao_all = Self::matvec_batched(ao_t, ao_raw, &gated_refs);
+        // 4. Norm + scatter per token.
+        let pan = f32_vec(g, &format!("{b}post_attention_norm.weight"))?;
+        for (w, ao) in works.iter_mut().zip(ao_all) {
+            DUMP_POS.store(w.pos, Ordering::Relaxed);
+            if dump_layer(il) {
+                dump("attn_out_raw", &ao);
+            }
+            let ao = rms_norm(&ao, &pan, cfg.eps);
+            if dump_layer(il) {
+                dump("attn_out", &ao);
+            }
+            let post = w.post.clone();
+            for s in 0..cfg.hc_count {
+                for i in 0..cfg.hidden {
+                    w.streams[s * cfg.hidden + i] += post[s] * ao[i];
+                }
+            }
+        }
+        // 5. iHC FFN gates batched.
+        let streams: Vec<&[f32]> = works.iter().map(|w| w.streams.as_slice()).collect();
+        let ffn_gates = Self::hc_gates_many(g, b, &streams, cfg, true)?;
+        // 6. FFN input per token.
+        let fnorm = f32_vec(g, &format!("{b}ffn_norm.weight"))?;
+        let mut ffn_normed = Vec::with_capacity(works.len());
+        let mut ffn_post = Vec::with_capacity(works.len());
+        for (w, (pre_ffn, post_ffn)) in works.iter_mut().zip(ffn_gates) {
+            DUMP_POS.store(w.pos, Ordering::Relaxed);
+            // The oracle's cb_eval dump_cb writes every tensor whose name
+            // matches, so duplicate `hc_pre-0` / `hc_post_gate-0` names leave
+            // the FFN values in the file; keep the same names here.
+            if dump_layer(il) {
+                dump("hc_pre", &pre_ffn);
+                dump("hc_post_gate", &post_ffn);
+            }
+            let mut ffn_in = vec![0.0f32; cfg.hidden];
+            for s in 0..cfg.hc_count {
+                for i in 0..cfg.hidden {
+                    ffn_in[i] += w.streams[s * cfg.hidden + i] * pre_ffn[s];
+                }
+            }
+            let ffn_in = rms_norm(&ffn_in, &fnorm, cfg.eps);
+            if dump_layer(il) {
+                dump("ffn_norm", &ffn_in);
+            }
+            ffn_normed.push(ffn_in);
+            ffn_post.push(post_ffn);
+        }
+        // 7. Dense (layer 0) batched, or router + routed-down batched for MoE
+        //    layers; experts stay per token, then norm + scatter per token.
+        let pfn = f32_vec(g, &format!("{b}post_ffw_norm.weight"))?;
+        let ffn_refs: Vec<&[f32]> = ffn_normed.iter().map(|v| v.as_slice()).collect();
+        if il < cfg.leading_dense {
+            let outs = dense_ffn_many(g, b, &ffn_refs)?;
+            for ((ti, w), ffn_out_raw) in works.iter_mut().enumerate().zip(outs) {
+                DUMP_POS.store(w.pos, Ordering::Relaxed);
+                let post_ffn = &ffn_post[ti];
+                let ffn_out = rms_norm(&ffn_out_raw, &pfn, cfg.eps);
+                if dump_layer(il) {
+                    dump("ffn_out", &ffn_out);
+                }
+                for s in 0..cfg.hc_count {
+                    for i in 0..cfg.hidden {
+                        w.streams[s * cfg.hidden + i] += post_ffn[s] * ffn_out[i];
+                    }
+                }
+            }
+        } else {
+            let (ro_t, ro_raw) = tensor(g, &format!("{b}ffn_gate_inp.weight"))?;
+            let logits_all = Self::matvec_batched(ro_t, ro_raw, &ffn_refs);
+            let (rd_t, rd_raw) = tensor(g, &format!("{b}ffn_routed_down.weight"))?;
+            let routed_all = Self::matvec_batched(rd_t, rd_raw, &ffn_refs);
+            for ((ti, w), (logits, routed)) in works
+                .iter_mut()
+                .enumerate()
+                .zip(logits_all.into_iter().zip(routed_all))
+            {
+                DUMP_POS.store(w.pos, Ordering::Relaxed);
+                let ffn_out = moe_ffn_from(g, b, &ffn_normed[ti], &logits, &routed, cfg, il)?;
+                let ffn_out = rms_norm(&ffn_out, &pfn, cfg.eps);
+                if dump_layer(il) {
+                    dump("ffn_out", &ffn_out);
+                }
+                let post_ffn = &ffn_post[ti];
+                for s in 0..cfg.hc_count {
+                    for i in 0..cfg.hidden {
+                        w.streams[s * cfg.hidden + i] += post_ffn[s] * ffn_out[i];
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Post-attention scatter + FFN/MoE. `w.decompressed` must be ready.
@@ -1631,7 +2207,13 @@ mod tests {
                     .collect()
             })
             .collect();
+        // Exercise the batched branch (the even/odd kernel choice lives there).
+        // SAFETY: only this test touches HY4_PREFILL_BATCH.
+        unsafe { std::env::set_var("HY4_PREFILL_BATCH", "1") };
         let got = heads_matvec_many(&t, &raw, heads, &xs);
+        // An even-count batch takes the oracle's nrc=2 MMLA tile.
+        let two = heads_matvec_many(&t, &raw, heads, &xs[..2]);
+        unsafe { std::env::remove_var("HY4_PREFILL_BATCH") };
         for (out, x) in got.iter().zip(&xs) {
             for h in 0..heads {
                 let qx = QuantX::from_f32(&x[h * cols..(h + 1) * cols]);
@@ -1645,6 +2227,25 @@ mod tests {
                         &x[h * cols..(h + 1) * cols],
                     );
                     assert_eq!(out[h * rows + r].to_bits(), want.to_bits());
+                }
+            }
+        }
+        // An even-count batch takes the oracle's nrc=2 MMLA tile.
+        for (ti, out) in two.iter().enumerate() {
+            for h in 0..heads {
+                let qx = QuantX::from_f32(&xs[ti][h * cols..(h + 1) * cols]);
+                let base = h * rows * t.ty.row_bytes(cols).expect("hy4: row_bytes");
+                for r in 0..rows {
+                    let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
+                    let want = crate::cpu_moe::q8_0_tile_dot(
+                        &raw[base + r * rb..base + (r + 1) * rb],
+                        &qx,
+                    );
+                    assert_eq!(
+                        out[h * rows + r].to_bits(),
+                        want.to_bits(),
+                        "tile ti={ti} h={h} r={r}"
+                    );
                 }
             }
         }
@@ -1806,7 +2407,7 @@ mod tests {
             .collect();
         let scores: Vec<f32> = cells
             .iter()
-            .map(|cell| dot_f16_f32_ggml(cell.iter().zip(&q)) * 0.0625)
+            .map(|cell| dot_f16_f32_ggml_slices(cell, &q) * 0.0625)
             .collect();
         (scores, cells, sink)
     }
