@@ -1509,6 +1509,155 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 mod neon {
 
+    /// Runtime i8mm support for [`q8_0_gemm_tile`].
+    #[inline]
+    pub fn i8mm_available() -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            std::arch::is_aarch64_feature_detected!("i8mm")
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            false
+        }
+    }
+
+    /// i8mm SMMLA wrapper. The `vmmlaq_s32` intrinsic is nightly-gated
+    /// (`stdarch_neon_i8mm`); the instruction itself is reachable on stable
+    /// through one `.arch_extension i8mm` assembler directive. Lanes:
+    /// `[a0.b0, a0.b1, a1.b0, a1.b1]` over the two 8-code halves of each
+    /// operand -- the layout the q8_0x4 tiles (and plain rows via 8-byte
+    /// chunk loads) provide.
+    #[inline(always)]
+    unsafe fn smmla(
+        mut acc: core::arch::aarch64::int32x4_t,
+        a: core::arch::aarch64::int8x16_t,
+        b: core::arch::aarch64::int8x16_t,
+    ) -> core::arch::aarch64::int32x4_t {
+        use core::arch::aarch64::*;
+        // SAFETY: `smmla` needs i8mm, checked by the caller. The accumulator
+        // is read-modify-write (`inout`), so the register allocator cannot
+        // reuse its register for the inputs mid-instruction.
+        core::arch::asm!(
+            ".arch_extension i8mm",
+            "smmla {acc}.4s, {a}.16b, {b}.16b",
+            a = in(vreg) a,
+            b = in(vreg) b,
+            acc = inout(vreg) acc,
+        );
+        acc
+    }
+
+    /// The oracle's i8mm GEMM tile (`ggml_gemm_q8_0_4x8_q8_0`'s per-tile
+    /// math) over four PLAIN-layout weight rows and four per-token Q8
+    /// activations: 4 weight rows x 4 tokens, per output one f32 accumulator
+    /// fed by one fused multiply-add per block over the exact integer dot.
+    /// That is the same per-output chain as [`dot_q8`] (the oracle's repacked
+    /// gemm and gemv agree bit for bit, and `dot_q8` matches the oracle
+    /// single decode), so the tile is bit-equal to 16 `dot_q8` calls.
+    /// Requires i8mm; weight rows must each hold `nb` full blocks.
+    pub fn q8_0_gemm_tile(w: [&[u8]; 4], a: [&QuantX; 4]) -> Option<[f32; 16]> {
+        if !i8mm_available() {
+            return None;
+        }
+        let nb = a[0].d.len();
+        if a.iter().any(|q| q.d.len() != nb) || w.iter().any(|row| row.len() < nb * 34) {
+            return None;
+        }
+        // SAFETY: i8mm detected above; lengths checked.
+        Some(unsafe { q8_0_gemm_tile_impl(w, a, nb) })
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn q8_0_gemm_tile_impl(w: [&[u8]; 4], a: [&QuantX; 4], nb: usize) -> [f32; 16] {
+        use core::arch::aarch64::*;
+        let mut acc_f32 = [vdupq_n_f32(0.0f32); 4];
+        for b in 0..nb {
+            let mut acc = [vdupq_n_s32(0); 4];
+            for chunk in 0..4usize {
+                // Activation codes live at [block * 32 + chunk * 8]; weight
+                // rows at [block * 34 + 2 + chunk * 8] (34-byte stride with a
+                // 2-byte f16 header). The chunk offset must not fold the
+                // block index in for the weights.
+                let a_off = b * 32 + chunk * 8;
+                let w_off = b * 34 + 2 + chunk * 8;
+                // A operand: activation rows {0,1} then {2,3}, 8 codes each.
+                let a01 = vcombine_s8(
+                    vld1_s8(a[0].qs_q8.as_ptr().add(a_off)),
+                    vld1_s8(a[1].qs_q8.as_ptr().add(a_off)),
+                );
+                let a23 = vcombine_s8(
+                    vld1_s8(a[2].qs_q8.as_ptr().add(a_off)),
+                    vld1_s8(a[3].qs_q8.as_ptr().add(a_off)),
+                );
+                // B operand: weight rows {0,1} then {2,3} from the plain
+                // layout (block header 2 bytes, then 32 codes).
+                let b01 = vcombine_s8(
+                    vld1_s8(w[0].as_ptr().add(w_off).cast::<i8>()),
+                    vld1_s8(w[1].as_ptr().add(w_off).cast::<i8>()),
+                );
+                let b23 = vcombine_s8(
+                    vld1_s8(w[2].as_ptr().add(w_off).cast::<i8>()),
+                    vld1_s8(w[3].as_ptr().add(w_off).cast::<i8>()),
+                );
+                acc[0] = smmla(acc[0], a01, b01);
+                acc[1] = smmla(acc[1], a01, b23);
+                acc[2] = smmla(acc[2], a23, b01);
+                acc[3] = smmla(acc[3], a23, b23);
+            }
+            // Reassemble one int32x4 per activation row (4 weight columns).
+            let row0 = vcombine_s32(vget_low_s32(acc[0]), vget_low_s32(acc[1]));
+            let row1 = vcombine_s32(vget_high_s32(acc[0]), vget_high_s32(acc[1]));
+            let row2 = vcombine_s32(vget_low_s32(acc[2]), vget_low_s32(acc[3]));
+            let row3 = vcombine_s32(vget_high_s32(acc[2]), vget_high_s32(acc[3]));
+            // Per-block scales: lanes = weight d[col] * activation d[row].
+            // (QuantX.d is f16-exact, so widening is the identity -- but the
+            // reference dots round-trip through f16; do the same.)
+            let bd = [
+                f16::from_le_bytes([w[0][b * 34], w[0][b * 34 + 1]]).to_f32(),
+                f16::from_le_bytes([w[1][b * 34], w[1][b * 34 + 1]]).to_f32(),
+                f16::from_le_bytes([w[2][b * 34], w[2][b * 34 + 1]]).to_f32(),
+                f16::from_le_bytes([w[3][b * 34], w[3][b * 34 + 1]]).to_f32(),
+            ];
+            let ad = [
+                f16::from_f32(a[0].d[b]).to_f32(),
+                f16::from_f32(a[1].d[b]).to_f32(),
+                f16::from_f32(a[2].d[b]).to_f32(),
+                f16::from_f32(a[3].d[b]).to_f32(),
+            ];
+            let bdv = vld1q_f32(bd.as_ptr());
+            let adv = vld1q_f32(ad.as_ptr());
+            acc_f32[0] = vfmaq_f32(
+                acc_f32[0],
+                vcvtq_f32_s32(row0),
+                vmulq_laneq_f32(bdv, adv, 0),
+            );
+            acc_f32[1] = vfmaq_f32(
+                acc_f32[1],
+                vcvtq_f32_s32(row1),
+                vmulq_laneq_f32(bdv, adv, 1),
+            );
+            acc_f32[2] = vfmaq_f32(
+                acc_f32[2],
+                vcvtq_f32_s32(row2),
+                vmulq_laneq_f32(bdv, adv, 2),
+            );
+            acc_f32[3] = vfmaq_f32(
+                acc_f32[3],
+                vcvtq_f32_s32(row3),
+                vmulq_laneq_f32(bdv, adv, 3),
+            );
+        }
+        let mut out = [0.0f32; 16];
+        let mut buf = [0.0f32; 4];
+        for (r, v) in acc_f32.iter().enumerate() {
+            vst1q_f32(buf.as_mut_ptr(), *v);
+            out[r * 4..r * 4 + 4].copy_from_slice(&buf);
+        }
+        out
+    }
+
+
 
     /// One output of llama.cpp's float tinyBLAS (`llamafile_sgemm` F32xF32) --
     /// what a batched prompt with >= 4 activation rows hits for every
