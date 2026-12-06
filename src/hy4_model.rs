@@ -1402,6 +1402,7 @@ impl<'a> Model<'a> {
     /// and whole row-quads, tails (token or row remainders) through the
     /// per-row `dot_q8` -- per output the same fused per-block chain, so
     /// bit-identical to `matvec_batched`. `None` when i8mm is unavailable.
+    #[cfg(target_arch = "aarch64")]
     fn matvec_batched_gemm(
         raw: &[u8],
         cols: usize,
@@ -1468,11 +1469,24 @@ impl<'a> Model<'a> {
     }
 
     fn matvec_batched(t: &TensorInfo, raw: &[u8], xs: &[&[f32]]) -> Vec<Vec<f32>> {
+        // The i8mm tile kernel lives in the aarch64 NEON module; other
+        // targets keep the per-row dots (values are bit-identical).
+        #[cfg(target_arch = "aarch64")]
         if t.ty == GgmlType::Q8_0 && xs.len() >= 4 && q8dot_enabled() && tile_enabled() {
             let qxs: Vec<QuantX> = xs.iter().map(|x| QuantX::from_f32(x)).collect();
-            if let Some(out) =
+            if let Some(mut out) =
                 Self::matvec_batched_gemm(raw, xs[0].len(), t.dims[1] as usize, xs, &qxs)
             {
+                let rows = t.dims[1] as usize;
+                let rb = t.ty.row_bytes(xs[0].len()).expect("hy4: row_bytes");
+                // Row tails: per-row dot over all tokens.
+                let full = rows - rows % 4;
+                for r in full..rows {
+                    let row = &raw[r * rb..(r + 1) * rb];
+                    for (ti, o) in out.iter_mut().enumerate() {
+                        o[r] = dot_q8(t.ty, row, &qxs[ti], xs[ti]);
+                    }
+                }
                 return out;
             }
         }
