@@ -1509,6 +1509,7 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 mod neon {
 
+
     /// One output of llama.cpp's tinyBLAS_Q0_ARM Q8_0xQ8_0 matmul -- the kernel
     /// behind every batched (>= 2 activation rows) Q8_0 matmul in the oracle
     /// build, where llamafile shadows the vec_dot paths (its `n < 2` guard is
