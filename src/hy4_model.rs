@@ -1398,7 +1398,84 @@ impl<'a> Model<'a> {
     /// per-token `matvec` computes, with the weight rows streamed once for the
     /// whole chunk instead of once per token. Row chunking keeps Rayon
     /// bookkeeping amortized; outputs are bit-identical to `T` separate calls.
+    /// GEMM-class batched Q8_0 matvec: 4x4 i8mm tiles over full token groups
+    /// and whole row-quads, tails (token or row remainders) through the
+    /// per-row `dot_q8` -- per output the same fused per-block chain, so
+    /// bit-identical to `matvec_batched`. `None` when i8mm is unavailable.
+    fn matvec_batched_gemm(
+        raw: &[u8],
+        cols: usize,
+        rows: usize,
+        xs: &[&[f32]],
+        qxs: &[QuantX],
+    ) -> Option<Vec<Vec<f32>>> {
+        if !crate::cpu_moe::neon::i8mm_available() || cols % 32 != 0 {
+            return None;
+        }
+        let rb = 34 * (cols / 32);
+        let nt = xs.len();
+        let row_quads = rows / 4;
+        let tok_quads = nt / 4;
+        let mut flat = vec![0.0f32; rows * nt];
+        // Row-quad tiles, each covering all full token quads + token tails.
+        let quads = row_quads.max(1);
+        let chunk = rayon_chunk_size(quads).max(1);
+        flat.par_chunks_mut(4 * nt)
+            .enumerate()
+            .take(row_quads)
+            .for_each(|(qi, slice)| {
+                let r0 = qi * 4;
+                let rows4: [&[u8]; 4] = [
+                    &raw[(r0) * rb..(r0 + 1) * rb],
+                    &raw[(r0 + 1) * rb..(r0 + 2) * rb],
+                    &raw[(r0 + 2) * rb..(r0 + 3) * rb],
+                    &raw[(r0 + 3) * rb..(r0 + 4) * rb],
+                ];
+                for tq in 0..tok_quads {
+                    let t0 = tq * 4;
+                    let a: [&QuantX; 4] = [&qxs[t0], &qxs[t0 + 1], &qxs[t0 + 2], &qxs[t0 + 3]];
+                    let tile = crate::cpu_moe::neon::q8_0_gemm_tile(rows4, a).expect("i8mm tile");
+                    for rr in 0..4 {
+                        for tt in 0..4 {
+                            // tile is [act][weight]: slot (act tt, weight rr).
+                            slice[rr * nt + t0 + tt] = tile[tt * 4 + rr];
+                        }
+                    }
+                }
+                // Token tails for this row quad.
+                for t in (tok_quads * 4)..nt {
+                    for rr in 0..4 {
+                        let row = &raw[(r0 + rr) * rb..(r0 + rr + 1) * rb];
+                        slice[rr * nt + t] =
+                            crate::cpu_moe::dot_q8(GgmlType::Q8_0, row, &qxs[t], xs[t]);
+                    }
+                }
+            });
+        // Row tails: per-row dot over all tokens.
+        for r in (row_quads * 4)..rows {
+            let row = &raw[r * rb..(r + 1) * rb];
+            for t in 0..nt {
+                flat[r * nt + t] = crate::cpu_moe::dot_q8(GgmlType::Q8_0, row, &qxs[t], xs[t]);
+            }
+        }
+        let mut out = vec![vec![0.0f32; rows]; nt];
+        for (r, chunk) in flat.chunks(nt).enumerate() {
+            for (ti, o) in out.iter_mut().enumerate() {
+                o[r] = chunk[ti];
+            }
+        }
+        Some(out)
+    }
+
     fn matvec_batched(t: &TensorInfo, raw: &[u8], xs: &[&[f32]]) -> Vec<Vec<f32>> {
+        if t.ty == GgmlType::Q8_0 && xs.len() >= 4 && q8dot_enabled() && tile_enabled() {
+            let qxs: Vec<QuantX> = xs.iter().map(|x| QuantX::from_f32(x)).collect();
+            if let Some(out) =
+                Self::matvec_batched_gemm(raw, xs[0].len(), t.dims[1] as usize, xs, &qxs)
+            {
+                return out;
+            }
+        }
         ensure_dims(t, xs[0].len());
         let cols = t.dims[0] as usize;
         let rows = t.dims[1] as usize;
@@ -1597,6 +1674,7 @@ impl<'a> Model<'a> {
         let normed: Vec<Vec<f32>> = works
             .iter()
             .map(|w| {
+                DUMP_POS.store(w.pos, Ordering::Relaxed);
                 let c = rms_norm(&w.cur, &an, cfg.eps);
                 if dump_layer(il) {
                     dump("attn_norm", &c);
