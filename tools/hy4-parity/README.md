@@ -48,6 +48,8 @@ done
 | `dump_batch` | dumps every tensor of one batched-prompt ubatch from the oracle (the batch counterpart of `dump_single`) |
 | `kprobe*` | race the candidate Q8_0 kernels on real layer-0 tensors; established that the graph uses the nrc=2 MMLA tile for even row counts and the per-row dot for odd (llamafile is compiled out of ggml-cpu.c on MATMUL_INT8 targets) |
 | `compare_batch.py` | de-interleaves oracle batch dumps per token and compares against burn-vllm's per-position dumps |
+
+Note: the oracle's debug callbacks (`oracle_debug_callbacks.patch`) are applied to the pinned oracle tree for batch dumps; rebuild after applying.
 | `dump_oracle_hy4_q8k` | older cb() dumper kept for the Q8_K investigation |
 
 - `oracle_hy4 MODEL N token_ids...` prints `token logit` per greedy step (the
