@@ -1509,6 +1509,32 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 mod neon {
 
+    /// One output of llama.cpp's float tinyBLAS (`llamafile_sgemm` F32xF32) --
+    /// what a batched prompt with >= 4 activation rows hits for every
+    /// F32-weight matmul in the graph (the MoE router, the engram F32
+    /// projections; with 2-3 rows llamafile rejects and the per-row
+    /// `dot_f32` order applies). Four f32 lanes; over consecutive 4-element
+    /// chunks, lane `t` accumulates `fma(a[l+t], b[l+t], lane)` -- fused
+    /// (`vfmaq`), unlike the Q8_0 kernels -- and the result is the pairwise
+    /// lane sum `(l0 + l1) + (l2 + l3)`. Pinned 64/64 against the oracle's
+    /// exported `llamafile_sgemm` via the `tinyblas_f32` harness.
+    /// Requires `a.len() % 4 == 0`; the oracle rejects other `k` up front.
+    // Used by the batched prefill path (follow-up commit); the single-token
+    // forward must not change.
+    #[allow(dead_code)]
+    pub fn dot_f32_tinyblas(a: &[f32], b: &[f32]) -> f32 {
+        debug_assert_eq!(a.len(), b.len());
+        debug_assert_eq!(a.len() % 4, 0);
+        let mut lanes = [0.0f32; 4];
+        for (ac, bc) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+            for (lane, t) in lanes.iter_mut().zip(0..4) {
+                *lane = ac[t].mul_add(bc[t], *lane);
+            }
+        }
+        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+    }
+
+
 
     /// One output of llama.cpp's tinyBLAS_Q0_ARM Q8_0xQ8_0 matmul -- the kernel
     /// behind every batched (>= 2 activation rows) Q8_0 matmul in the oracle
