@@ -1031,6 +1031,7 @@ impl<'a> Model<'a> {
                 seen.push(token);
             }
             for il in 0..self.cfg.n_layers - self.cfg.nextn_layers {
+                DUMP_LAYER.store(il, Ordering::Relaxed);
                 let b = format!("blk.{il}.");
                 // Phase 1: all per-token pre-attention projections. These depend only on
                 // the token's own embeddings and iHC streams, not on the KV cache.
@@ -1647,7 +1648,11 @@ mod tests {
                     .collect()
             })
             .collect();
+        // Exercise the batched branch (the even/odd kernel choice lives there).
+        // SAFETY: only this test touches HY4_PREFILL_BATCH.
+        unsafe { std::env::set_var("HY4_PREFILL_BATCH", "1") };
         let got = heads_matvec_many(&t, &raw, heads, &xs);
+        unsafe { std::env::remove_var("HY4_PREFILL_BATCH") };
         for (out, x) in got.iter().zip(&xs) {
             for h in 0..heads {
                 let qx = QuantX::from_f32(&x[h * cols..(h + 1) * cols]);
