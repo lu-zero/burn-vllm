@@ -1470,6 +1470,146 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
     avx2::quantize_into_avx2(x, qs, d, bsum);
 }
 
+/// The 2x2 MMLA tile of the oracle's `ggml_vec_dot_q8_0_q8_0` (its nrc = 2
+/// path): llama.cpp routes Q8_0 matmuls with more than one activation row
+/// through it, which makes it the kernel of the batched prefill. Each of the
+/// four (weight row, activation row) products is an independent scalar
+/// chain: per block, an exact integer dot widened to f32, scaled by
+/// `f32(weight d) * f32(activation d)`, and added with a rounded
+/// multiply-then-add (`vmlaq_f32`, left unfused by the oracle's compiler).
+/// Rust never contracts float ops, so this portable implementation is
+/// bit-exact on every platform and needs no DotProd gate or fallback.
+/// Returns `[w0*a0, w1*a0, w0*a1, w1*a1]`, the tile's destination order.
+// Pinned reference of the two-activation-row tile; the prefill path uses the
+// equivalent single-output `q8_0_tile_dot`.
+#[allow(dead_code)]
+pub fn dot_q8_0_q8_x2(w0: &[u8], w1: &[u8], a0: &QuantX, a1: &QuantX) -> [f32; 4] {
+    let nb = a0.d.len();
+    debug_assert_eq!(a1.d.len(), nb);
+    debug_assert!(w0.len() >= nb * 34 && w1.len() >= nb * 34);
+    let mut acc = [0.0f32; 4];
+    for b in 0..nb {
+        let (w0b, w1b) = (&w0[b * 34..(b + 1) * 34], &w1[b * 34..(b + 1) * 34]);
+        let dw0 = f16::from_le_bytes([w0b[0], w0b[1]]).to_f32();
+        let dw1 = f16::from_le_bytes([w1b[0], w1b[1]]).to_f32();
+        let da0 = f16::from_f32(a0.d[b]).to_f32();
+        let da1 = f16::from_f32(a1.d[b]).to_f32();
+        let q0 = &a0.qs_q8[b * 32..(b + 1) * 32];
+        let q1 = &a1.qs_q8[b * 32..(b + 1) * 32];
+        // Exact integer dots; |dot| <= 2^19, so widening to f32 loses nothing.
+        let (d00, d10) = q8_0_block_dot2(w0b, w1b, q0);
+        let (d01, d11) = q8_0_block_dot2(w0b, w1b, q1);
+        acc[0] += (d00 as f32) * (dw0 * da0);
+        acc[1] += (d10 as f32) * (dw1 * da0);
+        acc[2] += (d01 as f32) * (dw0 * da1);
+        acc[3] += (d11 as f32) * (dw1 * da1);
+    }
+    acc
+}
+
+/// Exact integer dot of two weight rows' codes in one Q8_0 block against an
+/// activation block's codes.
+fn q8_0_block_dot2(w0b: &[u8], w1b: &[u8], q: &[i8]) -> (i32, i32) {
+    let (mut s0, mut s1) = (0i32, 0i32);
+    for j in 0..32 {
+        s0 += (w0b[2 + j] as i8) as i32 * q[j] as i32;
+        s1 += (w1b[2 + j] as i8) as i32 * q[j] as i32;
+    }
+    (s0, s1)
+}
+
+/// One output of llama.cpp's tinyBLAS_Q0_ARM Q8_0xQ8_0 matmul -- the kernel
+/// behind every batched (>= 2 activation rows) Q8_0 matmul in the oracle
+/// build, where llamafile shadows the vec_dot paths (its `n < 2` guard is
+/// what keeps single-token decode on them). Four f32 lanes; per 32-block,
+/// lane `t` accumulates a rounded multiply-add of `f32(weight d) *
+/// f32(activation d)` over the exact integer dot of elements `{4t..4t+4} ∪
+/// {16+4t..16+4t+4}` (`vmlaq`, unfused by the oracle's compiler, verified
+/// 20/20 against `llamafile_sgemm` via the `tinyblas_q8` harness); the
+/// result is the pairwise lane sum `(l0 + l1) + (l2 + l3)` (`vaddvq`).
+/// Rust never contracts float ops, so this portable implementation is
+/// bit-exact on every platform.
+// The oracle's build undefines GGML_USE_LLAMAFILE for MATMUL_INT8 targets
+// (ggml-cpu.c:47), so its graph never dispatches here; kept as a pinned
+// reference of the library kernel.
+#[allow(dead_code)]
+pub fn dot_q8_0_q8_tinyblas(w: &[u8], a: &QuantX) -> f32 {
+    let nb = a.d.len();
+    debug_assert!(w.len() >= nb * 34);
+    let mut lanes = [0.0f32; 4];
+    for b in 0..nb {
+        let wb = &w[b * 34..(b + 1) * 34];
+        let dw = f16::from_le_bytes([wb[0], wb[1]]).to_f32();
+        let da = f16::from_f32(a.d[b]).to_f32();
+        let scale = dw * da;
+        let q = &a.qs_q8[b * 32..(b + 1) * 32];
+        for (t, lane) in lanes.iter_mut().enumerate() {
+            let o = 4 * t;
+            let mut dot = 0i32;
+            for u in 0..4 {
+                dot += (wb[2 + o + u] as i8) as i32 * q[o + u] as i32
+                    + (wb[2 + 16 + o + u] as i8) as i32 * q[16 + o + u] as i32;
+            }
+            // |dot| <= 2^18, so widening to f32 loses nothing.
+            *lane += (dot as f32) * scale;
+        }
+    }
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+}
+
+/// One output of the oracle's nrc=2 MMLA tile of `ggml_vec_dot_q8_0_q8_0` --
+/// the kernel behind every Q8_0 matmul with an even row count in the graph
+/// (the batched per-head projections, whose activation axis is the always-even
+/// head count, and any even prompt length on 2-D weights). A single f32
+/// accumulator fed, per 32-block, by a rounded multiply-add of
+/// `f32(weight d) * f32(activation d)` over the exact integer dot -- one
+/// sequential chain, unlike the paired two-accumulator order of the nrc=1
+/// plain kernel (`dot_q8_0_q8_plain`). Verified bit-exact on real layer-0
+/// tensors against the pinned oracle's batched prefill.
+pub fn q8_0_tile_dot(w: &[u8], a: &QuantX) -> f32 {
+    let nb = a.d.len();
+    debug_assert!(w.len() >= nb * 34);
+    let mut acc = 0.0f32;
+    for b in 0..nb {
+        let wb = &w[b * 34..(b + 1) * 34];
+        let dw = f16::from_le_bytes([wb[0], wb[1]]).to_f32();
+        let da = f16::from_f32(a.d[b]).to_f32();
+        let mut dot = 0i32;
+        let q = &a.qs_q8[b * 32..(b + 1) * 32];
+        for j in 0..32 {
+            dot += (wb[2 + j] as i8) as i32 * q[j] as i32;
+        }
+        acc += (dot as f32) * (dw * da);
+    }
+    acc
+}
+
+/// One output of llama.cpp's float tinyBLAS (`llamafile_sgemm` F32xF32) --
+/// what a batched prompt with >= 4 activation rows hits for every
+/// F32-weight matmul in the graph (the MoE router, the engram F32
+/// projections; with 2-3 rows llamafile rejects and the per-row
+/// `dot_f32` order applies). Four f32 lanes; over consecutive 4-element
+/// chunks, lane `t` accumulates `fma(a[l+t], b[l+t], lane)` -- fused
+/// (`vfmaq`), unlike the Q8_0 kernels -- and the result is the pairwise
+/// lane sum `(l0 + l1) + (l2 + l3)`. Pinned 64/64 against the oracle's
+/// exported `llamafile_sgemm` via the `tinyblas_f32` harness.
+/// Requires `a.len() % 4 == 0`; the oracle rejects other `k` up front.
+// The oracle's build undefines GGML_USE_LLAMAFILE for MATMUL_INT8 targets
+// (ggml-cpu.c:47), so its graph never dispatches here; kept as a pinned
+// reference of the library kernel.
+#[allow(dead_code)]
+pub fn dot_f32_tinyblas(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    debug_assert_eq!(a.len() % 4, 0);
+    let mut lanes = [0.0f32; 4];
+    for (ac, bc) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+        for (lane, t) in lanes.iter_mut().zip(0..4) {
+            *lane = ac[t].mul_add(bc[t], *lane);
+        }
+    }
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+}
+
 /// ARM NEON quantized dots. NEON is baseline on aarch64; Q6_K additionally needs DotProd
 /// (USDOT), which is checked at runtime so other aarch64 cores keep using the scalar path.
 /// The accumulation order mirrors `dot_scalar` so results are bit-identical.
@@ -1568,117 +1708,6 @@ mod neon {
         }
         // SAFETY: the runtime check above confirmed DotProd support.
         Some(unsafe { dot_q8_0_q8_plain_dotprod(src, qx) })
-    }
-
-    /// The 2x2 MMLA tile of the oracle's `ggml_vec_dot_q8_0_q8_0` (its nrc = 2
-    /// path): llama.cpp routes Q8_0 matmuls with more than one activation row
-    /// through it, which makes it the kernel of the batched prefill. Each of the
-    /// four (weight row, activation row) products is an independent scalar
-    /// chain: per block, an exact integer dot widened to f32, scaled by
-    /// `f32(weight d) * f32(activation d)`, and added with a rounded
-    /// multiply-then-add (`vmlaq_f32`, left unfused by the oracle's compiler).
-    /// Rust never contracts float ops, so this portable implementation is
-    /// bit-exact on every platform and needs no DotProd gate or fallback.
-    /// Returns `[w0*a0, w1*a0, w0*a1, w1*a1]`, the tile's destination order.
-    // Used by the batched prefill path (follow-up commit); the single-token
-    // forward must not change.
-    #[allow(dead_code)]
-    pub fn dot_q8_0_q8_x2(w0: &[u8], w1: &[u8], a0: &QuantX, a1: &QuantX) -> [f32; 4] {
-        let nb = a0.d.len();
-        debug_assert_eq!(a1.d.len(), nb);
-        debug_assert!(w0.len() >= nb * 34 && w1.len() >= nb * 34);
-        let mut acc = [0.0f32; 4];
-        for b in 0..nb {
-            let (w0b, w1b) = (&w0[b * 34..(b + 1) * 34], &w1[b * 34..(b + 1) * 34]);
-            let dw0 = f16::from_le_bytes([w0b[0], w0b[1]]).to_f32();
-            let dw1 = f16::from_le_bytes([w1b[0], w1b[1]]).to_f32();
-            let da0 = f16::from_f32(a0.d[b]).to_f32();
-            let da1 = f16::from_f32(a1.d[b]).to_f32();
-            let q0 = &a0.qs_q8[b * 32..(b + 1) * 32];
-            let q1 = &a1.qs_q8[b * 32..(b + 1) * 32];
-            // Exact integer dots; |dot| <= 2^19, so widening to f32 loses nothing.
-            let (d00, d10) = q8_0_block_dot2(w0b, w1b, q0);
-            let (d01, d11) = q8_0_block_dot2(w0b, w1b, q1);
-            acc[0] += (d00 as f32) * (dw0 * da0);
-            acc[1] += (d10 as f32) * (dw1 * da0);
-            acc[2] += (d01 as f32) * (dw0 * da1);
-            acc[3] += (d11 as f32) * (dw1 * da1);
-        }
-        acc
-    }
-
-    /// Exact integer dot of two weight rows' codes in one Q8_0 block against an
-    /// activation block's codes.
-    fn q8_0_block_dot2(w0b: &[u8], w1b: &[u8], q: &[i8]) -> (i32, i32) {
-        let (mut s0, mut s1) = (0i32, 0i32);
-        for j in 0..32 {
-            s0 += (w0b[2 + j] as i8) as i32 * q[j] as i32;
-            s1 += (w1b[2 + j] as i8) as i32 * q[j] as i32;
-        }
-        (s0, s1)
-    }
-
-    /// One output of llama.cpp's tinyBLAS_Q0_ARM Q8_0xQ8_0 matmul -- the kernel
-    /// behind every batched (>= 2 activation rows) Q8_0 matmul in the oracle
-    /// build, where llamafile shadows the vec_dot paths (its `n < 2` guard is
-    /// what keeps single-token decode on them). Four f32 lanes; per 32-block,
-    /// lane `t` accumulates a rounded multiply-add of `f32(weight d) *
-    /// f32(activation d)` over the exact integer dot of elements `{4t..4t+4} ∪
-    /// {16+4t..16+4t+4}` (`vmlaq`, unfused by the oracle's compiler, verified
-    /// 20/20 against `llamafile_sgemm` via the `tinyblas_q8` harness); the
-    /// result is the pairwise lane sum `(l0 + l1) + (l2 + l3)` (`vaddvq`).
-    /// Rust never contracts float ops, so this portable implementation is
-    /// bit-exact on every platform.
-    // Used by the batched prefill path (follow-up commit); the single-token
-    // forward must not change.
-    #[allow(dead_code)]
-    pub fn dot_q8_0_q8_tinyblas(w: &[u8], a: &QuantX) -> f32 {
-        let nb = a.d.len();
-        debug_assert!(w.len() >= nb * 34);
-        let mut lanes = [0.0f32; 4];
-        for b in 0..nb {
-            let wb = &w[b * 34..(b + 1) * 34];
-            let dw = f16::from_le_bytes([wb[0], wb[1]]).to_f32();
-            let da = f16::from_f32(a.d[b]).to_f32();
-            let scale = dw * da;
-            let q = &a.qs_q8[b * 32..(b + 1) * 32];
-            for (t, lane) in lanes.iter_mut().enumerate() {
-                let o = 4 * t;
-                let mut dot = 0i32;
-                for u in 0..4 {
-                    dot += (wb[2 + o + u] as i8) as i32 * q[o + u] as i32
-                        + (wb[2 + 16 + o + u] as i8) as i32 * q[16 + o + u] as i32;
-                }
-                // |dot| <= 2^18, so widening to f32 loses nothing.
-                *lane += (dot as f32) * scale;
-            }
-        }
-        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
-    }
-
-    /// One output of llama.cpp's float tinyBLAS (`llamafile_sgemm` F32xF32) --
-    /// what a batched prompt with >= 4 activation rows hits for every
-    /// F32-weight matmul in the graph (the MoE router, the engram F32
-    /// projections; with 2-3 rows llamafile rejects and the per-row
-    /// `dot_f32` order applies). Four f32 lanes; over consecutive 4-element
-    /// chunks, lane `t` accumulates `fma(a[l+t], b[l+t], lane)` -- fused
-    /// (`vfmaq`), unlike the Q8_0 kernels -- and the result is the pairwise
-    /// lane sum `(l0 + l1) + (l2 + l3)`. Pinned 64/64 against the oracle's
-    /// exported `llamafile_sgemm` via the `tinyblas_f32` harness.
-    /// Requires `a.len() % 4 == 0`; the oracle rejects other `k` up front.
-    // Used by the batched prefill path (follow-up commit); the single-token
-    // forward must not change.
-    #[allow(dead_code)]
-    pub fn dot_f32_tinyblas(a: &[f32], b: &[f32]) -> f32 {
-        debug_assert_eq!(a.len(), b.len());
-        debug_assert_eq!(a.len() % 4, 0);
-        let mut lanes = [0.0f32; 4];
-        for (ac, bc) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
-            for (lane, t) in lanes.iter_mut().zip(0..4) {
-                *lane = ac[t].mul_add(bc[t], *lane);
-            }
-        }
-        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
     }
 
     #[target_feature(enable = "dotprod")]
@@ -2122,7 +2151,7 @@ mod neon {
             let (w0, w1) = w.split_at(Q8_0_X2_ROW);
             let (a0, a1) = a.split_at(Q8_0_X2_ROW);
             let want = f32s(&unhex(Q8_0_X2_OUT));
-            let got = dot_q8_0_q8_x2(
+            let got = crate::cpu_moe::dot_q8_0_q8_x2(
                 w0,
                 w1,
                 &quantx_from_q8_0_blocks(a0),
@@ -2167,7 +2196,8 @@ mod neon {
                 .collect();
             for (k, r) in want.iter().enumerate() {
                 let (j, i) = (k / 5, k % 5);
-                let got = dot_q8_0_q8_tinyblas(&w[i * 34 * 6..(i + 1) * 34 * 6], &qxs[j]);
+                let got =
+                    crate::cpu_moe::dot_q8_0_q8_tinyblas(&w[i * 34 * 6..(i + 1) * 34 * 6], &qxs[j]);
                 assert_eq!(got.to_bits(), r.to_bits(), "out[{j}*5+{i}]");
             }
         }
@@ -2187,7 +2217,10 @@ mod neon {
             let want = f32s(&unhex(TF32_OUT));
             for (k, r) in want.iter().enumerate() {
                 let (j, i) = (k / 4, k % 4);
-                let got = dot_f32_tinyblas(&a[i * 192..(i + 1) * 192], &b[j * 192..(j + 1) * 192]);
+                let got = crate::cpu_moe::dot_f32_tinyblas(
+                    &a[i * 192..(i + 1) * 192],
+                    &b[j * 192..(j + 1) * 192],
+                );
                 assert_eq!(got.to_bits(), r.to_bits(), "out[{j}*4+{i}]");
             }
         }

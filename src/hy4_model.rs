@@ -70,6 +70,13 @@ fn mv_many_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("HY4_NO_MV_MANY").is_none())
 }
 
+/// The oracle's nrc=2 MMLA tile for even-count Q8_0 matmuls in the batched
+/// prefill. `HY4_NO_PREFILL_TILE` forces the per-row order for A/B checks.
+fn tile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("HY4_NO_PREFILL_TILE").is_none())
+}
+
 /// Batched prompt prefill. Off by default: `forward` is used verbatim. With
 /// `HY4_PREFILL_BATCH=1`, main.rs feeds prompt tokens through `forward_prompt_batch`,
 /// which batches the two dominant serial head projections (q_nope @ wk_b and the MLA
@@ -454,7 +461,16 @@ fn heads_matvec_many(
             let xh = &inputs[ti][h * cols..(h + 1) * cols];
             let row = &base[r * rb..(r + 1) * rb];
             *dst = if t.ty == GgmlType::Q8_0 && q8dot_enabled() {
-                crate::cpu_moe::dot_q8_3d(t.ty, row, &qxs[ti * heads + h], xh)
+                if inputs.len() % 2 == 0 && inputs.len() >= 2 && tile_enabled() {
+                    // The oracle's mul_mat runs its nrc=2 MMLA tile whenever
+                    // the row counts are even -- for these per-head
+                    // projections that is every batched prefill.
+                    crate::cpu_moe::q8_0_tile_dot(row, &qxs[ti * heads + h])
+                } else {
+                    // Odd row counts take the oracle's nrc=1 path: the
+                    // per-row plain dot, identical to single-token decode.
+                    crate::cpu_moe::dot_q8_3d(t.ty, row, &qxs[ti * heads + h], xh)
+                }
             } else {
                 dequant(t.ty, row, scratch).expect("hy4: row length");
                 scratch.iter().zip(xh).map(|(a, b)| a * b).sum()
@@ -1645,6 +1661,26 @@ mod tests {
                         &x[h * cols..(h + 1) * cols],
                     );
                     assert_eq!(out[h * rows + r].to_bits(), want.to_bits());
+                }
+            }
+        }
+        // An even-count batch takes the oracle's nrc=2 MMLA tile.
+        let two = heads_matvec_many(&t, &raw, heads, &xs[..2]);
+        for (ti, out) in two.iter().enumerate() {
+            for h in 0..heads {
+                let qx = QuantX::from_f32(&xs[ti][h * cols..(h + 1) * cols]);
+                let base = h * rows * t.ty.row_bytes(cols).expect("hy4: row_bytes");
+                for r in 0..rows {
+                    let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
+                    let want = crate::cpu_moe::q8_0_tile_dot(
+                        &raw[base + r * rb..base + (r + 1) * rb],
+                        &qx,
+                    );
+                    assert_eq!(
+                        out[h * rows + r].to_bits(),
+                        want.to_bits(),
+                        "tile ti={ti} h={h} r={r}"
+                    );
                 }
             }
         }
