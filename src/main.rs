@@ -8,6 +8,7 @@ mod hy4_model;
 mod hy4_tensors;
 mod inkling2;
 mod kernels;
+mod kq_tile;
 mod model;
 mod q8k;
 mod quant;
