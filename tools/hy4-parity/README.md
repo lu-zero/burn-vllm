@@ -44,6 +44,7 @@ done
 | `tinyblas_q8` | calls the exported `llamafile_sgemm` (tinyBLAS_Q0_ARM) directly -- the kernel behind every batched Q8_0 matmul in the oracle build |
 | `gemm_q8` | the repacked 4x8 GEMM path: quantizes 4 activation rows both ways, runs gemm and gemv; proved gemm==gemv bit-exact and the gemm's fused-FMA-per-block arithmetic |
 | `f16_probe` | proves llamafile_sgemm rejects F16xF32 at every n, so batched F16-weight matmuls stay on the per-row vec_dot kernels |
+| `tinyblas_f32` | calls the exported `llamafile_sgemm` (F32xF32, needs a real threadpool) -- the kernel behind batched (>= 4 rows) F32-weight matmuls like the MoE router |
 | `dump_oracle_hy4_q8k` | older cb() dumper kept for the Q8_K investigation |
 
 - `oracle_hy4 MODEL N token_ids...` prints `token logit` per greedy step (the
