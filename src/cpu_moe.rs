@@ -1609,6 +1609,44 @@ mod neon {
         (s0, s1)
     }
 
+    /// One output of llama.cpp's tinyBLAS_Q0_ARM Q8_0xQ8_0 matmul -- the kernel
+    /// behind every batched (>= 2 activation rows) Q8_0 matmul in the oracle
+    /// build, where llamafile shadows the vec_dot paths (its `n < 2` guard is
+    /// what keeps single-token decode on them). Four f32 lanes; per 32-block,
+    /// lane `t` accumulates a rounded multiply-add of `f32(weight d) *
+    /// f32(activation d)` over the exact integer dot of elements `{4t..4t+4} ∪
+    /// {16+4t..16+4t+4}` (`vmlaq`, unfused by the oracle's compiler, verified
+    /// 20/20 against `llamafile_sgemm` via the `tinyblas_q8` harness); the
+    /// result is the pairwise lane sum `(l0 + l1) + (l2 + l3)` (`vaddvq`).
+    /// Rust never contracts float ops, so this portable implementation is
+    /// bit-exact on every platform.
+    // Used by the batched prefill path (follow-up commit); the single-token
+    // forward must not change.
+    #[allow(dead_code)]
+    pub fn dot_q8_0_q8_tinyblas(w: &[u8], a: &QuantX) -> f32 {
+        let nb = a.d.len();
+        debug_assert!(w.len() >= nb * 34);
+        let mut lanes = [0.0f32; 4];
+        for b in 0..nb {
+            let wb = &w[b * 34..(b + 1) * 34];
+            let dw = f16::from_le_bytes([wb[0], wb[1]]).to_f32();
+            let da = f16::from_f32(a.d[b]).to_f32();
+            let scale = dw * da;
+            let q = &a.qs_q8[b * 32..(b + 1) * 32];
+            for (t, lane) in lanes.iter_mut().enumerate() {
+                let o = 4 * t;
+                let mut dot = 0i32;
+                for u in 0..4 {
+                    dot += (wb[2 + o + u] as i8) as i32 * q[o + u] as i32
+                        + (wb[2 + 16 + o + u] as i8) as i32 * q[16 + o + u] as i32;
+                }
+                // |dot| <= 2^18, so widening to f32 loses nothing.
+                *lane += (dot as f32) * scale;
+            }
+        }
+        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+    }
+
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_q8_0_q8_plain_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         unsafe {
@@ -2074,6 +2112,30 @@ mod neon {
                 .flat_map(|b| b[2..].iter().map(|&c| c as i8))
                 .collect();
             qx
+        }
+
+        /// tinyBLAS_Q0_ARM fixture: 5 Q8_0 weight rows and 4 Q8_0 activation
+        /// rows (6 blocks each), captured by running the oracle's exported
+        /// `llamafile_sgemm` via the `tinyblas_q8` harness in `tools/hy4-parity`
+        /// (seed 13). `out[j*5 + i] = row_i(W) . row_j(A)`.
+        const TB_W: &str = "0c36515a914e70c2ab934b71191c49805568a17b58c9fa4f659527efd7502fe860041027684f07fed0bfc746e279e109e43bdb7d238772182f76c79d2fb8830c0c38660cf92f908d9b3c64d19592a074a7281cf4f93a4ef9289f6f1a2e3ec23d760ccf6c4671433645de49c46f070526d0a8370e35eff1802eea94e58c75b68d3b6cc567b6182dafad34ffa952d1d029b7ec3af506cd648991db375212533194200d3adad4e5d27b984eea2e80015a69ecdf5d47723a783ca0f4ea2ef55595cb4c4243fa880885f6d8dfb83f9f2c6cae00480de5f4134f7a3c259e0589c8e9341d74f93400443dd1dbcf1adb66faae360ff65cac6f0767c2682280d6737219ef0c148515b0e9f679718aed3d57c3e78f6528a63fe467ab45d8c8cbfe639e13eb1ec1c98877caa36c030710c58c9d6f644a975d25b49c673f3d6e2098a122d526d30659800f30caed436d127ecc22e89d2fd010202f366ceb9cdcf31a035a55b1dc17fc1d79f963db21714a50bda7f8803bc1d3ebdfa9a62b542da73c8c50cc4fd9d2a0077a3c541c1313fa4f76718f64d4c4569e1ec9294c172bb53d0917e17d8b9ef853278b70231a0906beb4c266e22afb58a8e3f05d961affc12fc9e280fdb011f70430aecfb8a3c3b07eccff923421b3cf04ebef7eb3bab700bdc633283dae5d8ad52a043b399b0f3a5b65856c31afa1030352e499f3d043e197158cce3788fb66e8eda66400dc290f6498e304a0594155cd3a36114cdc7566abe5c3f2e2233509ef81ee6c55c79ecb9b0097110292b523dba5fd280632e343a37850d25c6e0f6f2af47e1f9ea460db1f42c24216ad0c9882f6f64f450b2219a12cb58b3117865230992f20e2d4eba9fa1999996cafebb429f69a8060ed31b7c00766e55f88f5dcc78352c32482720575f1949c7030c8f04f635c7cada1d793739d47db3375bb483ac98afbc39c29d58eacf7d6883d7bc8fcd845ab07da9f36f3bf817bcc882160ad736986213986442dab647ac1ed9e94c692fbd0e452be3ef69cfb7032317efe21d693b8a6decc8b6fde256625e3e7f2be03234f413244e6b7c1b1d6b035b805b67805f3d0951d9a77cb496c269570cfe2d2adadbe338e67c858f7329a137662ecbc09c4d08166925a40fbd880e13139d5a1a363f6c339a228c79959688dfa2d672cead367265637892f627d2dbf14bc244021d923a05cdce4698f173bfedd39d3da2b4c8a2a875b78495e3f4c6afb9de377280c88694a1cc09c3fb68fdfbefbed1ae05bb446468592a01bd60f9d05d0ae8a253b339410c414600bf4ee0013aa03c1c8c057f0d7c099041fc25a1d9c9c8772d173c509289ec625ecacb8b20763e8a8e49c9c8c40dd1ea00df7cf9b7e283a71542f0ed71d96327ec735c1264326d03c870af5445bfdeb360fa865cba697ae34845ada29a01112";
+        const TB_A: &str = "852b6096b639924045673bdad20a0122625fc2702fd523b70fc6fdc2f7458f1ea69e3e317628cbfd7e3bc292062f878efb5a32082e56c1a588b38e54b6964ad12b473d5aa7272690db20d6b727cb508dbbda694f7b12398768939263e421b3ac241ddd4be952a631efa4ab588b2b4852d4f8265d144c9ad43fa77a1ea6b4a3d79ab93ee319d9ed32ea306cabb826b34042f3ae88444adf388390ffc69941eb21f9a464d7b18b2863d7479829b7ea983d700799998b47c136a685925a96f99d14042d006269ffe6c01be7715e5931d30bba0cfbfcbd6de072a8d7a3816da9d1c0efe93e2c5229bcf9e56bd19bbde9fa343b2d700a69308a81ad35f603175890ad4de5fe78b6cf8a2e656a280904024104ae297602153660fe6fd20ee49b97f380406d0ce049383d2ae4c5b7cd622513fef5266930cff8ea219bf3468f350620714f3d00c41501b39ad72c2fe0c415f677411bc14cc32434d029146db09a0b6ed75cf7ae95ec36aac107d463a905bf7ea5ef7cbe4e603f53263ec0276a0563cdad2117252b3fe98dd4d0c1813573d2e6375f866f08fc6157a0be24013984b0fb0f7e81b9fefde96e845dcaaef314030ed12d27653e569b256804dbdd30046a862fbdec7a40a7d3ed87972b69e30c58a287cc37c5f2a18940e6e34e35616e3152350961ec6f0703ee88cf26968cd8907300d41b2b98fb24f43c866b22f26376d128db1133bccadce9c00c7c1772b0110a93aeb707aa8ccafbf178e38cf2874c9fec3b2f6afaf0c1c516ceab759bf91396314d9ae8ff7d9e4bd65827bf2905eb6e533f5acf28236f0cbd5369b0186970c3d5715649d63c313b3d02529d20b1ef7880b438c112e826353153e14127f2f3164b2639876184612e808e1cef7a8d85f541e9c6c80ecf94b1311f59ce3ef3347862a31090b7fb06d7509dcf77e93050838eb38d8ed77c58249d00303a2b6d8dd95742483086e5f6d5ea1d3dd1860bd7ee8cdf023492024c8dd359809f2a0c08d7b41ba32b4575104c88c42fdc94234a205240c62582f509c60e64d2e8e32225b971239877f3f1c0691d0eb9608ee701adbf80269fca6264d712cbfe1af96911e22fe005b0b0d94410e171bc4a1b33221fdc7333cab2348af7b68e40939e27256910";
+        const TB_OUT: &str = "1850ecc3fcd1b045e2e9354545140ac4674eb1c4809301453f7f91456ef521c4f299fd430aef6dc46e1ce142b3e5cfc46ffbc64477286643d5fe6043da3142c402cac9c4ec26df42c89f0343c063ba41";
+
+        #[test]
+        fn q8_0_tinyblas_matches_llamafile() {
+            let w = unhex(TB_W);
+            let a = unhex(TB_A);
+            let want = f32s(&unhex(TB_OUT));
+            let qxs: Vec<QuantX> = a
+                .chunks_exact(34 * 6)
+                .map(quantx_from_q8_0_blocks)
+                .collect();
+            for (k, r) in want.iter().enumerate() {
+                let (j, i) = (k / 5, k % 5);
+                let got = dot_q8_0_q8_tinyblas(&w[i * 34 * 6..(i + 1) * 34 * 6], &qxs[j]);
+                assert_eq!(got.to_bits(), r.to_bits(), "out[{j}*5+{i}]");
+            }
         }
 
         /// `ggml_vec_dot_f32` on NEON, 37 wide so the scalar tail runs. The
