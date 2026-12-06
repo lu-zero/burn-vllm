@@ -1509,6 +1509,45 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 mod neon {
 
+    /// One output of llama.cpp's tinyBLAS_Q0_ARM Q8_0xQ8_0 matmul -- the kernel
+    /// behind every batched (>= 2 activation rows) Q8_0 matmul in the oracle
+    /// build, where llamafile shadows the vec_dot paths (its `n < 2` guard is
+    /// what keeps single-token decode on them). Four f32 lanes; per 32-block,
+    /// lane `t` accumulates a rounded multiply-add of `f32(weight d) *
+    /// f32(activation d)` over the exact integer dot of elements `{4t..4t+4} ∪
+    /// {16+4t..16+4t+4}` (`vmlaq`, unfused by the oracle's compiler, verified
+    /// 20/20 against `llamafile_sgemm` via the `tinyblas_q8` harness); the
+    /// result is the pairwise lane sum `(l0 + l1) + (l2 + l3)` (`vaddvq`).
+    /// Rust never contracts float ops, so this portable implementation is
+    /// bit-exact on every platform.
+    // Used by the batched prefill path (follow-up commit); the single-token
+    // forward must not change.
+    #[allow(dead_code)]
+    pub fn dot_q8_0_q8_tinyblas(w: &[u8], a: &QuantX) -> f32 {
+        let nb = a.d.len();
+        debug_assert!(w.len() >= nb * 34);
+        let mut lanes = [0.0f32; 4];
+        for b in 0..nb {
+            let wb = &w[b * 34..(b + 1) * 34];
+            let dw = f16::from_le_bytes([wb[0], wb[1]]).to_f32();
+            let da = f16::from_f32(a.d[b]).to_f32();
+            let scale = dw * da;
+            let q = &a.qs_q8[b * 32..(b + 1) * 32];
+            for (t, lane) in lanes.iter_mut().enumerate() {
+                let o = 4 * t;
+                let mut dot = 0i32;
+                for u in 0..4 {
+                    dot += (wb[2 + o + u] as i8) as i32 * q[o + u] as i32
+                        + (wb[2 + 16 + o + u] as i8) as i32 * q[16 + o + u] as i32;
+                }
+                // |dot| <= 2^18, so widening to f32 loses nothing.
+                *lane += (dot as f32) * scale;
+            }
+        }
+        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+    }
+
+
     /// The 2x2 MMLA tile of the oracle's `ggml_vec_dot_q8_0_q8_0` (its nrc = 2
     /// path): llama.cpp routes Q8_0 matmuls with more than one activation row
     /// through it, which makes it the kernel of the batched prefill. Each of the
