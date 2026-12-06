@@ -118,6 +118,63 @@ impl State {
     }
 }
 
+/// Coarse decode phase timing (`HY4_PHASE_TIME=1`): aggregates wall time per
+/// phase across `forward_one` calls and prints running per-token averages
+/// every 32 calls. Zero cost when the env var is unset.
+mod phase_time {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    const NAMES: [&str; 6] = ["pre", "absorb_k", "scores", "decompress_v", "post", "head"];
+    static NANOS: [AtomicU64; 6] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+    fn enabled() -> bool {
+        *ON.get_or_init(|| std::env::var_os("HY4_PHASE_TIME").is_some())
+    }
+
+    /// Runs `f` and, when timing is on, adds its wall time to phase `p`.
+    pub fn time<R>(p: usize, f: impl FnOnce() -> R) -> R {
+        if !enabled() {
+            return f();
+        }
+        let t = Instant::now();
+        let r = f();
+        NANOS[p].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        r
+    }
+
+    /// Bumps the call counter and prints running per-token averages every 32 calls.
+    pub fn tick() {
+        if !enabled() {
+            return;
+        }
+        let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 32 == 0 {
+            let parts: Vec<String> = NAMES
+                .iter()
+                .zip(NANOS.iter())
+                .map(|(name, c)| {
+                    format!(
+                        "{}={:.1}ms",
+                        name,
+                        c.load(Ordering::Relaxed) as f64 / n as f64 / 1e6
+                    )
+                })
+                .collect();
+            eprintln!("hy4 phases over {n} tokens: {}", parts.join(" "));
+        }
+    }
+}
+
 pub struct Model<'a> {
     g: &'a Gguf,
     pub cfg: Config,
@@ -1091,20 +1148,23 @@ impl<'a> Model<'a> {
     }
 
     fn forward_one(&self, st: &mut State, token: u32, need_logits: bool) -> Result<Vec<f32>> {
-        let mut w = self.token_work(st, token, st.pos)?;
-        let engram = self
-            .shard2
-            .as_ref()
-            .map(|p| crate::hy4_engram::Engram::new(self.g, p, &self.cfg))
-            .transpose()?;
+        let mut w = phase_time::time(0, || self.token_work(st, token, st.pos))?;
+        let engram = phase_time::time(0, || {
+            self.shard2
+                .as_ref()
+                .map(|p| crate::hy4_engram::Engram::new(self.g, p, &self.cfg))
+                .transpose()
+        })?;
         for il in 0..self.cfg.n_layers - self.cfg.nextn_layers {
             DUMP_LAYER.store(il, Ordering::Relaxed);
             let b = format!("blk.{il}.");
-            self.layer_pre(&mut w, il, &b, engram.as_ref())?;
+            phase_time::time(0, || self.layer_pre(&mut w, il, &b, engram.as_ref()))?;
             let (kt, kraw) = tensor(self.g, &format!("{b}attn_k_b.weight"))?;
-            w.qabsorbed = heads_matvec_many(kt, kraw, self.cfg.head_counts[il], &[w.qnope.clone()])
-                .pop()
-                .unwrap();
+            w.qabsorbed = phase_time::time(1, || {
+                heads_matvec_many(kt, kraw, self.cfg.head_counts[il], &[w.qnope.clone()])
+                    .pop()
+                    .unwrap()
+            });
             if dump_layer(il) {
                 dump("qabsorbed", &w.qabsorbed);
             }
@@ -1112,17 +1172,18 @@ impl<'a> Model<'a> {
             if let Some(row) = w.lid_row.take() {
                 st.lid[il].push(row);
             }
-            self.layer_scores(st, &mut w, il, &b)?;
+            phase_time::time(2, || self.layer_scores(st, &mut w, il, &b))?;
             let (vt, vraw) = tensor(self.g, &format!("{b}attn_v_b.weight"))?;
-            w.decompressed =
+            w.decompressed = phase_time::time(3, || {
                 heads_matvec_many(vt, vraw, self.cfg.head_counts[il], &[w.attn.clone()])
                     .pop()
-                    .unwrap();
+                    .unwrap()
+            });
             if dump_layer(il) {
                 dump("attn_values", &w.attn);
                 dump("attn_kqv", &w.decompressed);
             }
-            self.layer_post(&mut w, il, &b)?;
+            phase_time::time(4, || self.layer_post(&mut w, il, &b))?;
             if dump_layer(il) {
                 dump("l_out", &w.streams);
             }
@@ -1136,8 +1197,9 @@ impl<'a> Model<'a> {
         st.pos += 1;
         st.prev_token = token;
         st.tokens.push(token);
+        phase_time::tick();
         if need_logits {
-            self.head(&w)
+            phase_time::time(5, || self.head(&w))
         } else {
             Ok(Vec::new())
         }
