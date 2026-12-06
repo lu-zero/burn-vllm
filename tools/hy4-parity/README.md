@@ -41,6 +41,7 @@ done
 | `fa_kernel_one`, `gen_flash_fixtures.py` | flash-attention fixture for burn-vllm's unit tests |
 | `mm_repack`, `dot32_ref`, `rms_ref`, `gen_kernel_fixtures.py` | Q8_0, f32-dot and RMS-norm fixtures |
 | `mmla2` | the 2x2 MMLA Q8_0 dot (nrc=2) llama.cpp uses for batched matmuls; scoping artifact for the batched prefill |
+| `tinyblas_q8` | calls the exported `llamafile_sgemm` (tinyBLAS_Q0_ARM) directly -- the kernel behind every batched Q8_0 matmul in the oracle build |
 | `dump_oracle_hy4_q8k` | older cb() dumper kept for the Q8_K investigation |
 
 - `oracle_hy4 MODEL N token_ids...` prints `token logit` per greedy step (the
