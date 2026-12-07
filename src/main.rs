@@ -2,6 +2,7 @@ mod cpu_moe;
 mod generate;
 mod gpu;
 mod inkling2;
+mod inkling2_lora;
 mod kernels;
 mod model;
 mod quant;
