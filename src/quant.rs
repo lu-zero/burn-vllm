@@ -12,7 +12,7 @@
 //! - `Q3_K`:  w0 = raw 110-byte superblocks padded to 112 bytes (28 words), w1 unused.
 //! - `IQ3_S`: w0 = raw 110-byte superblocks padded to 112 bytes (28 words), w1 = codebook.
 //! - `IQ2_S`: w0 = raw 82-byte superblocks padded to 84 bytes (21 words), w1 = codebook.
-//! - `NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ4_NL`: host-dequantized into F32 words like `Q5_1`.
+//! - `NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ4_NL`, `IQ4_XS`: host-dequantized into F32 words like `Q5_1`.
 
 use half::f16;
 use model_loader::iq_grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID};
@@ -29,7 +29,8 @@ pub fn gpu_fmt(ty: GgmlType) -> u32 {
         | GgmlType::Nvfp4
         | GgmlType::Iq2Xxs
         | GgmlType::Iq2Xs
-        | GgmlType::Iq4Nl => fmt::F32,
+        | GgmlType::Iq4Nl
+        | GgmlType::Iq4Xs =>
         GgmlType::Q8_0 => fmt::Q8_0,
         GgmlType::Mxfp4 => fmt::MXFP4,
         GgmlType::Q5K => fmt::Q5K,
@@ -130,7 +131,8 @@ pub fn repack(ty: GgmlType, src: &[u8]) -> Packed {
         | GgmlType::Nvfp4
         | GgmlType::Iq2Xxs
         | GgmlType::Iq2Xs
-        | GgmlType::Iq4Nl => {
+        | GgmlType::Iq4Nl
+        | GgmlType::Iq4Xs =>
             // Rare in practice (14 tensors in Inkling-2 APEX Balanced): dequantize on the
             // host and reuse the F32 GPU path instead of adding a dedicated kernel.
             let mut f = vec![0f32; numel];
