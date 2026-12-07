@@ -29,6 +29,8 @@
 //! [`reduce_partials`], which merges them in chunk order.
 
 use crate::hy4_model::{dot_f16_f32_ggml_slices, expf, flash_accum, flash_rescale};
+use rayon::prelude::*;
+use std::sync::OnceLock;
 
 /// Attention rows through this module instead of the legacy online-softmax
 /// loop in `hy4_model::layer_scores`. **On by default**; `HY4_NO_FA_EXACT=1`
@@ -843,6 +845,401 @@ mod neon_tests {
                     w.to_bits(),
                     "case {case} lane {i}: {g:?} vs {w:?}"
                 );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row-grouped tiled attention: a whole Q tile (up to 64 rows of one head) per
+// call, so each K/V tile is read once for the rows instead of once per row.
+// Every per-row quantity is still the scalar mirror's: the KQ chain over d is
+// one fused chain per (row, key) in d order, the softmax sequence is per row,
+// and the V chain over keys is per (row, d) in key order. Only the blocked
+// register reuse across rows is new.
+// ---------------------------------------------------------------------------
+
+fn kt_pool() -> &'static std::sync::Mutex<Vec<f32>> {
+    static POOL: OnceLock<std::sync::Mutex<Vec<f32>>> = OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Transposed K tiles shared by every row and head: `[tile][d][64]`.
+pub(crate) struct KTiles {
+    data: Vec<f32>,
+    dk: usize,
+    n: usize,
+}
+
+impl KTiles {
+    pub(crate) fn new(dk: usize) -> Self {
+        let mut pooled = kt_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let data = std::mem::take(&mut *pooled);
+        drop(pooled);
+        Self { data, dk, n: 0 }
+    }
+
+    /// Rewrite every tile from the key list in one parallel pass.
+    pub(crate) fn fill(&mut self, keys: &[&[f32]]) {
+        let n_tiles = keys.len().div_ceil(64);
+        let total = n_tiles * self.dk * 64;
+        if self.data.len() < total {
+            self.data.resize(total, 0.0);
+        }
+        self.n = keys.len();
+        self.data[..total]
+            .par_chunks_mut(self.dk * 64)
+            .enumerate()
+            .for_each(|(tile, slab)| {
+                let n = (keys.len() - tile * 64).min(64);
+                slab.par_chunks_mut(64).enumerate().for_each(|(d, row)| {
+                    for (tk, r) in row.iter_mut().enumerate().take(n) {
+                        *r = keys[tile * 64 + tk][d];
+                    }
+                });
+            });
+    }
+
+    #[inline]
+    fn tile(&self, ic: usize) -> &[f32] {
+        &self.data[(ic / 64) * self.dk * 64..][..self.dk * 64]
+    }
+}
+
+impl Drop for KTiles {
+    fn drop(&mut self) {
+        if let Ok(mut p) = kt_pool().lock() {
+            *p = std::mem::take(&mut self.data);
+        }
+    }
+}
+
+/// Row-grouped tiled attention for one head with the shared transposed K.
+/// `vis[i]` is the number of KV cells visible to row i (causal, non-decreasing).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flash_tiled_head_kt(
+    qs: &[&[f32]],
+    kt: &KTiles,
+    keys: &[&[f32]],
+    values: &[&[f32]],
+    vis: &[usize],
+    vdim: usize,
+    sinks: &[f32],
+    scale: f32,
+) -> Vec<Vec<f32>> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        flash_tiled_head_kt_neon(qs, kt, values, vis, vdim, sinks, scale)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (kt, keys);
+        flash_tiled_head_scalar(qs, keys, values, vis, vdim, sinks, scale)
+    }
+}
+
+/// Scalar reference: every row through [`flash_tiled_row_scalar`] over its
+/// visible prefix.
+pub(crate) fn flash_tiled_head_scalar(
+    qs: &[&[f32]],
+    keys: &[&[f32]],
+    values: &[&[f32]],
+    vis: &[usize],
+    vdim: usize,
+    sinks: &[f32],
+    scale: f32,
+) -> Vec<Vec<f32>> {
+    (0..qs.len())
+        .map(|i| {
+            flash_tiled_row_scalar(
+                qs[i],
+                &keys[..vis[i]],
+                &values[..vis[i]],
+                None,
+                vdim,
+                sinks[i],
+                scale,
+            )
+        })
+        .collect()
+}
+
+/// KQ for `rows` rows against one transposed KV tile: 4 rows x 4 key-groups per
+/// block, one fused chain per (row, key) over d in order.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn kq_rows_neon(qs: &[&[f32]], kt_tile: &[f32], rows: usize, dk: usize, kq: &mut [f32]) {
+    use core::arch::aarch64::*;
+    let mut rb = 0usize;
+    while rb + 4 <= rows {
+        for gb in (0..64).step_by(16) {
+            // SAFETY: NEON is baseline; kt_tile is dk*64 f32 and each q row dk.
+            unsafe {
+                let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
+                for d in 0..dk {
+                    let krow = kt_tile.as_ptr().add(d * 64 + gb);
+                    let k0 = vld1q_f32(krow);
+                    let k1 = vld1q_f32(krow.add(4));
+                    let k2 = vld1q_f32(krow.add(8));
+                    let k3 = vld1q_f32(krow.add(12));
+                    for i in 0..4 {
+                        let qi = *qs[rb + i].get_unchecked(d);
+                        acc[i][0] = vfmaq_n_f32(acc[i][0], k0, qi);
+                        acc[i][1] = vfmaq_n_f32(acc[i][1], k1, qi);
+                        acc[i][2] = vfmaq_n_f32(acc[i][2], k2, qi);
+                        acc[i][3] = vfmaq_n_f32(acc[i][3], k3, qi);
+                    }
+                }
+                for i in 0..4 {
+                    for g in 0..4 {
+                        vst1q_f32(kq[(rb + i) * 64 + gb + 4 * g..].as_mut_ptr(), acc[i][g]);
+                    }
+                }
+            }
+        }
+        rb += 4;
+    }
+    // Row tail, same chain.
+    for r in rb..rows {
+        for j in 0..64 {
+            let mut acc = 0.0f32;
+            for d in 0..dk {
+                acc = qs[r][d].mul_add(kt_tile[d * 64 + j], acc);
+            }
+            kq[r * 64 + j] = acc;
+        }
+    }
+}
+
+/// V accumulation for `rows` rows: `vkq[i][d] += sum_j kq[i][j] * V[j][d]`,
+/// 4 rows x 16 value lanes per block, chain over j in order (fused).
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn v_rows_neon(
+    kq: &[f32],
+    values: &[&[f32]],
+    ic: usize,
+    kv_tile: usize,
+    rows: usize,
+    vdim: usize,
+    vkq: &mut [f32],
+) {
+    use core::arch::aarch64::*;
+    let mut rb = 0usize;
+    while rb + 4 <= rows {
+        let mut vb = 0usize;
+        while vb + 16 <= vdim {
+            // SAFETY: NEON is baseline; vdim lanes exist, kq rows are 64 wide.
+            unsafe {
+                let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
+                for i in 0..4 {
+                    for r in 0..4 {
+                        acc[i][r] = vld1q_f32(vkq[(rb + i) * vdim + vb + 4 * r..].as_ptr());
+                    }
+                }
+                for j in 0..kv_tile {
+                    let v = values[ic + j].as_ptr().add(vb);
+                    let v0 = vld1q_f32(v);
+                    let v1 = vld1q_f32(v.add(4));
+                    let v2 = vld1q_f32(v.add(8));
+                    let v3 = vld1q_f32(v.add(12));
+                    for i in 0..4 {
+                        let ki = *kq.get_unchecked((rb + i) * 64 + j);
+                        acc[i][0] = vfmaq_n_f32(acc[i][0], v0, ki);
+                        acc[i][1] = vfmaq_n_f32(acc[i][1], v1, ki);
+                        acc[i][2] = vfmaq_n_f32(acc[i][2], v2, ki);
+                        acc[i][3] = vfmaq_n_f32(acc[i][3], v3, ki);
+                    }
+                }
+                for i in 0..4 {
+                    for r in 0..4 {
+                        vst1q_f32(vkq[(rb + i) * vdim + vb + 4 * r..].as_mut_ptr(), acc[i][r]);
+                    }
+                }
+            }
+            vb += 16;
+        }
+        // Value-lane tail, same chain.
+        for i in 0..4 {
+            for j in 0..kv_tile {
+                let ki = kq[(rb + i) * 64 + j];
+                let v = &values[ic + j];
+                for d in vb..vdim {
+                    let o = &mut vkq[(rb + i) * vdim + d];
+                    *o = v[d].mul_add(ki, *o);
+                }
+            }
+        }
+        rb += 4;
+    }
+    // Row tail.
+    for i in rb..rows {
+        for j in 0..kv_tile {
+            let ki = kq[i * 64 + j];
+            let v = &values[ic + j];
+            for d in 0..vdim {
+                vkq[i * vdim + d] = v[d].mul_add(ki, vkq[i * vdim + d]);
+            }
+        }
+    }
+}
+
+/// NEON row-grouped kernel behind [`flash_tiled_head_kt`].
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn flash_tiled_head_kt_neon(
+    qs: &[&[f32]],
+    kt: &KTiles,
+    values: &[&[f32]],
+    vis: &[usize],
+    vdim: usize,
+    sinks: &[f32],
+    scale: f32,
+) -> Vec<Vec<f32>> {
+    let nr = qs.len();
+    let dk = qs[0].len();
+    let n = kt.n;
+    let mut m = vec![f32::NEG_INFINITY; nr];
+    let mut s_sum = vec![0.0f32; nr];
+    let mut vkq = vec![0.0f32; nr * vdim];
+    let mut kq = vec![0.0f32; nr * 64];
+    let max_vis = vis.iter().copied().max().unwrap_or(0).min(n);
+    let mut ic = 0usize;
+    while ic < max_vis {
+        let kv_tile = (n - ic).min(64);
+        // Rows are ordered by causal bound, so the active ones are the LAST
+        // `act` rows of the group. `partition_point` needs a true-prefix
+        // predicate: count the inactive prefix instead.
+        let act = nr - vis.partition_point(|&vv| vv <= ic);
+        let r0 = nr - act;
+        if act > 0 {
+            kq_rows_neon(&qs[r0..], kt.tile(ic), act, dk, &mut kq[r0 * 64..]);
+            for r in r0..nr {
+                let nvis = vis[r].saturating_sub(ic).min(kv_tile);
+                let row = &mut kq[r * 64..(r + 1) * 64];
+                for x in row.iter_mut() {
+                    *x *= scale;
+                }
+                for slot in row.iter_mut().take(64).skip(nvis) {
+                    *slot = f32::NEG_INFINITY;
+                }
+                let tile_max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mold = m[r];
+                let mnew = mold.max(tile_max);
+                if mnew > mold {
+                    let ms = expf(mold - mnew);
+                    flash_rescale(&mut vkq[r * vdim..(r + 1) * vdim], ms);
+                    s_sum[r] *= ms;
+                }
+                m[r] = mnew;
+                let arr: &mut [f32; 64] = row.try_into().unwrap();
+                let tot = softmax_tile_neon(arr, mnew);
+                s_sum[r] = (f64::from(s_sum[r]) + tot) as f32;
+            }
+            v_rows_neon(
+                &kq[r0 * 64..],
+                values,
+                ic,
+                kv_tile,
+                act,
+                vdim,
+                &mut vkq[r0 * vdim..],
+            );
+        }
+        ic += 64;
+    }
+    let mut out = Vec::with_capacity(nr);
+    for r in 0..nr {
+        let v = &mut vkq[r * vdim..(r + 1) * vdim];
+        let mut ms = 1.0f32;
+        let mut vs = 1.0f32;
+        if sinks[r] > m[r] {
+            ms = expf(m[r] - sinks[r]);
+            flash_rescale(v, ms);
+        } else {
+            vs = expf(sinks[r] - m[r]);
+        }
+        s_sum[r] = s_sum[r].mul_add(ms, vs);
+        let inv = if s_sum[r] == 0.0 { 0.0 } else { 1.0 / s_sum[r] };
+        flash_rescale(v, inv);
+        out.push(v.to_vec());
+    }
+    out
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod grouped_tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn sym(&mut self, a: f32) -> f32 {
+            ((self.next() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * a
+        }
+    }
+
+    fn f16v(x: f32) -> f32 {
+        half::f16::from_f32(x).to_f32()
+    }
+
+    /// The row-grouped kernel equals the per-row scalar mirror for every row,
+    /// across row counts (1, 3, 5, 8, 64), KV counts (1..192, partial tiles),
+    /// q lengths with and without a d tail, value tails, and different causal
+    /// bounds per row.
+    #[test]
+    fn grouped_head_matches_scalar_rows() {
+        let mut rng = Rng(0xfeed_face_cafe_1234);
+        let cases = [
+            (1usize, 1usize, 576usize, 8usize),
+            (3, 63, 576, 512),
+            (8, 64, 576, 512),
+            (5, 65, 574, 512),
+            (64, 130, 576, 512),
+            (64, 192, 576, 64),
+            (5, 64, 576, 512),
+            (5, 65, 576, 512),
+            (6, 65, 576, 512),
+            (7, 130, 576, 512),
+            (5, 130, 574, 512),
+            (5, 65, 574, 8),
+        ];
+        for (case, (nrows, n_kv, qlen, vdim)) in cases.into_iter().enumerate() {
+            let qs: Vec<Vec<f32>> = (0..nrows)
+                .map(|_| (0..qlen).map(|_| rng.sym(1.0)).collect())
+                .collect();
+            let keys: Vec<Vec<f32>> = (0..n_kv)
+                .map(|_| (0..qlen).map(|_| f16v(rng.sym(1.0))).collect())
+                .collect();
+            let key_refs: Vec<&[f32]> = keys.iter().map(|k| k.as_slice()).collect();
+            let values: Vec<&[f32]> = keys.iter().map(|k| &k[..vdim]).collect();
+            let qrefs: Vec<&[f32]> = qs.iter().map(|q| q.as_slice()).collect();
+            // Increasing causal bounds: rows have different visible prefixes.
+            let vis: Vec<usize> = (0..nrows)
+                .map(|i| (((i + 1) * n_kv) / nrows).max(1))
+                .collect();
+            let sinks: Vec<f32> = (0..nrows).map(|i| (i % 3) as f32 * 0.5 - 0.5).collect();
+            let want =
+                flash_tiled_head_scalar(&qrefs, &key_refs, &values, &vis, vdim, &sinks, 0.0625);
+            let mut kt = KTiles::new(qlen);
+            kt.fill(&key_refs);
+            let got =
+                flash_tiled_head_kt(&qrefs, &kt, &key_refs, &values, &vis, vdim, &sinks, 0.0625);
+            for r in 0..nrows {
+                for d in 0..vdim {
+                    assert_eq!(
+                        got[r][d].to_bits(),
+                        want[r][d].to_bits(),
+                        "case {case} ({nrows} rows, {n_kv} kv, qlen {qlen}, vdim {vdim}) row {r} lane {d}"
+                    );
+                }
             }
         }
     }
