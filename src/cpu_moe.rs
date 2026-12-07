@@ -195,6 +195,15 @@ pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX) -> Option<f32> 
     match ty {
         GgmlType::Q6K => neon::dot_q6k_q8(src, qx),
         GgmlType::Q4K => neon::dot_q4k_q8(src, qx),
+        GgmlType::Q8_0 => neon::dot_q8_0_q8(src, qx),
+        GgmlType::Q5K => neon::dot_q5k_q8(src, qx),
+        GgmlType::Iq2Xxs => neon::dot_iq2xxs_q8(src, qx),
+        GgmlType::Iq2Xs => neon::dot_iq2xs_q8(src, qx),
+        GgmlType::Iq3Xxs => neon::dot_iq3xxs_q8(src, qx),
+        GgmlType::Iq2S => neon::dot_iq2s_q8(src, qx),
+        GgmlType::Iq3S => neon::dot_iq3s_q8(src, qx),
+        GgmlType::Iq1S => neon::dot_iq1s_q8(src, qx),
+        GgmlType::Iq1M => neon::dot_iq1m_q8(src, qx),
         _ => None,
     }
 }
@@ -298,6 +307,8 @@ pub(crate) fn dot_scalar(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
         | GgmlType::Nvfp4
         | GgmlType::Iq2Xxs
         | GgmlType::Iq2Xs
+        | GgmlType::Iq1S
+        | GgmlType::Iq1M
         | GgmlType::Iq4Nl => {
             let mut tmp = vec![0.0f32; x.len()];
             crate::quant::dequant(ty, src, &mut tmp).expect("validated row buffer");
@@ -1471,6 +1482,87 @@ mod neon {
         Some(unsafe { dot_q4k_q8_dotprod(src, qx) })
     }
 
+    /// Q8_0 blocks (34 bytes: f16 scale + 32 i8 weights).
+    pub fn dot_q8_0_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_q8_0_q8_dotprod(src, qx) })
+    }
+
+    /// Q5_K superblocks (176-byte blocks).
+    pub fn dot_q5k_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_q5k_q8_dotprod(src, qx) })
+    }
+
+    /// IQ2_XXS superblocks (66 bytes): 256-entry u64 grids + USDOT.
+    pub fn dot_iq2xxs_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_iq2xxs_q8_dotprod(src, qx) })
+    }
+
+    /// IQ2_XS superblocks (74 bytes): 512-entry u64 grids + USDOT.
+    pub fn dot_iq2xs_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_iq2xs_q8_dotprod(src, qx) })
+    }
+
+    /// IQ3_XXS superblocks (98 bytes): 256-entry grid expansion + USDOT.
+    pub fn dot_iq3xxs_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_iq3xxs_q8_dotprod(src, qx) })
+    }
+
+    /// IQ2_S superblocks (82 bytes): 1024-entry u64 grids + USDOT.
+    pub fn dot_iq2s_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_iq2s_q8_dotprod(src, qx) })
+    }
+
+    /// IQ3_S superblocks (110 bytes): 512-entry grid expansion + USDOT.
+    pub fn dot_iq3s_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_iq3s_q8_dotprod(src, qx) })
+    }
+
+    /// IQ1_S superblocks (50 bytes): 2048-entry i8 grids + a ±1/8 offset.
+    pub fn dot_iq1s_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_iq1s_q8_dotprod(src, qx) })
+    }
+
+    /// IQ1_M superblocks (56 bytes): IQ1_S grids with two 3-bit scales per 32 values.
+    pub fn dot_iq1m_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_iq1m_q8_dotprod(src, qx) })
+    }
+
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_q4k_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         unsafe {
@@ -1513,6 +1605,423 @@ mod neon {
                 }
             }
             sum - min_acc
+        }
+    }
+
+    /// Q8_0 blocks (34 bytes: f16 scale + 32 i8 weights) against per-32 Q8 activations.
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_q8_0_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        unsafe {
+            let nb = qx.qs.len() / 32;
+            debug_assert!(src.len() >= nb * 34);
+            let zero = vdupq_n_s32(0);
+            let mut sum = 0.0f32;
+            let mut qp = qx.qs.as_ptr();
+            let dp = qx.d.as_ptr();
+            for b in 0..nb {
+                let p = src.as_ptr().add(b * 34);
+                let d = f16::from_le_bytes([*p, *p.add(1)]).to_f32() * *dp.add(b);
+                let dot0 = vaddvq_s32(vdotq_s32(
+                    zero,
+                    vld1q_s8(p.add(2) as *const i8),
+                    vld1q_s8(qp),
+                ));
+                let dot1 = vaddvq_s32(vdotq_s32(
+                    zero,
+                    vld1q_s8(p.add(18) as *const i8),
+                    vld1q_s8(qp.add(16)),
+                ));
+                sum += d * ((dot0 + dot1) as f32);
+                qp = qp.add(32);
+            }
+            sum
+        }
+    }
+
+    /// Q5_K superblocks against per-32 Q8 activations, mirroring `avx2::dot_q5k_q8`:
+    /// low nibbles plus the fifth high bit, a per-sub-block scale, and the
+    /// `dmin * min * bsum` correction.
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_q5k_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        unsafe {
+            let nsb = qx.qs.len() / 256;
+            debug_assert!(src.len() >= nsb * 176);
+            let lo4 = vdupq_n_u8(0x0F);
+            let one = vdupq_n_u8(1);
+            let zero = vdupq_n_s32(0);
+            let mut sum = 0.0f32;
+            let mut min_acc = 0.0f32;
+            let mut qp = qx.qs.as_ptr();
+            let dp = qx.d.as_ptr();
+            let bp = qx.bsum.as_ptr();
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 176);
+                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+                let dmin = f16::from_le_bytes([*b.add(2), *b.add(3)]).to_f32();
+                let scales = std::slice::from_raw_parts(b.add(4), 12);
+                let qh = b.add(16);
+                let qs = b.add(48);
+                for s in 0..8usize {
+                    let (sc, m) = scale_min_k4(s, scales);
+                    let nibbles = qs.add(32 * (s / 2));
+                    let scale = d * (sc as f32) * *dp.add(sb * 8 + s);
+                    for half in 0..2usize {
+                        let raw = vld1q_u8(nibbles.add(half * 16));
+                        let nib = if s & 1 == 0 {
+                            vandq_u8(raw, lo4)
+                        } else {
+                            vshrq_n_u8(raw, 4)
+                        };
+                        let hi = vandq_u8(
+                            vshlq_u8(vld1q_u8(qh.add(half * 16)), vdupq_n_s8(-(s as i8))),
+                            one,
+                        );
+                        let w = vorrq_u8(nib, vshlq_n_u8(hi, 4));
+                        let dot = vaddvq_s32(vdotq_s32(
+                            zero,
+                            vreinterpretq_s8_u8(w),
+                            vld1q_s8(qp.add(half * 16)),
+                        ));
+                        sum += (dot as f32) * scale;
+                    }
+                    min_acc += dmin * (m as f32) * *bp.add(sb * 8 + s);
+                    qp = qp.add(32);
+                }
+            }
+            sum - min_acc
+        }
+    }
+
+    /// Signed dot of 8 expanded i8 grid values against 8 activations.
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_grid8(w: &[i8; 8], qp: *const i8, zero: int32x2_t) -> f32 {
+        unsafe { vaddv_s32(vdot_s32(zero, vld1_s8(w.as_ptr()), vld1_s8(qp))) as f32 }
+    }
+
+    /// Signed dot of a 32-value expanded i8 grid against one activation block.
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_grid32(w: &[i8; 32], qp: *const i8, zero: int32x4_t) -> f32 {
+        unsafe {
+            let x0 = vld1q_s8(qp);
+            let x1 = vld1q_s8(qp.add(16));
+            let d0 = vaddvq_s32(vdotq_s32(zero, vld1q_s8(w.as_ptr()), x0));
+            let d1 = vaddvq_s32(vdotq_s32(zero, vld1q_s8(w.as_ptr().add(16)), x1));
+            (d0 + d1) as f32
+        }
+    }
+
+    /// IQ2_XXS superblocks: 256-entry u64 grids expanded to i8, signs from `ksign`.
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_iq2xxs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        use model_loader::iq_grids::IQ2XXS_GRID;
+        unsafe {
+            let nsb = qx.d.len() / 8;
+            debug_assert!(src.len() >= nsb * 66);
+            let zero = vdupq_n_s32(0);
+            let mut sum = 0.0f32;
+            let mut qp = qx.qs.as_ptr();
+            let dp = qx.d.as_ptr();
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 66);
+                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+                for ib in 0..8usize {
+                    let q = b.add(2 + 8 * ib);
+                    let aux1 = u32::from_le_bytes([*q.add(4), *q.add(5), *q.add(6), *q.add(7)]);
+                    let db = d * (0.5 + (aux1 >> 28) as f32) * 0.25 * *dp.add(sb * 8 + ib);
+                    let mut w = [0i8; 32];
+                    for l in 0..4usize {
+                        let grid = IQ2XXS_GRID[*q.add(l) as usize].to_le_bytes();
+                        let sg = crate::quant::ksign(((aux1 >> (7 * l)) & 127) as usize);
+                        for j in 0..8 {
+                            w[8 * l + j] = (grid[j] as i8).wrapping_mul(if sg & (1 << j) != 0 {
+                                -1
+                            } else {
+                                1
+                            });
+                        }
+                    }
+                    sum += db * dot_grid32(&w, qp, zero);
+                    qp = qp.add(32);
+                }
+            }
+            sum
+        }
+    }
+
+    /// IQ2_XS superblocks: 512-entry u64 grids, 9-bit grid index + 7-bit sign index.
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_iq2xs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        use model_loader::iq_grids::IQ2XS_GRID;
+        unsafe {
+            let nsb = qx.d.len() / 8;
+            debug_assert!(src.len() >= nsb * 74);
+            let zero = vdup_n_s32(0);
+            let mut sum = 0.0f32;
+            let mut qp = qx.qs.as_ptr();
+            let dp = qx.d.as_ptr();
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 74);
+                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+                for ib in 0..8usize {
+                    for l in 0..4usize {
+                        let k = 4 * ib + l;
+                        let q = u16::from_le_bytes([*b.add(2 + 2 * k), *b.add(2 + 2 * k + 1)]);
+                        let grid = IQ2XS_GRID[(q & 511) as usize].to_le_bytes();
+                        let sg = crate::quant::ksign((q >> 9) as usize);
+                        let mut w = [0i8; 8];
+                        for j in 0..8 {
+                            w[j] = (grid[j] as i8).wrapping_mul(if sg & (1 << j) != 0 {
+                                -1
+                            } else {
+                                1
+                            });
+                        }
+                        let sc = *b.add(66 + ib);
+                        let base = d
+                            * (0.5
+                                + if l < 2 {
+                                    (sc & 0xF) as f32
+                                } else {
+                                    (sc >> 4) as f32
+                                })
+                            * 0.25
+                            * *dp.add(sb * 8 + ib);
+                        sum += base * dot_grid8(&w, qp.add(8 * l), zero);
+                    }
+                    qp = qp.add(32);
+                }
+            }
+            sum
+        }
+    }
+
+    /// IQ3_XXS superblocks: 256-entry grid expansion, 7-bit sign indices into `ksign`.
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_iq3xxs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        use model_loader::iq_grids::IQ3XXS_GRID;
+        unsafe {
+            let nsb = qx.d.len() / 8;
+            debug_assert!(src.len() >= nsb * 98);
+            let zero = vdupq_n_s32(0);
+            let mut sum = 0.0f32;
+            let mut qp = qx.qs.as_ptr();
+            let dp = qx.d.as_ptr();
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 98);
+                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+                for s in 0..8usize {
+                    let qs = b.add(2 + 8 * s);
+                    let aux = u32::from_le_bytes([
+                        *b.add(66 + 4 * s),
+                        *b.add(67 + 4 * s),
+                        *b.add(68 + 4 * s),
+                        *b.add(69 + 4 * s),
+                    ]);
+                    let mut w = [0i8; 32];
+                    for l in 0..4usize {
+                        let g1 = IQ3XXS_GRID[*qs.add(2 * l) as usize].to_le_bytes();
+                        let g2 = IQ3XXS_GRID[*qs.add(2 * l + 1) as usize].to_le_bytes();
+                        let sg = SIGN_LUT
+                            [crate::quant::ksign(((aux >> (7 * l)) & 127) as usize) as usize]
+                            .to_le_bytes();
+                        for j in 0..4 {
+                            w[8 * l + j] = (g1[j] as i8).wrapping_mul(sg[j] as i8);
+                            w[8 * l + 4 + j] = (g2[j] as i8).wrapping_mul(sg[j + 4] as i8);
+                        }
+                    }
+                    let scale = d * (0.5 + (aux >> 28) as f32) * 0.5 * *dp.add(sb * 8 + s);
+                    sum += scale * dot_grid32(&w, qp, zero);
+                    qp = qp.add(32);
+                }
+            }
+            sum
+        }
+    }
+
+    /// IQ2_S superblocks: 1024-entry u64 grids, 10-bit grid index and a shared high byte.
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_iq2s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        use model_loader::iq_grids::IQ2S_GRID;
+        unsafe {
+            let nsb = qx.d.len() / 8;
+            debug_assert!(src.len() >= nsb * 82);
+            let zero = vdup_n_s32(0);
+            let mut sum = 0.0f32;
+            let mut qp = qx.qs.as_ptr();
+            let dp = qx.d.as_ptr();
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 82);
+                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+                for s in 0..8usize {
+                    for l in 0..4usize {
+                        let idx = *b.add(2 + 4 * s + l) as usize
+                            | (((*b.add(66 + s) as usize) << (8 - 2 * l)) & 0x300);
+                        let grid = IQ2S_GRID[idx].to_le_bytes();
+                        let sg = *b.add(34 + 4 * s + l);
+                        let mut w = [0i8; 8];
+                        for j in 0..8 {
+                            w[j] = (grid[j] as i8).wrapping_mul(if sg & (1 << j) != 0 {
+                                -1
+                            } else {
+                                1
+                            });
+                        }
+                        let base = d
+                            * (0.5
+                                + if l < 2 {
+                                    (*b.add(74 + s) & 0xF) as f32
+                                } else {
+                                    (*b.add(74 + s) >> 4) as f32
+                                })
+                            * 0.25
+                            * *dp.add(sb * 8 + s);
+                        sum += base * dot_grid8(&w, qp.add(8 * l), zero);
+                    }
+                    qp = qp.add(32);
+                }
+            }
+            sum
+        }
+    }
+
+    /// IQ3_S superblocks: 512-entry grid expansion with a per-32-block scale.
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_iq3s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        use model_loader::iq_grids::IQ3S_GRID;
+        unsafe {
+            let nsb = qx.d.len() / 8;
+            debug_assert!(src.len() >= nsb * 110);
+            let zero = vdupq_n_s32(0);
+            let mut sum = 0.0f32;
+            let mut qp = qx.qs.as_ptr();
+            let dp = qx.d.as_ptr();
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 110);
+                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+                for s in 0..8usize {
+                    let qs = b.add(2 + 8 * s);
+                    let qh = *b.add(66 + s) as u32;
+                    let signs = b.add(74 + 4 * s);
+                    let mut w = [0i8; 32];
+                    for l in 0..4usize {
+                        let i1 = *qs.add(2 * l) as usize | ((qh << (8 - 2 * l)) & 256) as usize;
+                        let i2 = *qs.add(2 * l + 1) as usize | ((qh << (7 - 2 * l)) & 256) as usize;
+                        let g1 = IQ3S_GRID[i1].to_le_bytes();
+                        let g2 = IQ3S_GRID[i2].to_le_bytes();
+                        let sg = SIGN_LUT[*signs.add(l) as usize].to_le_bytes();
+                        for j in 0..4 {
+                            w[8 * l + j] = (g1[j] as i8).wrapping_mul(sg[j] as i8);
+                            w[8 * l + 4 + j] = (g2[j] as i8).wrapping_mul(sg[j + 4] as i8);
+                        }
+                    }
+                    let sc = 1.0 + 2.0 * ((*b.add(106 + s / 2) >> (4 * (s % 2))) & 0xF) as f32;
+                    sum += d * sc * *dp.add(sb * 8 + s) * dot_grid32(&w, qp, zero);
+                    qp = qp.add(32);
+                }
+            }
+            sum
+        }
+    }
+
+    /// IQ1_S superblocks: 2048-entry i8 grids scaled to `8*grid ± 1` so the ±1/8 offset
+    /// stays in integer arithmetic; the final scale carries the `1/8`.
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_iq1s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        use model_loader::iq_grids::IQ1S_GRID;
+        unsafe {
+            let nsb = qx.d.len() / 8;
+            debug_assert!(src.len() >= nsb * 50);
+            let zero = vdup_n_s32(0);
+            let mut sum = 0.0f32;
+            let mut qp = qx.qs.as_ptr();
+            let dp = qx.d.as_ptr();
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 50);
+                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+                for ib in 0..8usize {
+                    let h = u16::from_le_bytes([*b.add(34 + 2 * ib), *b.add(35 + 2 * ib)]);
+                    let scale =
+                        d * (2 * ((h >> 12) & 7) as u32 + 1) as f32 * 0.125 * *dp.add(sb * 8 + ib);
+                    let delta = if h & 0x8000 != 0 { -1i8 } else { 1i8 };
+                    for l in 0..4usize {
+                        let idx =
+                            *b.add(2 + 4 * ib + l) as usize | (((h >> (3 * l)) & 7) as usize) << 8;
+                        let grid = IQ1S_GRID[idx].to_le_bytes();
+                        let mut w = [0i8; 8];
+                        for j in 0..8 {
+                            w[j] = (grid[j] as i8).wrapping_mul(8).wrapping_add(delta);
+                        }
+                        sum += scale * dot_grid8(&w, qp.add(8 * l), zero);
+                    }
+                    qp = qp.add(32);
+                }
+            }
+            sum
+        }
+    }
+
+    /// IQ1_M superblocks: IQ1_S grids with two 3-bit scales per 32 values and per-group
+    /// sign offsets.
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_iq1m_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        use model_loader::iq_grids::IQ1S_GRID;
+        unsafe {
+            let nsb = qx.d.len() / 8;
+            debug_assert!(src.len() >= nsb * 56);
+            let zero = vdup_n_s32(0);
+            let mut sum = 0.0f32;
+            let mut qp = qx.qs.as_ptr();
+            let dp = qx.d.as_ptr();
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 56);
+                let sc = [
+                    u16::from_le_bytes([*b.add(48), *b.add(49)]),
+                    u16::from_le_bytes([*b.add(50), *b.add(51)]),
+                    u16::from_le_bytes([*b.add(52), *b.add(53)]),
+                    u16::from_le_bytes([*b.add(54), *b.add(55)]),
+                ];
+                let d_bits = (sc[0] >> 12)
+                    | ((sc[1] >> 8) & 0x00f0)
+                    | ((sc[2] >> 4) & 0x0f00)
+                    | (sc[3] & 0xf000);
+                let d = f16::from_bits(d_bits).to_f32();
+                for ib in 0..8usize {
+                    let dx = *dp.add(sb * 8 + ib);
+                    let dl1 = d
+                        * (2 * ((sc[ib / 2] >> (6 * (ib % 2))) & 7) as u32 + 1) as f32
+                        * 0.125
+                        * dx;
+                    let dl2 = d
+                        * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7) as u32 + 1) as f32
+                        * 0.125
+                        * dx;
+                    let h0 = *b.add(32 + 2 * ib) as u32;
+                    let h1 = *b.add(33 + 2 * ib) as u32;
+                    let idx = [
+                        *b.add(4 * ib) as usize | ((h0 << 8) & 0x700) as usize,
+                        *b.add(4 * ib + 1) as usize | ((h0 << 4) & 0x700) as usize,
+                        *b.add(4 * ib + 2) as usize | ((h1 << 8) & 0x700) as usize,
+                        *b.add(4 * ib + 3) as usize | ((h1 << 4) & 0x700) as usize,
+                    ];
+                    let delta = [
+                        if h0 & 0x08 != 0 { -1i8 } else { 1i8 },
+                        if h0 & 0x80 != 0 { -1i8 } else { 1i8 },
+                        if h1 & 0x08 != 0 { -1i8 } else { 1i8 },
+                        if h1 & 0x80 != 0 { -1i8 } else { 1i8 },
+                    ];
+                    for l in 0..4usize {
+                        let grid = IQ1S_GRID[idx[l]].to_le_bytes();
+                        let mut w = [0i8; 8];
+                        for j in 0..8 {
+                            w[j] = (grid[j] as i8).wrapping_mul(8).wrapping_add(delta[l]);
+                        }
+                        let dl = if l < 2 { dl1 } else { dl2 };
+                        sum += dl * dot_grid8(&w, qp.add(8 * l), zero);
+                    }
+                    qp = qp.add(32);
+                }
+            }
+            sum
         }
     }
 
@@ -1768,6 +2277,85 @@ mod neon {
             let neon = unsafe { dot_q6k_q8_dotprod(&src, &qx) };
             let portable = dot(GgmlType::Q6K, &src, &x);
             assert!((neon - portable).abs() <= 1e-3 * portable.abs().max(1.0));
+        }
+
+        /// Synthetic blocks with valid f16 scales (random bytes alone can be NaN/Inf).
+        fn sample_typed(ty: GgmlType, blocks: usize) -> (Vec<u8>, QuantX) {
+            let (be, bb) = ty.block();
+            let mut state = 0x5bf0_36a8_5eb3_7f11u64 ^ ((ty.to_u32() as u64) << 32);
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let mut src: Vec<u8> = (0..blocks * bb).map(|_| next() as u8).collect();
+            for b in 0..blocks {
+                let blk = &mut src[b * bb..(b + 1) * bb];
+                match ty {
+                    GgmlType::Q5K => {
+                        blk[0..2].copy_from_slice(&f16::from_f32(0.25).to_le_bytes());
+                        blk[2..4].copy_from_slice(&f16::from_f32(0.125).to_le_bytes());
+                    }
+                    GgmlType::Iq1M => {
+                        // d is assembled from the top nibbles of the four u16 scales;
+                        // these spell f16(0.5) = 0x3800 while keeping random sub-scales.
+                        blk[48..50].copy_from_slice(&0x3123u16.to_le_bytes());
+                        blk[50..52].copy_from_slice(&0x8456u16.to_le_bytes());
+                        blk[52..54].copy_from_slice(&0x0789u16.to_le_bytes());
+                        blk[54..56].copy_from_slice(&0x0abcu16.to_le_bytes());
+                    }
+                    _ => blk[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes()),
+                }
+            }
+            let x: Vec<f32> = (0..blocks * be)
+                .map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) - 0.5)
+                .collect();
+            (src, QuantX::from_f32(&x))
+        }
+
+        /// Dequantized weight row dotted with the quantized activation in f64.
+        fn dequantized_dot(ty: GgmlType, src: &[u8], qx: &QuantX) -> (f64, f64) {
+            let mut w = vec![0.0f32; qx.d.len() * 32];
+            crate::quant::dequant(ty, src, &mut w).unwrap();
+            w.iter()
+                .zip(&qx.qs)
+                .enumerate()
+                .fold((0.0, 0.0), |(sum, abs), (i, (&w, &q))| {
+                    let p = w as f64 * (q as f32 * qx.d[i / 32]) as f64;
+                    (sum + p, abs + p.abs())
+                })
+        }
+
+        #[test]
+        fn new_kernels_match_the_dequantized_dot() {
+            if !dotprod_available() {
+                eprintln!("skipping: host has no DotProd support");
+                return;
+            }
+            for &ty in &[
+                GgmlType::Q8_0,
+                GgmlType::Q5K,
+                GgmlType::Iq1S,
+                GgmlType::Iq2Xxs,
+                GgmlType::Iq2Xs,
+                GgmlType::Iq3Xxs,
+                GgmlType::Iq1M,
+                GgmlType::Iq2S,
+                GgmlType::Iq3S,
+            ] {
+                let (src, qx) = sample_typed(ty, 4);
+                let got = super::super::neon_dot_q8(ty, &src, &qx)
+                    .unwrap_or_else(|| panic!("{ty:?}: no NEON kernel"));
+                let (expected, sum_abs) = dequantized_dot(ty, &src, &qx);
+                // Q5_K's min correction uses the f32 activation block sum (like AVX2).
+                let tol = if ty == GgmlType::Q5K { 5e-3 } else { 1e-4 };
+                let err = (got as f64 - expected).abs();
+                assert!(
+                    err <= tol * sum_abs.max(1.0),
+                    "{ty:?}: neon={got} dequant={expected} err={err}"
+                );
+            }
         }
     }
 }
