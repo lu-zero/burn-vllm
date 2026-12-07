@@ -204,6 +204,16 @@ fn main() -> Result<()> {
             }
             l
         };
+        if let Ok(path) = std::env::var("HY4_DUMP_LOGITS") {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            for v in &logits {
+                f.write_all(&v.to_le_bytes())?;
+            }
+        }
         for _ in 0..args.n {
             let next = logits
                 .iter()
@@ -214,6 +224,16 @@ fn main() -> Result<()> {
             print!("{} ", next);
             std::io::stdout().flush().ok();
             logits = model.forward(&mut st, next)?;
+            if let Ok(path) = std::env::var("HY4_DUMP_LOGITS") {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)?;
+                for v in &logits {
+                    f.write_all(&v.to_le_bytes())?;
+                }
+            }
         }
         println!();
         return Ok(());
