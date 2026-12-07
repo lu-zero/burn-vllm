@@ -257,6 +257,8 @@ pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX) -> Option<f32> 
         GgmlType::Q8_0 => neon::dot_q8_0_q8(src, qx),
         GgmlType::Q5_1 => neon::dot_q5_1_q8(src, qx),
         GgmlType::Iq4Nl => neon::dot_iq4nl_q8(src, qx),
+        GgmlType::Iq1S => neon::dot_iq1s_q8(src, qx),
+        GgmlType::Iq1M => neon::dot_iq1m_q8(src, qx),
         GgmlType::Iq3S => neon::dot_iq3s_q8(src, qx),
         GgmlType::Iq2S => neon::dot_iq2s_q8(src, qx),
         GgmlType::Iq2Xxs => neon::dot_iq2xxs_q8(src, qx),
@@ -1508,6 +1510,127 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 /// The accumulation order mirrors `dot_scalar` so results are bit-identical.
 #[cfg(target_arch = "aarch64")]
 mod neon {
+
+    /// IQ1_S superblocks (50 bytes): 2048-entry i8 grids + a ±1/8 offset.
+    pub fn dot_iq1s_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_iq1s_q8_dotprod(src, qx) })
+    }
+
+    /// IQ1_M superblocks (56 bytes): IQ1_S grids with two 3-bit scales per 32 values.
+    pub fn dot_iq1m_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_iq1m_q8_dotprod(src, qx) })
+    }
+
+    /// IQ1_S superblocks: 2048-entry i8 grids scaled to `8*grid ± 1` so the ±1/8 offset
+    /// stays in integer arithmetic; the final scale carries the `1/8`.
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_iq1s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        use model_loader::iq_grids::IQ1S_GRID;
+        unsafe {
+            let nsb = qx.d.len() / 8;
+            debug_assert!(src.len() >= nsb * 50);
+            let zero = vdup_n_s32(0);
+            let mut sum = 0.0f32;
+            let mut qp = qx.qs.as_ptr();
+            let dp = qx.d.as_ptr();
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 50);
+                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+                for ib in 0..8usize {
+                    let h = u16::from_le_bytes([*b.add(34 + 2 * ib), *b.add(35 + 2 * ib)]);
+                    let scale =
+                        d * (2 * ((h >> 12) & 7) as u32 + 1) as f32 * 0.125 * *dp.add(sb * 8 + ib);
+                    let delta = if h & 0x8000 != 0 { -1i8 } else { 1i8 };
+                    for l in 0..4usize {
+                        let idx =
+                            *b.add(2 + 4 * ib + l) as usize | (((h >> (3 * l)) & 7) as usize) << 8;
+                        let grid = IQ1S_GRID[idx].to_le_bytes();
+                        let mut w = [0i8; 8];
+                        for j in 0..8 {
+                            w[j] = (grid[j] as i8).wrapping_mul(8).wrapping_add(delta);
+                        }
+                        sum += scale * dot_grid8(&w, qp.add(8 * l), zero);
+                    }
+                    qp = qp.add(32);
+                }
+            }
+            sum
+        }
+    }
+
+    /// IQ1_M superblocks: IQ1_S grids with two 3-bit scales per 32 values and per-group
+    /// sign offsets.
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_iq1m_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        use model_loader::iq_grids::IQ1S_GRID;
+        unsafe {
+            let nsb = qx.d.len() / 8;
+            debug_assert!(src.len() >= nsb * 56);
+            let zero = vdup_n_s32(0);
+            let mut sum = 0.0f32;
+            let mut qp = qx.qs.as_ptr();
+            let dp = qx.d.as_ptr();
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 56);
+                let sc = [
+                    u16::from_le_bytes([*b.add(48), *b.add(49)]),
+                    u16::from_le_bytes([*b.add(50), *b.add(51)]),
+                    u16::from_le_bytes([*b.add(52), *b.add(53)]),
+                    u16::from_le_bytes([*b.add(54), *b.add(55)]),
+                ];
+                let d_bits = (sc[0] >> 12)
+                    | ((sc[1] >> 8) & 0x00f0)
+                    | ((sc[2] >> 4) & 0x0f00)
+                    | (sc[3] & 0xf000);
+                let d = f16::from_bits(d_bits).to_f32();
+                for ib in 0..8usize {
+                    let dx = *dp.add(sb * 8 + ib);
+                    let dl1 = d
+                        * (2 * ((sc[ib / 2] >> (6 * (ib % 2))) & 7) as u32 + 1) as f32
+                        * 0.125
+                        * dx;
+                    let dl2 = d
+                        * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7) as u32 + 1) as f32
+                        * 0.125
+                        * dx;
+                    let h0 = *b.add(32 + 2 * ib) as u32;
+                    let h1 = *b.add(33 + 2 * ib) as u32;
+                    let idx = [
+                        *b.add(4 * ib) as usize | ((h0 << 8) & 0x700) as usize,
+                        *b.add(4 * ib + 1) as usize | ((h0 << 4) & 0x700) as usize,
+                        *b.add(4 * ib + 2) as usize | ((h1 << 8) & 0x700) as usize,
+                        *b.add(4 * ib + 3) as usize | ((h1 << 4) & 0x700) as usize,
+                    ];
+                    let delta = [
+                        if h0 & 0x08 != 0 { -1i8 } else { 1i8 },
+                        if h0 & 0x80 != 0 { -1i8 } else { 1i8 },
+                        if h1 & 0x08 != 0 { -1i8 } else { 1i8 },
+                        if h1 & 0x80 != 0 { -1i8 } else { 1i8 },
+                    ];
+                    for l in 0..4usize {
+                        let grid = IQ1S_GRID[idx[l]].to_le_bytes();
+                        let mut w = [0i8; 8];
+                        for j in 0..8 {
+                            w[j] = (grid[j] as i8).wrapping_mul(8).wrapping_add(delta[l]);
+                        }
+                        let dl = if l < 2 { dl1 } else { dl2 };
+                        sum += dl * dot_grid8(&w, qp.add(8 * l), zero);
+                    }
+                    qp = qp.add(32);
+                }
+            }
+            sum
+        }
+    }
+
     use super::*;
     use std::arch::aarch64::*;
     use std::arch::is_aarch64_feature_detected;

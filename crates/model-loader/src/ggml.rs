@@ -5,7 +5,7 @@ use std::fmt;
 use half::f16;
 
 use crate::error::LayoutError;
-use crate::iq_grids::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID};
+use crate::iq_grids::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID};
 
 /// Storage block geometry for a [`GgmlType`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,6 +37,8 @@ pub enum GgmlType {
     Iq2Xxs,
     Iq2Xs,
     Iq4Nl,
+    Iq1S,
+    Iq1M,
 }
 
 impl GgmlType {
@@ -60,6 +62,8 @@ impl GgmlType {
         Self::Bf16,
         Self::Mxfp4,
         Self::Nvfp4,
+        Self::Iq1S,
+        Self::Iq1M,
     ];
 
     /// Decode a raw `ggml_type` u32 discriminant.
@@ -77,9 +81,11 @@ impl GgmlType {
             16 => Self::Iq2Xxs,
             17 => Self::Iq2Xs,
             18 => Self::Iq3Xxs,
+            19 => Self::Iq1S,
             20 => Self::Iq4Nl,
             21 => Self::Iq3S,
             22 => Self::Iq2S,
+            29 => Self::Iq1M,
             30 => Self::Bf16,
             39 => Self::Mxfp4,
             40 => Self::Nvfp4,
@@ -102,9 +108,11 @@ impl GgmlType {
             Self::Iq2Xxs => 16,
             Self::Iq2Xs => 17,
             Self::Iq3Xxs => 18,
+            Self::Iq1S => 19,
             Self::Iq4Nl => 20,
             Self::Iq3S => 21,
             Self::Iq2S => 22,
+            Self::Iq1M => 29,
             Self::Bf16 => 30,
             Self::Mxfp4 => 39,
             Self::Nvfp4 => 40,
@@ -132,6 +140,8 @@ impl GgmlType {
             Self::Iq2Xxs => "IQ2_XXS",
             Self::Iq2Xs => "IQ2_XS",
             Self::Iq4Nl => "IQ4_NL",
+            Self::Iq1S => "IQ1_S",
+            Self::Iq1M => "IQ1_M",
         }
     }
 
@@ -155,6 +165,8 @@ impl GgmlType {
             Self::Iq2Xxs => (256, 66),
             Self::Iq2Xs => (256, 74),
             Self::Iq4Nl => (32, 18),
+            Self::Iq1S => (256, 50),
+            Self::Iq1M => (256, 56),
         };
         BlockLayout {
             block_size,
@@ -376,6 +388,16 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), LayoutEr
                 iq2xs_block(b, y);
             }
         }
+        GgmlType::Iq1S => {
+            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
+                iq1s_block(b, y);
+            }
+        }
+        GgmlType::Iq1M => {
+            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
+                iq1m_block(b, y);
+            }
+        }
         GgmlType::Q5K => {
             for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
                 let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
@@ -592,6 +614,63 @@ fn iq2xs_block(b: &[u8], y: &mut [f32]) {
             for j in 0..8 {
                 let s = if sg & (1 << j) != 0 { -1.0 } else { 1.0 };
                 y[ib * 32 + l * 8 + j] = db[l / 2] * grid[j] as f32 * s;
+            }
+        }
+    }
+}
+
+/// IQ1_S: 50-byte block (f16 d, 32 grid-index bytes, 8 u16 high bits/scale/delta).
+fn iq1s_block(b: &[u8], y: &mut [f32]) {
+    let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+    let (qs, qh) = (&b[2..34], &b[34..50]);
+    for ib in 0..8 {
+        let h = u16::from_le_bytes([qh[2 * ib], qh[2 * ib + 1]]);
+        let dl = d * (2 * ((h >> 12) & 7) as u32 + 1) as f32;
+        let delta = if h & 0x8000 != 0 { -0.125 } else { 0.125 };
+        for l in 0..4 {
+            let idx = qs[4 * ib + l] as usize | (((h >> (3 * l)) & 7) as usize) << 8;
+            let grid = IQ1S_GRID[idx].to_le_bytes();
+            for j in 0..8 {
+                y[ib * 32 + l * 8 + j] = dl * (grid[j] as i8 as f32 + delta);
+            }
+        }
+    }
+}
+
+/// IQ1_M: 56-byte block (32 grid-index bytes, 16 high-bit bytes, 8 scale bytes).
+fn iq1m_block(b: &[u8], y: &mut [f32]) {
+    let (qs, qh, scales) = (&b[0..32], &b[32..48], &b[48..56]);
+    let sc = [
+        u16::from_le_bytes([scales[0], scales[1]]),
+        u16::from_le_bytes([scales[2], scales[3]]),
+        u16::from_le_bytes([scales[4], scales[5]]),
+        u16::from_le_bytes([scales[6], scales[7]]),
+    ];
+    let d_bits =
+        (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+    let d = f16::from_bits(d_bits).to_f32();
+    for ib in 0..8 {
+        let dl1 = d * (2 * ((sc[ib / 2] >> (6 * (ib % 2))) & 0x7) as u32 + 1) as f32;
+        let dl2 = d * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 0x7) as u32 + 1) as f32;
+        let h0 = qh[2 * ib] as u32;
+        let h1 = qh[2 * ib + 1] as u32;
+        let idx = [
+            qs[4 * ib] as usize | ((h0 << 8) & 0x700) as usize,
+            qs[4 * ib + 1] as usize | ((h0 << 4) & 0x700) as usize,
+            qs[4 * ib + 2] as usize | ((h1 << 8) & 0x700) as usize,
+            qs[4 * ib + 3] as usize | ((h1 << 4) & 0x700) as usize,
+        ];
+        let delta = [
+            if h0 & 0x08 != 0 { -0.125 } else { 0.125 },
+            if h0 & 0x80 != 0 { -0.125 } else { 0.125 },
+            if h1 & 0x08 != 0 { -0.125 } else { 0.125 },
+            if h1 & 0x80 != 0 { -0.125 } else { 0.125 },
+        ];
+        for l in 0..4 {
+            let grid = IQ1S_GRID[idx[l]].to_le_bytes();
+            let dl = if l < 2 { dl1 } else { dl2 };
+            for j in 0..8 {
+                y[ib * 32 + l * 8 + j] = dl * (grid[j] as i8 as f32 + delta[l]);
             }
         }
     }
@@ -841,6 +920,74 @@ mod tests {
         assert_eq!(
             iq2xs_out[0],
             0.125 * (IQ2XS_GRID[0].to_le_bytes()[0]) as f32
+        );
+    }
+
+    /// Golden values from llama.cpp's `dequantize_row_iq1_s` / `_m` (ggml-quants.c) on the
+    /// first block of real Kolibri-1.1 tensors.
+    #[test]
+    fn iq1_dequant_matches_llama_cpp() {
+        let iq1s: [u8; 50] = [
+            0x97, 0x0f, 0xfc, 0xef, 0xfd, 0x05, 0x3d, 0x04, 0x05, 0x24, 0x06, 0xcf, 0x04, 0x3a,
+            0x17, 0x86, 0xfe, 0xcf, 0x8e, 0x00, 0x1a, 0x05, 0x98, 0xf0, 0xd8, 0xfd, 0x10, 0x5b,
+            0x44, 0x89, 0xa2, 0x00, 0xd0, 0x1d, 0xda, 0x78, 0x21, 0x6b, 0x1c, 0x33, 0xa1, 0x36,
+            0x23, 0xc9, 0x19, 0x37, 0x0c, 0x99, 0xe2, 0xa8,
+        ];
+        let mut y = [0.0f32; 256];
+        iq1s_block(&iq1s, &mut y);
+        for (i, expected) in [
+            (0usize, 0.000868588686f32),
+            (32, 0.000752776861),
+            (100, -0.00283738971),
+            (127, 0.000405341387),
+            (128, -0.000521153212),
+            (200, 0.00121602416),
+            (255, -0.000289529562),
+        ] {
+            assert!(
+                (y[i] - expected).abs() < 1e-6,
+                "IQ1_S[{i}]: {} != {expected}",
+                y[i]
+            );
+        }
+        let sum: f64 = y.iter().map(|&v| v as f64).sum();
+        let sumsq: f64 = y.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        assert!((sum - 0.015287160813999999).abs() < 1e-5, "IQ1_S sum {sum}");
+        assert!(
+            (sumsq - 0.0007692803961503027).abs() < 1e-8,
+            "IQ1_S sumsq {sumsq}"
+        );
+
+        let iq1m: [u8; 56] = [
+            0x37, 0x85, 0xa9, 0xd3, 0x95, 0xa9, 0x98, 0xaf, 0xe4, 0xcf, 0x1d, 0x2f, 0xe9, 0xdd,
+            0x24, 0x76, 0x1f, 0xae, 0x29, 0x27, 0x70, 0x2f, 0x4f, 0xa4, 0xf4, 0x0c, 0xd9, 0x5b,
+            0xd3, 0x0b, 0xb6, 0x67, 0xaa, 0x0e, 0xe2, 0xc1, 0x6b, 0x1c, 0xda, 0x39, 0xff, 0x32,
+            0xb3, 0xe6, 0x5d, 0x63, 0xbe, 0x1b, 0x6c, 0x5b, 0x3e, 0x07, 0xdd, 0x46, 0x9d, 0x1d,
+        ];
+        let mut y = [0.0f32; 256];
+        iq1m_block(&iq1m, &mut y);
+        for (i, expected) in [
+            (0usize, -0.00993597507f32),
+            (31, -0.00944530964),
+            (32, 0.00134932995),
+            (100, -0.00110399723),
+            (127, 0.000858664513),
+            (128, 0.00944530964),
+            (200, -0.00944530964),
+            (255, -0.0111626387),
+        ] {
+            assert!(
+                (y[i] - expected).abs() < 1e-6,
+                "IQ1_M[{i}]: {} != {expected}",
+                y[i]
+            );
+        }
+        let sum: f64 = y.iter().map(|&v| v as f64).sum();
+        let sumsq: f64 = y.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        assert!((sum + 0.12561035118900002).abs() < 1e-5, "IQ1_M sum {sum}");
+        assert!(
+            (sumsq - 0.012165708859249311).abs() < 1e-7,
+            "IQ1_M sumsq {sumsq}"
         );
     }
 
