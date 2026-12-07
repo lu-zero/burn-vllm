@@ -309,6 +309,76 @@ fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
     );
     out
 }
+/// Reusable staging buffer for the grouped dispatches: one flat f32 buffer,
+/// taken out of the pool for a call and returned afterwards. Every element is
+/// written before it is read, so stale contents are never observed; this just
+/// keeps the multi-MB allocations from churning every layer.
+fn staging_pool() -> &'static std::sync::Mutex<Vec<f32>> {
+    static POOL: OnceLock<std::sync::Mutex<Vec<f32>>> = OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn pool_lock() -> std::sync::MutexGuard<'static, Vec<f32>> {
+    staging_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// [`matvec`] for several token activations at once: every weight row is read
+/// once and dotted against each activation with the same per-row kernel as
+/// `matvec`. Output is per token, `[rows]`.
+fn matvec_grouped(t: &TensorInfo, raw: &[u8], xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    ensure_dims(t, xs[0].len());
+    let cols = t.dims[0] as usize;
+    let rows = t.dims[1] as usize;
+    let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
+    let n = xs.len();
+    let qxs: Vec<Option<QuantX>> = xs
+        .iter()
+        .map(|x| {
+            (t.ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0)
+                .then(|| QuantX::from_f32(x))
+        })
+        .collect();
+    let mut pooled = pool_lock();
+    if pooled.len() < rows * n {
+        pooled.resize(rows * n, 0.0);
+    }
+    {
+        let flat = &mut pooled[..rows * n];
+        let chunk = rayon_chunk_size(rows);
+        flat.par_chunks_mut(chunk * n).enumerate().for_each_init(
+            || vec![0.0f32; cols],
+            |scratch, (ci, block)| {
+                for (k, out_row) in block.chunks_mut(n).enumerate() {
+                    let r = ci * chunk + k;
+                    let row = &raw[r * rb..(r + 1) * rb];
+                    for (ti, o) in out_row.iter_mut().enumerate() {
+                        *o = match &qxs[ti] {
+                            Some(qx) => dot_q8(t.ty, row, qx, &xs[ti]),
+                            None => {
+                                if t.ty == GgmlType::F32 {
+                                    crate::cpu_moe::dot_scalar(t.ty, row, &xs[ti])
+                                } else {
+                                    dequant(t.ty, row, scratch).expect("hy4: row length");
+                                    dot_dequant(t.ty, scratch, &xs[ti])
+                                }
+                            }
+                        };
+                    }
+                }
+            },
+        );
+    }
+    let mut out = vec![vec![0.0f32; rows]; n];
+    for (ti, o) in out.iter_mut().enumerate() {
+        for (r, v) in o.iter_mut().enumerate() {
+            *v = pooled[r * n + ti];
+        }
+    }
+    out
+}
+
 /// Per-tensor plan for `matvec_many`: row geometry plus the optional Q8_0 activation
 /// quantization. Reproduces `matvec`'s per-row math exactly.
 struct MatvecPlan {
@@ -556,47 +626,65 @@ fn experts_matvec_grouped_with(
     let n = xs.len();
     // Expert-major: one task streams an expert's rows once and dots them
     // against every token in that expert's group. Each task writes its own
-    // staging vector, so no two tasks touch the same element.
-    let mut staging: Vec<Vec<f32>> = groups
-        .iter()
-        .map(|g| vec![0.0f32; rows * g.len()])
-        .collect();
-    staging.par_iter_mut().enumerate().for_each_init(
-        || vec![0.0f32; cols],
-        |scratch, (e, out_e)| {
-            let grp = &groups[e];
-            if grp.is_empty() {
-                return;
-            }
-            let base = &raw[e * per..(e + 1) * per];
-            for r in 0..rows {
-                let row = &base[r * rb..(r + 1) * rb];
-                for (gi, &(ti, slot)) in grp.iter().enumerate() {
-                    // up/gate share one activation across a token's slots;
-                    // down consumes the per-slot swiglu output.
-                    let act = if per_slot {
-                        &xs[ti][slot * cols..(slot + 1) * cols]
-                    } else {
-                        &xs[ti]
-                    };
-                    let q8 = q8s.map(|q| {
-                        if per_slot {
-                            q[ti * n_used + slot].as_slice()
-                        } else {
-                            q[ti].as_slice()
-                        }
-                    });
-                    out_e[gi * rows + r] = expert_row_dot(t, row, scratch, q8, act);
+    // staging slice, so no two tasks touch the same element.
+    let offsets: Vec<usize> = {
+        let mut o = Vec::with_capacity(groups.len() + 1);
+        o.push(0usize);
+        for grp in groups {
+            o.push(o.last().copied().unwrap() + rows * grp.len());
+        }
+        o
+    };
+    let total = *offsets.last().unwrap();
+    let mut pooled = pool_lock();
+    if pooled.len() < total {
+        pooled.resize(total, 0.0);
+    }
+    {
+        let mut rest = &mut pooled[..total];
+        let mut slices: Vec<&mut [f32]> = Vec::with_capacity(groups.len());
+        for grp in groups {
+            let (a, b) = rest.split_at_mut(rows * grp.len());
+            slices.push(a);
+            rest = b;
+        }
+        slices.par_iter_mut().enumerate().for_each_init(
+            || vec![0.0f32; cols],
+            |scratch, (e, out_e)| {
+                let grp = &groups[e];
+                if grp.is_empty() {
+                    return;
                 }
-            }
-        },
-    );
+                let base = &raw[e * per..(e + 1) * per];
+                for r in 0..rows {
+                    let row = &base[r * rb..(r + 1) * rb];
+                    for (gi, &(ti, slot)) in grp.iter().enumerate() {
+                        // up/gate share one activation across a token's slots;
+                        // down consumes the per-slot swiglu output.
+                        let act = if per_slot {
+                            &xs[ti][slot * cols..(slot + 1) * cols]
+                        } else {
+                            &xs[ti]
+                        };
+                        let q8 = q8s.map(|q| {
+                            if per_slot {
+                                q[ti * n_used + slot].as_slice()
+                            } else {
+                                q[ti].as_slice()
+                            }
+                        });
+                        out_e[gi * rows + r] = expert_row_dot(t, row, scratch, q8, act);
+                    }
+                }
+            },
+        );
+    }
     // Scatter each token's slots back into its selection order.
     let mut out = vec![vec![0.0f32; n_used * rows]; n];
     for (e, grp) in groups.iter().enumerate() {
         for (gi, &(ti, slot)) in grp.iter().enumerate() {
             out[ti][slot * rows..(slot + 1) * rows]
-                .copy_from_slice(&staging[e][gi * rows..(gi + 1) * rows]);
+                .copy_from_slice(&pooled[offsets[e] + gi * rows..offsets[e] + (gi + 1) * rows]);
         }
     }
     out
@@ -1425,7 +1513,34 @@ fn moe_ffn_from_many(
     let downs = experts_matvec_grouped_slot(dt, draw, &groups, &acts_all, n_used);
     let rows_down = dt.dims[1] as usize;
 
-    // Per-token tail, exactly as `moe_ffn_from`.
+    // The rest of the MoE path streams its weights once per chunk as well:
+    // the routed-up projection and the shared expert use the same grouped
+    // row dispatch (same per-row kernels, same operands).
+    let mut summed_all: Vec<Vec<f32>> = vec![vec![0.0f32; rows_down]; n];
+    summed_all
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(ti, summed)| {
+            for (slot, d) in downs[ti].chunks_exact(rows_down).enumerate() {
+                let w = weights_all[ti][slot];
+                for (s, &v) in summed.iter_mut().zip(d) {
+                    *s += w * v;
+                }
+            }
+        });
+    let (rt, rraw) = tensor(g, &format!("{b}ffn_routed_up.weight"))?;
+    let routed_up_all = matvec_grouped(rt, rraw, &summed_all);
+    let (sgt, sgraw) = tensor(g, &format!("{b}ffn_gate_shexp.weight"))?;
+    let (sut, suraw) = tensor(g, &format!("{b}ffn_up_shexp.weight"))?;
+    let sg_all = matvec_grouped(sgt, sgraw, xs);
+    let su_all = matvec_grouped(sut, suraw, xs);
+    let sa_all: Vec<Vec<f32>> = (0..n)
+        .into_par_iter()
+        .map(|ti| swiglu_split(&sg_all[ti], &su_all[ti]))
+        .collect();
+    let (sdt, sd_raw) = tensor(g, &format!("{b}ffn_down_shexp.weight"))?;
+    let shared_all = matvec_grouped(sdt, sd_raw, &sa_all);
+
     let mut outs = Vec::with_capacity(n);
     for ti in 0..n {
         if dbg {
@@ -1456,43 +1571,15 @@ fn moe_ffn_from_many(
                     &downs[ti][slot * rows_down..(slot + 1) * rows_down],
                 );
             }
+            dump("moe_summed", &summed_all[ti]);
+            dump("moe_routed_up", &routed_up_all[ti]);
+            dump("moe_sh_gate", &sg_all[ti]);
+            dump("moe_sh_up", &su_all[ti]);
+            dump("moe_sh_act", &sa_all[ti]);
+            dump("moe_shared", &shared_all[ti]);
         }
-        let mut summed = vec![0.0f32; rows_down];
-        for (slot, d) in downs[ti].chunks_exact(rows_down).enumerate() {
-            let w = weights_all[ti][slot];
-            for (s, &v) in summed.iter_mut().zip(d) {
-                *s += w * v;
-            }
-        }
-        if dbg {
-            DUMP_POS.store(poss[ti], Ordering::Relaxed);
-            dump("moe_summed", &summed);
-        }
-        let mut out = mv(g, &format!("{b}ffn_routed_up.weight"), &summed)?;
-        if dbg {
-            dump("moe_routed_up", &out);
-        }
-        let x = &xs[ti];
-        let (sg, su) = if mv_many_enabled() {
-            let (st, sraw) = tensor(g, &format!("{b}ffn_gate_shexp.weight"))?;
-            let (sut, suraw) = tensor(g, &format!("{b}ffn_up_shexp.weight"))?;
-            let mut outs = matvec_many(&[(st, sraw), (sut, suraw)], &[x, x]).into_iter();
-            (outs.next().unwrap(), outs.next().unwrap())
-        } else {
-            (
-                mv(g, &format!("{b}ffn_gate_shexp.weight"), x)?,
-                mv(g, &format!("{b}ffn_up_shexp.weight"), x)?,
-            )
-        };
-        let sa = swiglu_split(&sg, &su);
-        let shared = mv(g, &format!("{b}ffn_down_shexp.weight"), &sa)?;
-        if dbg {
-            dump("moe_sh_gate", &sg);
-            dump("moe_sh_up", &su);
-            dump("moe_sh_act", &sa);
-            dump("moe_shared", &shared);
-        }
-        for (o, &v) in out.iter_mut().zip(&shared) {
+        let mut out = routed_up_all[ti].clone();
+        for (o, &v) in out.iter_mut().zip(&shared_all[ti]) {
             *o += v;
         }
         outs.push(out);
@@ -2660,6 +2747,32 @@ mod tests {
                 assert_bits(&ups[ti][slot * rows..(slot + 1) * rows], &wu[slot]);
                 assert_bits(&gates[ti][slot * rows..(slot + 1) * rows], &wg[slot]);
             }
+        }
+
+        // Tail path (routed-up / shared expert): grouped plain matvec.
+        let tf32_tail = info("tail_f32", GgmlType::F32, vec![cols as u64, rows as u64]);
+        let tail_f32: Vec<u8> = (0..rows * cols)
+            .flat_map(|i| ((i as f32) * 0.002 - 1.0).to_le_bytes())
+            .collect();
+        for (t, raw) in [(&tf32_tail, &tail_f32), (&tq4, &q4_raw)] {
+            let tail = matvec_grouped(t, raw, &xs);
+            for ti in 0..n_tok {
+                assert_bits(&tail[ti], &matvec(t, raw, &xs[ti]));
+            }
+        }
+        let tq8 = info("tail_q8", GgmlType::Q8_0, vec![cols as u64, rows as u64]);
+        let mut q8_raw = Vec::new();
+        for r in 0..rows {
+            for blk in 0..cols / 32 {
+                q8_raw.extend_from_slice(&half::f16::from_f32(0.25 + 0.5 * r as f32).to_le_bytes());
+                for j in 0..32 {
+                    q8_raw.push((j as i8).wrapping_sub(16).wrapping_add((r + blk) as i8) as u8);
+                }
+            }
+        }
+        let tail = matvec_grouped(&tq8, &q8_raw, &xs);
+        for ti in 0..n_tok {
+            assert_bits(&tail[ti], &matvec(&tq8, &q8_raw, &xs[ti]));
         }
     }
 
