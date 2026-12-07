@@ -104,6 +104,26 @@ pub fn generate(
     let stats0 = model.stats.clone();
 
     let t1 = Instant::now();
+    // Parity plumbing: append each logits row (prefill + every decode step)
+    // as raw little-endian f32 when HY4_DUMP_LOGITS points at a file.
+    let logits_dump: Option<std::path::PathBuf> = std::env::var("HY4_DUMP_LOGITS")
+        .ok()
+        .map(std::path::PathBuf::from);
+    let dump_row = |logits: &[f32]| {
+        if let Some(path) = &logits_dump {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                for v in logits {
+                    let _ = f.write_all(&v.to_le_bytes());
+                }
+            }
+        }
+    };
+    dump_row(&logits);
     let mut generated = 0usize;
     let mut emit = |next: u32| -> Result<bool> {
         if p.stop.contains(&next) {
@@ -163,6 +183,7 @@ pub fn generate(
                     break;
                 }
                 logits = model.forward(&[next], st)?;
+                dump_row(&logits);
             }
         }
     }

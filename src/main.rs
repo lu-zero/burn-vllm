@@ -1,4 +1,5 @@
 mod cpu_moe;
+mod fa_exact;
 mod generate;
 mod gpu;
 mod hy4;
@@ -194,15 +195,39 @@ fn main() -> Result<()> {
         let model = hy4_model::Model::new(&gguf, cfg, shard2)?;
         let mut st = hy4_model::State::new(model.config());
         // Batched prompt prefill is opt-in: the default path is unchanged.
+        // With HY4_FA_EXACT the oracle's own arithmetic is reproduced, and
+        // that arithmetic is shaped by the batch: a prompt of up to 128
+        // tokens fits one oracle ubatch, so the exact mode mirrors that shape
+        // (see fa_exact's module docs).
+        let exact_prompt_batch = fa_exact::enabled() && prompt.len() > 1;
         let mut logits = if hy4_model::prefill_batch_enabled() {
             model.forward_prompt_batch(&mut st, &prompt)?
+        } else if exact_prompt_batch {
+            // Mirror the oracle's ubatch split: one FA graph per ubatch.
+            let mut l = Vec::new();
+            for chunk in prompt.chunks(fa_exact::UBATCH) {
+                l = model.forward_prompt_batch_with(&mut st, chunk, chunk.len())?;
+            }
+            l
         } else {
+            st.fa_ubatch = prompt.len();
             let mut l = Vec::new();
             for &t in &prompt {
                 l = model.forward(&mut st, t)?;
             }
             l
         };
+        st.fa_ubatch = 1;
+        if let Ok(path) = std::env::var("HY4_DUMP_LOGITS") {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            for v in &logits {
+                f.write_all(&v.to_le_bytes())?;
+            }
+        }
         for _ in 0..args.n {
             let next = logits
                 .iter()
@@ -213,6 +238,16 @@ fn main() -> Result<()> {
             print!("{} ", next);
             std::io::stdout().flush().ok();
             logits = model.forward(&mut st, next)?;
+            if let Ok(path) = std::env::var("HY4_DUMP_LOGITS") {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)?;
+                for v in &logits {
+                    f.write_all(&v.to_le_bytes())?;
+                }
+            }
         }
         println!();
         return Ok(());
