@@ -32,7 +32,8 @@
 //!   prompt prefill through [`forward_prompt_batch`]; not verified bit for bit.
 //! - `HY4_USE_INDEXER`: the pooled indexer instead of all causal cells; not
 //!   verified bit for bit.
-//! - `HY4_FA_EXACT`: attention rows through [`crate::fa_exact`] (the oracle's
+//! - `HY4_NO_FA_EXACT`: opt out of [`crate::fa_exact`] (the oracle's exact
+//!   attention arithmetic, on by default); `HY4_FA_EXACT` is the old opt-in
 //!   kernel arithmetic, one-chunk below 64 prompt tokens and tiled from 64)
 //!   and, for prompts of at most 128 tokens, the prompt as one batched
 //!   prefill -- the oracle's own graph shape, whose per-element arithmetic
