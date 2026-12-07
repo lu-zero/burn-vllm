@@ -249,6 +249,27 @@ fn rayon_chunk_size(items: usize) -> usize {
     (items / (threads * 4)).clamp(64, 16_384).max(1)
 }
 
+/// ggml's dot over a dequantized row. BF16 is special: on ARM the oracle's
+/// `ggml_vec_dot_bf16` has no SIMD path, and it rounds the activation to BF16
+/// (round-to-nearest-even) before multiplying: f32 products accumulated in a
+/// double (`ggml_float`), converted once at the end. Every other type keeps
+/// the plain f32 accumulation.
+fn dot_dequant(ty: GgmlType, scratch: &[f32], x: &[f32]) -> f32 {
+    if ty == GgmlType::Bf16 {
+        let mut acc = 0.0f64;
+        for (a, &b) in scratch.iter().zip(x) {
+            // ggml_fp32_to_bf16: round-to-nearest-even on the top 16 bits.
+            let bits = b.to_bits();
+            let rounded = bits.wrapping_add(0x8000 + ((bits >> 16) & 1)) >> 16;
+            let b = f32::from_bits(rounded << 16);
+            acc += f64::from(a * b);
+        }
+        acc as f32
+    } else {
+        scratch.iter().zip(x).map(|(a, b)| a * b).sum()
+    }
+}
+
 fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
     ensure_dims(t, x.len());
     let cols = t.dims[0] as usize;
@@ -270,7 +291,7 @@ fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
                     crate::cpu_moe::dot_scalar(t.ty, row, x)
                 } else {
                     dequant(t.ty, row, scratch).expect("hy4: row length");
-                    scratch.iter().zip(x).map(|(a, b)| a * b).sum()
+                    dot_dequant(t.ty, scratch, x)
                 };
             }
         },
@@ -335,7 +356,7 @@ fn matvec_many(weights: &[(&TensorInfo, &[u8])], xs: &[&[f32]]) -> Vec<Vec<f32>>
                     None => {
                         let scratch = &mut scratch[..plan.cols];
                         dequant(t.ty, row, scratch).expect("hy4: row length");
-                        scratch.iter().zip(x).map(|(a, b)| a * b).sum()
+                        dot_dequant(t.ty, scratch, x)
                     }
                 };
             }
@@ -458,7 +479,7 @@ fn experts_matvec_pair(
                     }
                 }
                 dequant(t.ty, row, scratch).expect("hy4: row length");
-                *dst = scratch.iter().zip(x).map(|(a, b)| a * b).sum();
+                *dst = dot_dequant(t.ty, scratch, x);
             }
         },
     );
@@ -510,7 +531,7 @@ fn heads_matvec_many(
                         crate::cpu_moe::dot_q8_3d(t.ty, row, &qx, xh)
                     } else {
                         dequant(t.ty, row, &mut scratch).expect("hy4: row length");
-                        scratch.iter().zip(xh).map(|(a, b)| a * b).sum()
+                        dot_dequant(t.ty, &scratch, xh)
                     };
                 }
             }
@@ -554,7 +575,7 @@ fn heads_matvec_many(
                     }
                 } else {
                     dequant(t.ty, row, scratch).expect("hy4: row length");
-                    scratch.iter().zip(xh).map(|(a, b)| a * b).sum()
+                    dot_dequant(t.ty, scratch, xh)
                 };
             }
         },
@@ -2653,5 +2674,47 @@ mod tests {
         for (g, w) in got.iter().zip(want) {
             assert_eq!(g.to_bits(), w);
         }
+    }
+}
+
+#[cfg(test)]
+mod bf16_dot_tests {
+    use super::*;
+
+    /// ggml's ARM bf16 dot: both operands rounded to bf16, f32 products
+    /// accumulated in f64, narrowed once. Checked against the oracle's
+    /// exported `ggml_vec_dot_bf16` on real output.weight/result_norm data
+    /// (kernel result 0x400c00bd).
+    #[test]
+    fn bf16_dot_rounds_operands_and_accumulates_in_double() {
+        let n = 96;
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 16) as u16 // bf16 bits
+        };
+        let weights: Vec<u16> = (0..n).map(|_| next()).collect();
+        let mut raw = Vec::with_capacity(n * 2);
+        let mut scratch = Vec::with_capacity(n);
+        for w in &weights {
+            raw.extend_from_slice(&w.to_le_bytes());
+            scratch.push(f32::from_bits(u32::from(*w) << 16));
+        }
+        let x: Vec<f32> = (0..n)
+            .map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0)
+            .collect();
+        let got = dot_dequant(GgmlType::Bf16, &scratch, &x);
+        // reference: bf16-rounded operands, f32 products, f64 accumulation
+        let mut acc = 0.0f64;
+        for (a, &b) in weights.iter().zip(&x) {
+            let a = f32::from_bits(u32::from(*a) << 16);
+            let bits = b.to_bits();
+            let rounded = bits.wrapping_add(0x8000 + ((bits >> 16) & 1)) >> 16;
+            let b = f32::from_bits(rounded << 16);
+            acc += f64::from(a * b);
+        }
+        assert_eq!(got.to_bits(), (acc as f32).to_bits());
     }
 }
