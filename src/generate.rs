@@ -6,7 +6,11 @@ use crate::{
     sampler,
 };
 use anyhow::Result;
-use std::{fmt::Write, time::Instant};
+use std::{
+    fmt::Write,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 /// Chat-ML prompt that ends where the model writes its answer. `think` pre-opens a
 /// `<think>` block; otherwise the block is closed empty.
@@ -36,6 +40,8 @@ pub struct Params {
     pub spec_k: usize,
     /// Tokens that end generation and are not emitted.
     pub stop: Vec<u32>,
+    /// Optional path for the first-token logits dump (Olala format).
+    pub logits_dump: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -71,6 +77,22 @@ pub struct Outcome {
     pub spec: Option<SpecStats>,
 }
 
+/// Write one logits row in the Olala format and the matching prompt ids to a
+/// sibling `.ids` file.
+fn dump_logits(path: &Path, prompt: &[u32], logits: &[f32]) -> Result<()> {
+    use std::io::Write as _;
+
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(&1i32.to_le_bytes())?;
+    file.write_all(&(logits.len() as i32).to_le_bytes())?;
+    for value in logits {
+        file.write_all(&value.to_le_bytes())?;
+    }
+    let ids: Vec<String> = prompt.iter().map(u32::to_string).collect();
+    std::fs::write(path.with_extension("ids"), ids.join(","))?;
+    Ok(())
+}
+
 /// Prefill `prompt` into `st` (a fresh state from `Model::new_state`), then decode until a stop
 /// token, `p.max_new` tokens, or the context fills. `on_token` receives each emitted token and
 /// returns `true` to stop early.
@@ -102,6 +124,9 @@ pub fn generate(
     };
     let prefill_secs = t0.elapsed().as_secs_f64();
     let stats0 = model.stats.clone();
+    if let Some(path) = &p.logits_dump {
+        dump_logits(path, prompt, &logits)?;
+    }
 
     let t1 = Instant::now();
     let mut generated = 0usize;
