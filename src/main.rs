@@ -7,6 +7,7 @@ mod hy4_indexer;
 mod hy4_model;
 mod hy4_tensors;
 mod inkling2;
+mod inkling2_lora;
 mod kernels;
 mod model;
 mod q8k;

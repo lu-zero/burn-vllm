@@ -8,6 +8,10 @@ use std::collections::HashMap;
 
 const QWEN35_PRE: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+// Transcribed from the model's tokenizer.json (llama.cpp `LLAMA_VOCAB_PRE_TYPE_INKLING2`):
+// GPT-2-style word splitting with case classes and 1..3-digit number groups.
+const INKLING2_PRE: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 // Transcribed from llama.cpp `src/llama-vocab.cpp`, `LLAMA_VOCAB_PRE_TYPE_HY_V4`
 // (shared with deepseek3-llm / hunyuan-dense / joyai-llm). llama.cpp applies these
 // three expressions in order, splitting the pieces produced by the previous one.
@@ -60,15 +64,17 @@ impl Tokenizer {
             bail!("unsupported tokenizer model {model}");
         }
         let pre = g.meta_str("tokenizer.ggml.pre").unwrap_or("default");
-        // inkling2 uses a GPT-2 regex pre-tokenizer; the Qwen35 regex is close enough for
-        // ordinary text, but its merges must be skipped when a piece is a vocab token.
+        // inkling2 uses the GPT-2-style regex from its tokenizer.json, but its BPE merges
+        // must be skipped when a piece is already a vocab token.
         let ignore_merges = pre == "inkling2";
         // Hy4 (hy_v4) uses the deepseek3/hunyuan-dense regex set from llama.cpp.
         // Its BPE does not use `ignore_merges`, matching our default.
         let pre_patterns: &[&str] = if pre == "hy_v4" {
             &[HY_V4_DIGITS, HY_V4_CJK, HY_V4_MAIN]
+        } else if pre == "inkling2" {
+            &[INKLING2_PRE]
         } else {
-            if pre != "qwen35" && pre != "qwen2" && !ignore_merges {
+            if pre != "qwen35" && pre != "qwen2" {
                 eprintln!("warning: pre-tokenizer {pre:?} not recognized, using qwen35 regex");
             }
             &[QWEN35_PRE]
