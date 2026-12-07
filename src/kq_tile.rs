@@ -269,23 +269,23 @@ pub fn gemv_q4_k_8x8(tile: &[u8], q8: &[Q8K]) -> [f32; 8] {
         // bsums_arr[k] = bsums[2k] + bsums[2k+1] (vpaddq pairing)
         let bs = &q8[b].bsums;
         let bsums_arr: [i16; 8] = core::array::from_fn(|k| bs[2 * k].wrapping_add(bs[2 * k + 1]));
-        let mut bias = [[0i32; 4]; 2];
-        for g in 0..4usize {
-            let (sc0, mn0) = decode_scales_6bit(&t[32 + g * 24..32 + g * 24 + 12]);
-            let (sc1, mn1) = decode_scales_6bit(&t[32 + g * 24 + 12..32 + g * 24 + 24]);
-            let q4 = &t[128 + 256 * g..128 + 256 * g + 256];
-            let q8v = &q8[b].qs[64 * g..64 * g + 64];
+        let mut bias_acc = [[0i32; 4]; 2];
+        for sb in 0..4usize {
+            let (sc0, mn0) = decode_scales_6bit(&t[32 + sb * 24..32 + sb * 24 + 12]);
+            let (sc1, mn1) = decode_scales_6bit(&t[32 + sb * 24 + 12..32 + sb * 24 + 24]);
+            // q8_qs[i]: 16-byte vector = 8-byte q8 group i duplicated (vld1q_dup_s64)
+            let q8q: [[i8; 16]; 8] = core::array::from_fn(|i| {
+                core::array::from_fn(|k| q8[b].qs[64 * sb + i * 8 + (k % 8)])
+            });
             let mut acc_lo = [[0i32; 4]; 4];
             let mut acc_hi = [[0i32; 4]; 4];
             for cp in 0..4usize {
                 for m in 0..4usize {
-                    let base = 16 * cp + 64 * m;
-                    let v: [i8; 16] = core::array::from_fn(|k| (q4[base + k] & 0x0f) as i8);
-                    let vh: [i8; 16] = core::array::from_fn(|k| (q4[base + k] >> 4) as i8);
-                    // q8_qs[m]: 8 values duplicated across the 16-byte vector
-                    let c: [i8; 16] = core::array::from_fn(|k| q8v[8 * m + (k % 8)]);
-                    acc_lo[cp] = vdot4(acc_lo[cp], &v, &c);
-                    acc_hi[cp] = vdot4(acc_hi[cp], &vh, &c);
+                    let base = 128 + sb * 256 + 16 * cp + 64 * m;
+                    let a_lo: [i8; 16] = core::array::from_fn(|k| (t[base + k] & 0x0f) as i8);
+                    let a_hi: [i8; 16] = core::array::from_fn(|k| (t[base + k] >> 4) as i8);
+                    acc_lo[cp] = vdot4(acc_lo[cp], &a_lo, &q8q[m]);
+                    acc_hi[cp] = vdot4(acc_hi[cp], &a_hi, &q8q[4 + m]);
                 }
             }
             // vpaddq pairing + group scales + fused fma into f32 accumulators
@@ -334,23 +334,23 @@ pub fn gemv_q4_k_8x8(tile: &[u8], q8: &[Q8K]) -> [f32; 8] {
                     acc_hi[p + 1][2] + acc_hi[p + 1][3],
                 ];
                 for j in 0..4 {
-                    acc_f32[i][j] = acc_f32[i][j].mul_add(scale[j], (gs_lo[j] * sum0[j]) as f32);
-                    acc_f32[i][j] = acc_f32[i][j].mul_add(scale[j], (gs_hi[j] * sum1[j]) as f32);
+                    acc_f32[i][j] = scale[j].mul_add((gs_lo[j] * sum0[j]) as f32, acc_f32[i][j]);
+                    acc_f32[i][j] = scale[j].mul_add((gs_hi[j] * sum1[j]) as f32, acc_f32[i][j]);
                 }
             }
-            // bias: bsums x mins, accumulated over the 4 groups in i32
+            // bias: bsums x mins, accumulated over the 4 subblocks in i32
             for i in 0..2usize {
                 let hs = i * 4;
                 for j in 0..4 {
-                    bias[i][j] += i32::from(bsums_arr[2 * g]) * i32::from(mn0[hs + j]);
-                    bias[i][j] += i32::from(bsums_arr[2 * g + 1]) * i32::from(mn1[hs + j]);
+                    bias_acc[i][j] += i32::from(bsums_arr[2 * sb]) * i32::from(mn0[hs + j]);
+                    bias_acc[i][j] += i32::from(bsums_arr[2 * sb + 1]) * i32::from(mn1[hs + j]);
                 }
             }
         }
         // unfused multiply-subtract of the bias per superblock
         for i in 0..2 {
             for j in 0..4 {
-                acc_f32[i][j] -= (bias[i][j] as f32) * sb_min[i][j];
+                acc_f32[i][j] -= (bias_acc[i][j] as f32) * sb_min[i][j];
             }
         }
     }
@@ -386,8 +386,8 @@ pub fn gemm_q4_k_8x8(tile: &[u8], mat: &[Q8Kx4]) -> [[f32; 8]; 4] {
                 core::array::from_fn(|i| core::array::from_fn(|k| m.qs[q8base + i * 32 + k]));
             let q8_23: [[i8; 16]; 8] =
                 core::array::from_fn(|i| core::array::from_fn(|k| m.qs[q8base + i * 32 + 16 + k]));
-            let mut sb_acc = [[0i32; 4]; 4];
             for cp in 0..4usize {
+                let mut sb_acc = [[0i32; 4]; 4];
                 let mut nib_lo = [[0i8; 16]; 4];
                 let mut nib_hi = [[0i8; 16]; 4];
                 for (idx, off) in [(0usize, 0usize), (1, 64), (2, 128), (3, 192)] {
@@ -429,12 +429,17 @@ pub fn gemm_q4_k_8x8(tile: &[u8], mat: &[Q8Kx4]) -> [[f32; 8]; 4] {
             }
             // bias: bsums x mins, bsums layout [quarter][row][32-pair]
             for row in 0..4usize {
-                for (hh, mn) in [(0usize, &mn0), (1usize, &mn1)] {
-                    let bsum = m.bsums[g * 16 + row * 4 + hh * 2]
-                        .wrapping_add(m.bsums[g * 16 + row * 4 + hh * 2 + 1]);
-                    for j in 0..4 {
-                        bias_acc[2 * row + hh][j] += i32::from(bsum) * i32::from(mn[j]);
-                    }
+                let lo = i32::from(
+                    m.bsums[g * 16 + row * 4].wrapping_add(m.bsums[g * 16 + row * 4 + 1]),
+                );
+                let hi = i32::from(
+                    m.bsums[g * 16 + row * 4 + 2].wrapping_add(m.bsums[g * 16 + row * 4 + 3]),
+                );
+                for j in 0..4 {
+                    bias_acc[2 * row][j] += lo * i32::from(mn0[j]);
+                    bias_acc[2 * row][j] += hi * i32::from(mn1[j]);
+                    bias_acc[2 * row + 1][j] += lo * i32::from(mn0[4 + j]);
+                    bias_acc[2 * row + 1][j] += hi * i32::from(mn1[4 + j]);
                 }
             }
         }
@@ -470,12 +475,12 @@ pub fn gemm_q4_k_8x8(tile: &[u8], mat: &[Q8Kx4]) -> [[f32; 8]; 4] {
                     )
                 };
                 for lane in 0..4 {
-                    // vmlsq (unfused): acc -= f32(bias) * dmins
-                    acc_f32[2 * i + j][lane] -=
-                        (bias_acc[2 * i + j][lane] as f32) * (q4dmin[lane] * q8d);
-                    // vmla (unfused): acc += f32(prod) * scale
-                    acc_f32[2 * i + j][lane] +=
-                        (reorder[2 * i + j][lane] as f32) * (q4d[lane] * q8d);
+                    // vmlsq as compiled (unfused): acc -= f32(bias) * dmins
+                    let dmins = q4dmin[lane] * q8d;
+                    acc_f32[2 * i + j][lane] -= (bias_acc[2 * i + j][lane] as f32) * dmins;
+                    // vmla as compiled (unfused): acc += f32(prod) * scale
+                    let scale = q4d[lane] * q8d;
+                    acc_f32[2 * i + j][lane] += (reorder[2 * i + j][lane] as f32) * scale;
                 }
             }
         }
@@ -1022,42 +1027,6 @@ mod fixture_check {
             0xa3, 0x0a, 0x2e, 0xbc,
         ];
         assert_eq!(&q4[..32], &expect[..], "q4 fixture diverges from python");
-    }
-}
-
-#[cfg(test)]
-mod nb1_debug {
-    use super::tests::{COLS, NB, fixture_acts, fixture_q4};
-    use super::*;
-
-    #[test]
-    fn gemv_nb1_probe() {
-        let q4 = fixture_q4(NB);
-        let tile = repack_q4_k_8x8(&q4, NB);
-        let acts = fixture_acts(8, COLS);
-        let q8 = vec![crate::q8k::quantize_q8_k(&acts[0][..QK_K]).expect("q")];
-        let out = gemv_q4_k_8x8(&tile[..Q4_KX8_TILE], &q8);
-        println!(
-            "nb1 got: {:08x} {:08x} {:08x} {:08x}",
-            out[0].to_bits(),
-            out[1].to_bits(),
-            out[2].to_bits(),
-            out[3].to_bits()
-        );
-        // oracle nb=1 golden
-        let golden = [0xc2deb388u32, 0xc4dd9d66, 0x41b33a6c, 0xc360fb36];
-        for j in 0..4 {
-            println!(
-                "col{j}: got {:08x} golden {:08x} {}",
-                out[j].to_bits(),
-                golden[j],
-                if out[j].to_bits() == golden[j] {
-                    "MATCH"
-                } else {
-                    "diff"
-                }
-            );
-        }
     }
 }
 
