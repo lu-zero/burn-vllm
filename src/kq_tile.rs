@@ -3,8 +3,9 @@
 //! NEON kernels (`ggml_gemv/gemm_q4_K_8x8_q8_K`, `ggml_gemv/gemm_q6_K_8x8_q8_K`,
 //! `ggml_quantize_mat_q8_K_4x8`).
 //!
-//! Scalar mirrors first (each NEON intrinsic emulated lane-for-lane); NEON
-//! forms land later against the same embedded golden tests.
+//! Scalar mirrors first (each NEON intrinsic emulated lane-for-lane); the
+//! 8-row GEMV hot paths also have NEON forms, dispatched at runtime when the
+//! CPU has DotProd, held bit-equal to the mirrors by tests.
 //!
 //! Tile layouts (per superblock, `nb` superblocks per 8-row tile):
 //! - `q4_Kx8`: `d[8] f16 | dmin[8] f16 | scales[96] | qs[1024]` = 1152 B
@@ -141,6 +142,45 @@ fn decode_scales_6bit(s: &[u8]) -> ([i16; 8], [i16; 8]) {
     (scales.map(|v| i16::from(v as i8)), mins.map(i16::from))
 }
 
+/// NEON form of [`decode_scales_6bit`]: same masks and byte re-assembly with
+/// vector ops; exact integer output, so bit-equal to the scalar decode.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn decode_scales_6bit_neon(
+    s: &[u8],
+) -> (
+    core::arch::aarch64::int16x8_t,
+    core::arch::aarch64::int16x8_t,
+) {
+    use core::arch::aarch64::*;
+    let w = |i: usize| u32::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3]]);
+    let sm0 = vdupq_n_u32(w(0));
+    let sm1 = vdupq_n_u32(w(4));
+    let sm2 = vdupq_n_u32(w(8));
+    let kmask1 = vdupq_n_u32(0x3f3f_3f3f);
+    let kmask2 = vdupq_n_u32(0x0f0f_0f0f);
+    let kmask3 = vdupq_n_u32(0x0303_0303);
+    let mins_0_3 = vandq_u32(sm1, kmask1);
+    let mins_4_7 = vorrq_u32(
+        vandq_u32(vshrq_n_u32(sm2, 4), kmask2),
+        vshlq_n_u32(vandq_u32(vshrq_n_u32(sm1, 6), kmask3), 4),
+    );
+    let mins_u8 = vreinterpret_u8_u32(vld1_u32(
+        [vgetq_lane_u32(mins_0_3, 0), vgetq_lane_u32(mins_4_7, 0)].as_ptr(),
+    ));
+    let mins = vreinterpretq_s16_u16(vmovl_u8(mins_u8));
+    let scales_0_3 = vandq_u32(sm0, kmask1);
+    let scales_4_7 = vorrq_u32(
+        vandq_u32(sm2, kmask2),
+        vshlq_n_u32(vandq_u32(vshrq_n_u32(sm0, 6), kmask3), 4),
+    );
+    let scales_u8 = vreinterpret_u8_u32(vld1_u32(
+        [vgetq_lane_u32(scales_0_3, 0), vgetq_lane_u32(scales_4_7, 0)].as_ptr(),
+    ));
+    let scales = vmovl_s8(vreinterpret_s8_u8(scales_u8));
+    (scales, mins)
+}
+
 // ---------------------------------------------------------------------------
 // NEON intrinsic lane emulation
 // ---------------------------------------------------------------------------
@@ -247,9 +287,21 @@ pub fn quantize_mat_q8_k_4x8(x: &[&[f32]; 4]) -> Vec<Q8Kx4> {
 // q4_K gemv + gemm
 // ---------------------------------------------------------------------------
 
-/// Mirror of `ggml_gemv_q4_K_8x8_q8_K` (ARM dotprod variant): one activation
-/// row against an 8-row tile.
+/// Mirror of `ggml_gemv_q4_K_8x8_q8_K`: one activation row against an 8-row
+/// tile. Dispatches to the NEON form when the CPU has DotProd, else the
+/// scalar mirror.
 pub fn gemv_q4_k_8x8(tile: &[u8], q8: &[Q8K]) -> [f32; 8] {
+    #[cfg(target_arch = "aarch64")]
+    if crate::q8k::dotprod_available() {
+        // SAFETY: DotProd support was detected at runtime.
+        return unsafe { gemv_q4_k_8x8_neon(tile, q8) };
+    }
+    gemv_q4_k_8x8_scalar(tile, q8)
+}
+
+/// Scalar mirror of `ggml_gemv_q4_K_8x8_q8_K` (ARM dotprod variant), one
+/// intrinsic at a time; the bit-exact reference for the NEON form.
+fn gemv_q4_k_8x8_scalar(tile: &[u8], q8: &[Q8K]) -> [f32; 8] {
     let nb = q8.len();
     assert_eq!(tile.len(), nb * Q4_KX8_TILE, "gemv q4_K tile size");
     let mut acc_f32 = [[0f32; 4]; 2];
@@ -364,6 +416,93 @@ pub fn gemv_q4_k_8x8(tile: &[u8], q8: &[Q8K]) -> [f32; 8] {
         acc_f32[1][2],
         acc_f32[1][3],
     ]
+}
+
+/// NEON form of [`gemv_q4_k_8x8_scalar`]: the oracle's SDOT loop, 6-bit scale
+/// decode, integer group-scale products and f32 fma/vmlsq sequence in
+/// intrinsics. Bit-equal to the scalar mirror.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn gemv_q4_k_8x8_neon(tile: &[u8], q8: &[Q8K]) -> [f32; 8] {
+    use core::arch::aarch64::*;
+    let nb = q8.len();
+    assert_eq!(tile.len(), nb * Q4_KX8_TILE, "gemv q4_K tile size");
+    let m4b = vdupq_n_u8(0x0f);
+    let mut acc_f32 = [vdupq_n_f32(0.0); 2];
+    for b in 0..nb {
+        let t = &tile[b * Q4_KX8_TILE..][..Q4_KX8_TILE];
+        let d = f16x8(&t[0..16]);
+        let dmin = f16x8(&t[16..32]);
+        let q8d = vdupq_n_f32(q8[b].d);
+        let sb_scale = [
+            vmulq_f32(vld1q_f32(d.as_ptr()), q8d),
+            vmulq_f32(vld1q_f32(d.as_ptr().add(4)), q8d),
+        ];
+        let sb_min = [
+            vmulq_f32(vld1q_f32(dmin.as_ptr()), q8d),
+            vmulq_f32(vld1q_f32(dmin.as_ptr().add(4)), q8d),
+        ];
+        let bs = &q8[b].bsums;
+        let bsums_arr: [i16; 8] = core::array::from_fn(|k| bs[2 * k].wrapping_add(bs[2 * k + 1]));
+        let mut bias_acc = [vdupq_n_s32(0); 2];
+        for sb in 0..4usize {
+            let (sc0, mn0) = decode_scales_6bit_neon(&t[32 + sb * 24..][..12]);
+            let (sc1, mn1) = decode_scales_6bit_neon(&t[32 + sb * 24 + 12..][..12]);
+            let q8base = q8[b].qs.as_ptr().add(64 * sb);
+            let q8_lo: [int8x16_t; 4] = core::array::from_fn(|m| {
+                vreinterpretq_s8_s64(vld1q_dup_s64(q8base.add(8 * m) as *const i64))
+            });
+            let q8_hi: [int8x16_t; 4] = core::array::from_fn(|m| {
+                vreinterpretq_s8_s64(vld1q_dup_s64(q8base.add(8 * (4 + m)) as *const i64))
+            });
+            let mut acc_lo = [vdupq_n_s32(0); 4];
+            let mut acc_hi = [vdupq_n_s32(0); 4];
+            for cp in 0..4usize {
+                for m in 0..4usize {
+                    let p = t.as_ptr().add(128 + sb * 256 + 16 * cp + 64 * m);
+                    let v = vld1q_u8(p);
+                    acc_lo[cp] =
+                        vdotq_s32(acc_lo[cp], vreinterpretq_s8_u8(vandq_u8(v, m4b)), q8_lo[m]);
+                    acc_hi[cp] =
+                        vdotq_s32(acc_hi[cp], vreinterpretq_s8_u8(vshrq_n_u8(v, 4)), q8_hi[m]);
+                }
+            }
+            // p = 0 -> columns 0-3, p = 2 -> columns 4-7
+            for (i, p) in [(0usize, 0usize), (1, 2)] {
+                let gs_lo = if p == 0 {
+                    vget_low_s16(sc0)
+                } else {
+                    vget_high_s16(sc0)
+                };
+                let gs_hi = if p == 0 {
+                    vget_low_s16(sc1)
+                } else {
+                    vget_high_s16(sc1)
+                };
+                let sums0 = vpaddq_s32(acc_lo[p], acc_lo[p + 1]);
+                let sums1 = vpaddq_s32(acc_hi[p], acc_hi[p + 1]);
+                let prod0 = vcvtq_f32_s32(vmulq_s32(vmovl_s16(gs_lo), sums0));
+                let prod1 = vcvtq_f32_s32(vmulq_s32(vmovl_s16(gs_hi), sums1));
+                let scale = sb_scale[i];
+                acc_f32[i] = vfmaq_f32(acc_f32[i], scale, prod0);
+                acc_f32[i] = vfmaq_f32(acc_f32[i], scale, prod1);
+            }
+            // bias: bsums x mins
+            let b0 = vdup_n_s16(bsums_arr[2 * sb]);
+            let b1 = vdup_n_s16(bsums_arr[2 * sb + 1]);
+            bias_acc[0] = vmlal_s16(bias_acc[0], b0, vget_low_s16(mn0));
+            bias_acc[0] = vmlal_s16(bias_acc[0], b1, vget_low_s16(mn1));
+            bias_acc[1] = vmlal_s16(bias_acc[1], b0, vget_high_s16(mn0));
+            bias_acc[1] = vmlal_s16(bias_acc[1], b1, vget_high_s16(mn1));
+        }
+        // vmlsq as the oracle binary compiles it: multiply, then subtract.
+        acc_f32[0] = vsubq_f32(acc_f32[0], vmulq_f32(vcvtq_f32_s32(bias_acc[0]), sb_min[0]));
+        acc_f32[1] = vsubq_f32(acc_f32[1], vmulq_f32(vcvtq_f32_s32(bias_acc[1]), sb_min[1]));
+    }
+    let mut out = [0f32; 8];
+    vst1q_f32(out.as_mut_ptr(), acc_f32[0]);
+    vst1q_f32(out.as_mut_ptr().add(4), acc_f32[1]);
+    out
 }
 
 /// Mirror of `ggml_gemm_q4_K_8x8_q8_K` (ARM i8mm variant): a 4-token group
@@ -493,8 +632,21 @@ pub fn gemm_q4_k_8x8(tile: &[u8], mat: &[Q8Kx4]) -> [[f32; 8]; 4] {
     out
 }
 
-/// Mirror of `ggml_gemv_q6_K_8x8_q8_K` (ARM dotprod variant).
+/// Mirror of `ggml_gemv_q6_K_8x8_q8_K`: one activation row against an 8-row
+/// tile. Dispatches to the NEON form when the CPU has DotProd, else the
+/// scalar mirror.
 pub fn gemv_q6_k_8x8(tile: &[u8], q8: &[Q8K]) -> [f32; 8] {
+    #[cfg(target_arch = "aarch64")]
+    if crate::q8k::dotprod_available() {
+        // SAFETY: DotProd support was detected at runtime.
+        return unsafe { gemv_q6_k_8x8_neon(tile, q8) };
+    }
+    gemv_q6_k_8x8_scalar(tile, q8)
+}
+
+/// Scalar mirror of `ggml_gemv_q6_K_8x8_q8_K` (ARM dotprod variant), one
+/// intrinsic at a time; the bit-exact reference for the NEON form.
+fn gemv_q6_k_8x8_scalar(tile: &[u8], q8: &[Q8K]) -> [f32; 8] {
     let nb = q8.len();
     assert_eq!(tile.len(), nb * Q6_KX8_TILE, "gemv q6_K tile size");
     const M4B: u8 = 0x0f;
@@ -636,6 +788,142 @@ pub fn gemv_q6_k_8x8(tile: &[u8], q8: &[Q8K]) -> [f32; 8] {
         acc_f32[1][2],
         acc_f32[1][3],
     ]
+}
+
+/// NEON form of [`gemv_q6_k_8x8_scalar`]: the oracle's SDOT loop, 6-bit
+/// unpack, bias product and unfused f32 scale/add in intrinsics. Bit-equal
+/// to the scalar mirror.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn gemv_q6_k_8x8_neon(tile: &[u8], q8: &[Q8K]) -> [f32; 8] {
+    use core::arch::aarch64::*;
+    let nb = q8.len();
+    assert_eq!(tile.len(), nb * Q6_KX8_TILE, "gemv q6_K tile size");
+    let m4b = vdupq_n_u8(0x0f);
+    let mask_lo = vdupq_n_u8(0x03);
+    let mask_hi = vdupq_n_u8(0x30);
+    let mut acc_f32 = [vdupq_n_f32(0.0); 2];
+    for b in 0..nb {
+        let t = &tile[b * Q6_KX8_TILE..][..Q6_KX8_TILE];
+        let d = f16x8(&t[0..16]);
+        let q8d = vdupq_n_f32(q8[b].d);
+        let sb_scale = [
+            vmulq_f32(vld1q_f32(d.as_ptr()), q8d),
+            vmulq_f32(vld1q_f32(d.as_ptr().add(4)), q8d),
+        ];
+        // q6 scales, sign-extended i8 -> i16
+        let mut q6s = [vdupq_n_s16(0); 16];
+        for i in 0..16 {
+            q6s[i] = vmovl_s8(vld1_s8(t.as_ptr().add(16 + i * 8) as *const i8));
+        }
+        let mut acc = [vdup_n_s32(0); 4];
+        // bias: 16 groups x 8 cols, shifted left 5 at the end
+        let mut bias_lo = vdupq_n_s32(0);
+        let mut bias_hi = vdupq_n_s32(0);
+        for i in (0..16usize).step_by(4) {
+            for k in 0..4usize {
+                let bsum = vdup_n_s16(q8[b].bsums[i + k]);
+                bias_lo = vmlal_s16(bias_lo, vget_low_s16(q6s[i + k]), bsum);
+                bias_hi = vmlal_s16(bias_hi, vget_high_s16(q6s[i + k]), bsum);
+            }
+        }
+        bias_lo = vshlq_n_s32(bias_lo, 5);
+        bias_hi = vshlq_n_s32(bias_hi, 5);
+        for half in 0..2usize {
+            let ql_base = 144 + half * 512;
+            let qh_base = 1168 + half * 256;
+            for sb in 0..4usize {
+                let q8l = q8[b].qs.as_ptr().add(half * 128 + sb * 16);
+                let q8h = q8l.add(64);
+                let q8_l = [
+                    vreinterpretq_s8_s64(vld1q_dup_s64(q8l as *const i64)),
+                    vreinterpretq_s8_s64(vld1q_dup_s64(q8l.add(8) as *const i64)),
+                ];
+                let q8_h = [
+                    vreinterpretq_s8_s64(vld1q_dup_s64(q8h as *const i64)),
+                    vreinterpretq_s8_s64(vld1q_dup_s64(q8h.add(8) as *const i64)),
+                ];
+                let ql_off = sb * 128;
+                let qh_off = ql_off & 255;
+                let mut ql0 = [vdupq_n_u8(0); 4];
+                let mut ql1 = [vdupq_n_u8(0); 4];
+                let mut qh0 = [vdupq_n_u8(0); 4];
+                let mut qh1 = [vdupq_n_u8(0); 4];
+                for k4 in 0..4usize {
+                    ql0[k4] = vld1q_u8(t.as_ptr().add(ql_base + ql_off + 16 * k4));
+                    ql1[k4] = vld1q_u8(t.as_ptr().add(ql_base + ql_off + 64 + 16 * k4));
+                    qh0[k4] = vld1q_u8(t.as_ptr().add(qh_base + qh_off + 16 * k4));
+                    qh1[k4] = vld1q_u8(t.as_ptr().add(qh_base + qh_off + 64 + 16 * k4));
+                }
+                if sb > 1 {
+                    for k4 in 0..4usize {
+                        qh0[k4] = vshrq_n_u8(qh0[k4], 2);
+                        qh1[k4] = vshrq_n_u8(qh1[k4], 2);
+                    }
+                }
+                let idx_l = half * 8 + sb;
+                let idx_h = idx_l + 4;
+                for cp in 0..4usize {
+                    let l0 = vreinterpretq_s8_u8(vsliq_n_u8::<4>(
+                        vandq_u8(ql0[cp], m4b),
+                        vandq_u8(qh0[cp], mask_lo),
+                    ));
+                    let l1 = vreinterpretq_s8_u8(vsliq_n_u8::<4>(
+                        vandq_u8(ql1[cp], m4b),
+                        vandq_u8(qh1[cp], mask_lo),
+                    ));
+                    let h0 = vreinterpretq_s8_u8(vorrq_u8(
+                        vshrq_n_u8(ql0[cp], 4),
+                        vandq_u8(qh0[cp], mask_hi),
+                    ));
+                    let h1 = vreinterpretq_s8_u8(vorrq_u8(
+                        vshrq_n_u8(ql1[cp], 4),
+                        vandq_u8(qh1[cp], mask_hi),
+                    ));
+                    let mut sb_l = vdupq_n_s32(0);
+                    sb_l = vdotq_s32(sb_l, l0, q8_l[0]);
+                    sb_l = vdotq_s32(sb_l, l1, q8_l[1]);
+                    let mut sb_h = vdupq_n_s32(0);
+                    sb_h = vdotq_s32(sb_h, h0, q8_h[0]);
+                    sb_h = vdotq_s32(sb_h, h1, q8_h[1]);
+                    let sum_l = vpadd_s32(vget_low_s32(sb_l), vget_high_s32(sb_l));
+                    let sum_h = vpadd_s32(vget_low_s32(sb_h), vget_high_s32(sb_h));
+                    let scale_l = vld1_s32(
+                        [
+                            i32::from(t[16 + idx_l * 8 + 2 * cp] as i8),
+                            i32::from(t[16 + idx_l * 8 + 2 * cp + 1] as i8),
+                        ]
+                        .as_ptr(),
+                    );
+                    let scale_h = vld1_s32(
+                        [
+                            i32::from(t[16 + idx_h * 8 + 2 * cp] as i8),
+                            i32::from(t[16 + idx_h * 8 + 2 * cp + 1] as i8),
+                        ]
+                        .as_ptr(),
+                    );
+                    acc[cp] = vmla_s32(acc[cp], sum_l, scale_l);
+                    acc[cp] = vmla_s32(acc[cp], sum_h, scale_h);
+                }
+            }
+        }
+        // bias subtract on the i32 accumulators (col pairs)
+        acc[0] = vsub_s32(acc[0], vget_low_s32(bias_lo));
+        acc[1] = vsub_s32(acc[1], vget_high_s32(bias_lo));
+        acc[2] = vsub_s32(acc[2], vget_low_s32(bias_hi));
+        acc[3] = vsub_s32(acc[3], vget_high_s32(bias_hi));
+        // per-column f32 scale, then unfused add into the accumulators
+        let w01 = vmul_f32(vcvt_f32_s32(acc[0]), vget_low_f32(sb_scale[0]));
+        let w23 = vmul_f32(vcvt_f32_s32(acc[1]), vget_high_f32(sb_scale[0]));
+        let w45 = vmul_f32(vcvt_f32_s32(acc[2]), vget_low_f32(sb_scale[1]));
+        let w67 = vmul_f32(vcvt_f32_s32(acc[3]), vget_high_f32(sb_scale[1]));
+        acc_f32[0] = vaddq_f32(acc_f32[0], vcombine_f32(w01, w23));
+        acc_f32[1] = vaddq_f32(acc_f32[1], vcombine_f32(w45, w67));
+    }
+    let mut out = [0f32; 8];
+    vst1q_f32(out.as_mut_ptr(), acc_f32[0]);
+    vst1q_f32(out.as_mut_ptr().add(4), acc_f32[1]);
+    out
 }
 
 /// Mirror of `ggml_gemm_q6_K_8x8_q8_K` (ARM i8mm variant): 4-token group
@@ -980,6 +1268,101 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The NEON gemv forms must be bit-equal to the scalar mirrors (which the
+    /// golden tests above pin to the oracle) across block counts, activation
+    /// rows, K-pool sizes and degenerate inputs; NEON is also pinned directly
+    /// to the embedded oracle bits.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_gemv_bit_equal_scalar() {
+        if !crate::q8k::dotprod_available() {
+            eprintln!("skipping: host has no DotProd support");
+            return;
+        }
+        let acts = fixture_acts(8, COLS);
+        let check = |tile4: &[u8], tile6: &[u8], q8: &[Q8K], tag: &str| {
+            let s4 = gemv_q4_k_8x8_scalar(tile4, q8);
+            let n4 = unsafe { gemv_q4_k_8x8_neon(tile4, q8) };
+            assert_eq!(n4.map(f32::to_bits), s4.map(f32::to_bits), "q4 {tag}");
+            let s6 = gemv_q6_k_8x8_scalar(tile6, q8);
+            let n6 = unsafe { gemv_q6_k_8x8_neon(tile6, q8) };
+            assert_eq!(n6.map(f32::to_bits), s6.map(f32::to_bits), "q6 {tag}");
+        };
+        // random fixtures over nb = 1..=6, every activation row
+        for nb in 1..=NB {
+            let tile4 = repack_q4_k_8x8(&fixture_q4(nb), nb);
+            let tile6 = repack_q6_k_8x8(&fixture_q6(nb), nb);
+            for row in 0..8 {
+                let q8 = q8_row_quant(&acts[row][..nb * QK_K]);
+                check(&tile4, &tile6, &q8, &format!("nb={nb} row={row}"));
+            }
+        }
+        // K-pool shapes beyond the golden fixture: longer pools (nb = 8, 12)
+        // and the same tile reached through an unaligned slice.
+        for nb in [8usize, 12] {
+            let tile4 = repack_q4_k_8x8(&fixture_q4(nb), nb);
+            let tile6 = repack_q6_k_8x8(&fixture_q6(nb), nb);
+            let q8 = q8_row_quant(&fixture_acts(1, nb * QK_K)[0]);
+            check(&tile4, &tile6, &q8, &format!("pool nb={nb}"));
+            let mut buf4 = vec![0u8; tile4.len() + 1];
+            buf4[1..].copy_from_slice(&tile4);
+            let mut buf6 = vec![0u8; tile6.len() + 1];
+            buf6[1..].copy_from_slice(&tile6);
+            check(&buf4[1..], &buf6[1..], &q8, &format!("unaligned nb={nb}"));
+        }
+        // degenerate activations: full i8 sweep, negative and zero scales.
+        let q8_sweep: Vec<Q8K> = (0..3)
+            .map(|b| Q8K {
+                d: if b % 2 == 0 { 0.0039 } else { -0.011 },
+                qs: core::array::from_fn(|i| ((i * 37 + b * 11) % 256) as u8 as i8),
+                bsums: core::array::from_fn(|j| (j as i16 - 8) * 23),
+            })
+            .collect();
+        check(
+            &repack_q4_k_8x8(&fixture_q4(3), 3),
+            &repack_q6_k_8x8(&fixture_q6(3), 3),
+            &q8_sweep,
+            "q8 sweep",
+        );
+        let q8_zero = vec![
+            Q8K {
+                d: 0.0,
+                qs: [0; QK_K],
+                bsums: [0; QK_K / 16],
+            };
+            2
+        ];
+        check(
+            &repack_q4_k_8x8(&fixture_q4(2), 2),
+            &repack_q6_k_8x8(&fixture_q6(2), 2),
+            &q8_zero,
+            "q8 zero",
+        );
+        // saturated codes with maximal finite f16 scales.
+        let mut t4 = repack_q4_k_8x8(&fixture_q4(2), 2);
+        let mut t6 = repack_q6_k_8x8(&fixture_q6(2), 2);
+        for sb in 0..2 {
+            for r in 0..8 {
+                t4[sb * Q4_KX8_TILE + 2 * r..][..2].copy_from_slice(&0x7bffu16.to_le_bytes());
+                t4[sb * Q4_KX8_TILE + 16 + 2 * r..][..2].copy_from_slice(&0x7bffu16.to_le_bytes());
+                t6[sb * Q6_KX8_TILE + 2 * r..][..2].copy_from_slice(&0x7bffu16.to_le_bytes());
+            }
+            for q in &mut t4[sb * Q4_KX8_TILE + 128..][..1024] {
+                *q = 0xff;
+            }
+            for q in &mut t6[sb * Q6_KX8_TILE + 144..][..1536] {
+                *q = 0xff;
+            }
+        }
+        check(&t4, &t6, &q8_sweep[..2], "saturated");
+        // pin NEON to the embedded oracle goldens directly.
+        let q8 = q8_row_quant(&acts[0]);
+        let n4 = unsafe { gemv_q4_k_8x8_neon(&repack_q4_k_8x8(&fixture_q4(NB), NB), &q8) };
+        assert_eq!(n4.map(f32::to_bits), GEMV_Q4_T0, "q4 neon vs oracle");
+        let n6 = unsafe { gemv_q6_k_8x8_neon(&repack_q6_k_8x8(&fixture_q6(NB), NB), &q8) };
+        assert_eq!(n6.map(f32::to_bits), GEMV_Q6_T0, "q6 neon vs oracle");
     }
 
     #[test]
