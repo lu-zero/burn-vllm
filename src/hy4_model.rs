@@ -32,6 +32,10 @@
 //!   prompt prefill through [`forward_prompt_batch`]; not verified bit for bit.
 //! - `HY4_USE_INDEXER`: the pooled indexer instead of all causal cells; not
 //!   verified bit for bit.
+//! - `HY4_FA_EXACT`: attention rows through [`crate::fa_exact`] (the oracle's
+//!   kernel arithmetic) and, for prompts shorter than one flash-attention Q
+//!   tile, the prompt as one batched prefill -- the oracle's own graph shape,
+//!   whose per-element arithmetic differs from the per-token path.
 //! - `HY4_DUMP=<dir>`: text dumps of named tensors (one f32 per line) for the
 //!   token at `HY4_DUMP_POS`, or every token when unset. Layer 0 only unless
 //!   `HY4_DUMP_ALL` is set. `HY4_DUMP_KV_CELLS` adds the KV cache,
@@ -518,7 +522,11 @@ fn heads_matvec_many(
     let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
     let per = raw.len() / heads;
     let mut out = vec![vec![0.0f32; heads * rows]; inputs.len()];
-    if !prefill_batch_enabled() {
+    // A single activation row is the plain per-element kernel; with several,
+    // the flattened dispatch below selects between the oracle's nrc=2 MMLA
+    // tile (even row count) and the plain per-row dot, exactly as its
+    // mul_mat does. The choice follows the batch shape, not an env knob.
+    if inputs.len() == 1 {
         for (o, x) in out.iter_mut().zip(inputs) {
             for h in 0..heads {
                 let base = &raw[h * per..(h + 1) * per];
@@ -772,7 +780,7 @@ fn dot_f32_ggml_n(a: &[f32], b: &[f32]) -> f32 {
 /// 64-element chunking with a double accumulator as the pair-iterator form
 /// (the cache cells are already f16-rounded at write time, so reading them as
 /// f32 is value-identical to widening from f16).
-fn dot_f16_f32_ggml_slices(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot_f16_f32_ggml_slices(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     let mut sumf = 0.0f64;
     let mut c = 0usize;
@@ -834,7 +842,7 @@ fn flash_attention<'a>(
 
 /// `*v *= ms` over the accumulator. On aarch64 a `vmulq` lane pattern --
 /// a plain multiply per element, bit-identical to the scalar spelling.
-fn flash_rescale(vkq: &mut [f32], ms: f32) {
+pub(crate) fn flash_rescale(vkq: &mut [f32], ms: f32) {
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is baseline on aarch64.
@@ -863,7 +871,7 @@ fn flash_rescale(vkq: &mut [f32], ms: f32) {
 /// `*v = kv.mul_add(vs, *v)` over the accumulator. On aarch64 a `vfmaq` lane
 /// pattern -- per element a fused multiply-add, bit-identical to the scalar
 /// spelling.
-fn flash_accum(vkq: &mut [f32], value: &[f32], vs: f32) {
+pub(crate) fn flash_accum(vkq: &mut [f32], value: &[f32], vs: f32) {
     debug_assert_eq!(vkq.len(), value.len());
     #[cfg(target_arch = "aarch64")]
     {
@@ -1222,10 +1230,20 @@ impl<'a> Model<'a> {
     /// only the LAST token's logits are returned (the caller discards the rest).
     /// See [`prefill_batch_enabled`] for what is actually batched.
     pub fn forward_prompt_batch(&self, st: &mut State, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.forward_prompt_batch_with(st, tokens, prefill_batch_size())
+    }
+
+    /// [`Self::forward_prompt_batch`] with an explicit tokens-per-chunk size.
+    pub fn forward_prompt_batch_with(
+        &self,
+        st: &mut State,
+        tokens: &[u32],
+        bsz: usize,
+    ) -> Result<Vec<f32>> {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
-        let bsz = prefill_batch_size();
+        let bsz = bsz.max(1);
         let mut logits = Vec::new();
         for chunk in tokens.chunks(bsz) {
             let engram = self
@@ -1936,6 +1954,15 @@ impl<'a> Model<'a> {
         // head, in parallel. The per-head math is unchanged.
         let qabs = &w.qabsorbed;
         let qb = &w.qb;
+        let vdim = cfg.value_len;
+        // HY4_FA_EXACT: the row views the exact kernel needs, built once.
+        let exact_refs: Option<(Vec<&[f32]>, Vec<&[f32]>)> =
+            crate::fa_exact::enabled().then(|| {
+                (
+                    keys.iter().map(|k| k.as_slice()).collect(),
+                    keys.iter().map(|k| &k[..vdim]).collect(),
+                )
+            });
         let per_head = |h: usize| -> Vec<f32> {
             let kr = cfg.kv_lora_rank;
             let qdim = cfg.key_len_mla;
@@ -1945,6 +1972,20 @@ impl<'a> Model<'a> {
             let mut qv = Vec::with_capacity(qdim);
             qv.extend_from_slice(&qabs[h * kr..(h + 1) * kr]);
             qv.extend_from_slice(&qb[h * qdim + qnope_dim..h * qdim + qdim]);
+            if let Some((key_refs, value_refs)) = &exact_refs {
+                // The oracle kernel's own row: dot, scale, mask, online
+                // softmax, V accumulation, sink and normalisation.
+                if dump_layer(il) && h == 0 {
+                    let scores: Vec<f32> = key_refs
+                        .iter()
+                        .map(|key| dot_f16_f32_ggml_slices(key, &qv) * scale)
+                        .collect();
+                    dump("scores_h0", &scores);
+                }
+                return crate::fa_exact::flash_row(
+                    &qv, key_refs, value_refs, None, vdim, sinks[h], scale,
+                );
+            }
             let scores: Vec<f32> = keys
                 .iter()
                 .map(|key| dot_f16_f32_ggml_slices(key, &qv) * scale)
@@ -1952,7 +1993,6 @@ impl<'a> Model<'a> {
             if dump_layer(il) && h == 0 {
                 dump("scores_h0", &scores);
             }
-            let vdim = cfg.value_len;
             flash_attention(&scores, keys.iter().map(|k| &k[..vdim]), vdim, sinks[h])
         };
         let per_head = &per_head;
@@ -2554,7 +2594,7 @@ mod tests {
 
     /// Four cached cells and a query from `unit_stream(seed)`, with the scaled
     /// logits the model computes for them.
-    fn flash_case(seed: u64, sink: f32) -> (Vec<f32>, Vec<Vec<f32>>, f32) {
+    fn flash_case(seed: u64, sink: f32) -> (Vec<f32>, Vec<f32>, Vec<Vec<f32>>, f32) {
         let mut units = unit_stream(seed);
         let q: Vec<f32> = (0..576)
             .map(|_| (units.next().unwrap() * 2.0 - 1.0) * 0.3)
@@ -2570,7 +2610,7 @@ mod tests {
             .iter()
             .map(|cell| dot_f16_f32_ggml_slices(cell, &q) * 0.0625)
             .collect();
-        (scores, cells, sink)
+        (q, scores, cells, sink)
     }
 
     /// One attention head as ggml's CPU flash-attention kernel computed it
@@ -2604,9 +2644,9 @@ mod tests {
             ),
         ];
         for (seed, sink, want_hash, want_head) in cases {
-            let (scores, cells, sink) = flash_case(seed, sink);
+            let (q, scores, cells, sink) = flash_case(seed, sink);
             let values: Vec<&[f32]> = cells.iter().map(|c| &c[..512]).collect();
-            let out = flash_attention(&scores, values.into_iter(), 512, sink);
+            let out = flash_attention(&scores, values.iter().copied(), 512, sink);
             assert_eq!(
                 fnv1a_bits(&out),
                 want_hash,
@@ -2614,6 +2654,17 @@ mod tests {
             );
             let head: Vec<u32> = out[..4].iter().map(|v| v.to_bits()).collect();
             assert_eq!(head, want_head, "seed {seed}");
+            // The fa_exact port runs the kernel's own row: dot, scale, online
+            // softmax, V accumulation, sink -- same golden.
+            let keys: Vec<&[f32]> = cells.iter().map(|c| c.as_slice()).collect();
+            let exact = crate::fa_exact::flash_row(&q, &keys, &values, None, 512, sink, 0.0625);
+            assert_eq!(
+                fnv1a_bits(&exact),
+                want_hash,
+                "seed {seed}: fa_exact differs from ggml"
+            );
+            let head: Vec<u32> = exact[..4].iter().map(|v| v.to_bits()).collect();
+            assert_eq!(head, want_head, "seed {seed} fa_exact");
         }
     }
 
