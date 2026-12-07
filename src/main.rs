@@ -213,21 +213,23 @@ fn main() -> Result<()> {
         let mut st = hy4_model::State::new(model.config());
         // Batched prompt prefill is opt-in: the default path is unchanged.
         // With HY4_FA_EXACT the oracle's own arithmetic is reproduced, and
-        // that arithmetic is shaped by the batch: for a prompt shorter than
-        // one flash-attention Q tile the oracle runs it as one ubatch, so the
-        // exact mode mirrors that shape (see fa_exact's module docs).
-        let exact_prompt_batch = fa_exact::enabled() && prompt.len() > 1 && prompt.len() < 64;
+        // that arithmetic is shaped by the batch: a prompt of up to 128
+        // tokens fits one oracle ubatch, so the exact mode mirrors that shape
+        // (see fa_exact's module docs).
+        let exact_prompt_batch = fa_exact::enabled() && prompt.len() > 1 && prompt.len() <= 128;
         let mut logits = if hy4_model::prefill_batch_enabled() {
             model.forward_prompt_batch(&mut st, &prompt)?
         } else if exact_prompt_batch {
             model.forward_prompt_batch_with(&mut st, &prompt, prompt.len())?
         } else {
+            st.fa_ubatch = prompt.len();
             let mut l = Vec::new();
             for &t in &prompt {
                 l = model.forward(&mut st, t)?;
             }
             l
         };
+        st.fa_ubatch = 1;
         if let Ok(path) = std::env::var("HY4_DUMP_LOGITS") {
             use std::io::Write;
             let mut f = std::fs::OpenOptions::new()
