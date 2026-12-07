@@ -1,4 +1,5 @@
 mod cpu_moe;
+mod fa_exact;
 mod generate;
 mod gpu;
 mod hy4;
@@ -194,8 +195,15 @@ fn main() -> Result<()> {
         let model = hy4_model::Model::new(&gguf, cfg, shard2)?;
         let mut st = hy4_model::State::new(model.config());
         // Batched prompt prefill is opt-in: the default path is unchanged.
+        // With HY4_FA_EXACT the oracle's own arithmetic is reproduced, and
+        // that arithmetic is shaped by the batch: for a prompt shorter than
+        // one flash-attention Q tile the oracle runs it as one ubatch, so the
+        // exact mode mirrors that shape (see fa_exact's module docs).
+        let exact_prompt_batch = fa_exact::enabled() && prompt.len() > 1 && prompt.len() < 64;
         let mut logits = if hy4_model::prefill_batch_enabled() {
             model.forward_prompt_batch(&mut st, &prompt)?
+        } else if exact_prompt_batch {
+            model.forward_prompt_batch_with(&mut st, &prompt, prompt.len())?
         } else {
             let mut l = Vec::new();
             for &t in &prompt {
