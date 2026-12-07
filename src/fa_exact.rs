@@ -30,8 +30,9 @@
 
 use crate::hy4_model::{dot_f16_f32_ggml_slices, expf, flash_accum, flash_rescale};
 
-/// `HY4_FA_EXACT=1`: route attention rows through this module instead of the
-/// default online-softmax loop in `hy4_model::layer_scores`.
+/// Attention rows through this module instead of the legacy online-softmax
+/// loop in `hy4_model::layer_scores`. **On by default**; `HY4_NO_FA_EXACT=1`
+/// opts out.
 ///
 /// The oracle's per-element arithmetic is a function of the graph shape (its
 /// mul_mat picks different kernels for a one-token decode and a multi-token
@@ -46,7 +47,7 @@ pub(crate) const UBATCH: usize = 512;
 
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("HY4_FA_EXACT").is_some())
+    *ON.get_or_init(|| std::env::var_os("HY4_NO_FA_EXACT").is_none())
 }
 
 /// One query row of `ggml_compute_forward_flash_attn_ext_f16_one_chunk`.
