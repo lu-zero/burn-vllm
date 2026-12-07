@@ -33,9 +33,10 @@
 //! - `HY4_USE_INDEXER`: the pooled indexer instead of all causal cells; not
 //!   verified bit for bit.
 //! - `HY4_FA_EXACT`: attention rows through [`crate::fa_exact`] (the oracle's
-//!   kernel arithmetic) and, for prompts shorter than one flash-attention Q
-//!   tile, the prompt as one batched prefill -- the oracle's own graph shape,
-//!   whose per-element arithmetic differs from the per-token path.
+//!   kernel arithmetic, one-chunk below 64 prompt tokens and tiled from 64)
+//!   and, for prompts of at most 128 tokens, the prompt as one batched
+//!   prefill -- the oracle's own graph shape, whose per-element arithmetic
+//!   differs from the per-token path.
 //! - `HY4_DUMP=<dir>`: text dumps of named tensors (one f32 per line) for the
 //!   token at `HY4_DUMP_POS`, or every token when unset. Layer 0 only unless
 //!   `HY4_DUMP_ALL` is set. `HY4_DUMP_KV_CELLS` adds the KV cache,
@@ -108,6 +109,10 @@ pub struct State {
     pub tokens: Vec<u32>,
     /// Indexer LID rows [iv(128), ig(128)] per sparse layer, cell order.
     pub lid: Vec<Vec<Vec<f32>>>,
+    /// Tokens in the oracle ubatch this forward belongs to. The oracle's
+    /// flash-attention driver switches from the one-chunk kernel to the tiled
+    /// one at `>= 64` rows, so exact mode follows it. 1 for a decode step.
+    pub fa_ubatch: usize,
 }
 
 impl State {
@@ -118,6 +123,7 @@ impl State {
             prev_token: 0,
             tokens: Vec::new(),
             lid: vec![Vec::new(); cfg.n_layers - cfg.nextn_layers],
+            fa_ubatch: 1,
         }
     }
 }
@@ -1246,6 +1252,7 @@ impl<'a> Model<'a> {
         let bsz = bsz.max(1);
         let mut logits = Vec::new();
         for chunk in tokens.chunks(bsz) {
+            st.fa_ubatch = chunk.len();
             let engram = self
                 .shard2
                 .as_ref()
@@ -1982,9 +1989,15 @@ impl<'a> Model<'a> {
                         .collect();
                     dump("scores_h0", &scores);
                 }
-                return crate::fa_exact::flash_row(
-                    &qv, key_refs, value_refs, None, vdim, sinks[h], scale,
-                );
+                return if st.fa_ubatch >= 64 {
+                    crate::fa_exact::flash_tiled_row(
+                        &qv, key_refs, value_refs, None, vdim, sinks[h], scale,
+                    )
+                } else {
+                    crate::fa_exact::flash_row(
+                        &qv, key_refs, value_refs, None, vdim, sinks[h], scale,
+                    )
+                };
             }
             let scores: Vec<f32> = keys
                 .iter()
