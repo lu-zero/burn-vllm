@@ -81,7 +81,13 @@ jobs:
         with:
           tool: cargo-binstall
       - name: Install bald linker
-        run: cargo binstall --no-confirm --git https://github.com/kevinheavey/bald bald
+        run: |
+          case "${{ matrix.arch }}" in
+            x86_64) PLATFORM=x64 ;;
+            aarch64) PLATFORM=arm64 ;;
+          esac
+          cargo binstall --no-confirm --git https://github.com/kevinheavey/bald bald \
+            --pkg-url "https://github.com/kevinheavey/bald/releases/download/v{ version }/bald-linker-bald-linux-${PLATFORM}-gnu-{ version }.tgz"
       - name: Use bald as linker
         run: echo "RUSTFLAGS=-C linker=clang -C link-arg=--ld-path=$(command -v bald)" >> "$GITHUB_ENV"
       - if: matrix.arch == 'x86_64'
