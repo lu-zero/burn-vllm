@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-detect:
+  detect:
     name: detect affected crates
     runs-on: ubuntu-latest
     outputs:
@@ -54,7 +54,6 @@ detect:
         run: |
           PACKAGES=$(jq -nc --argjson libs "$LIBS" --argjson bins "$BINS" '$libs + $bins | unique')
           echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
-
   check:
     name: check & test (${{ matrix.package }}, ${{ matrix.arch }})
     needs: detect
