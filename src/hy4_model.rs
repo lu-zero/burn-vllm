@@ -1274,11 +1274,15 @@ impl<'a> Model<'a> {
                 let b = format!("blk.{il}.");
                 // Phase 1: Engram per token; iHC gates and the attention
                 // projections batched across the chunk (same per-row dots).
-                self.layer_pre_many(&mut works, il, &b, engram.as_ref())?;
+                phase_time::time(0, || {
+                    self.layer_pre_many(&mut works, il, &b, engram.as_ref())
+                })?;
                 // Phase 2: one Rayon dispatch for q_nope @ wk_b across every token/head.
                 let (kt, kraw) = tensor(self.g, &format!("{b}attn_k_b.weight"))?;
                 let qnope: Vec<Vec<f32>> = works.iter().map(|w| w.qnope.clone()).collect();
-                let absorbed = heads_matvec_many(kt, kraw, self.cfg.head_counts[il], &qnope);
+                let absorbed = phase_time::time(1, || {
+                    heads_matvec_many(kt, kraw, self.cfg.head_counts[il], &qnope)
+                });
                 for (w, a) in works.iter_mut().zip(absorbed) {
                     DUMP_POS.store(w.pos, Ordering::Relaxed);
                     w.qabsorbed = a;
@@ -1289,18 +1293,23 @@ impl<'a> Model<'a> {
                 // Phase 3: commit this layer's KV cells in token order and run the
                 // (cheap, causal) attention score loop. Later batch tokens cannot see
                 // earlier tokens' future layers because each layer is a full barrier.
-                for w in &mut works {
-                    DUMP_POS.store(w.pos, Ordering::Relaxed);
-                    st.kv[il].push(kv_cell(&w.krow));
-                    if let Some(row) = w.lid_row.take() {
-                        st.lid[il].push(row);
+                phase_time::time(2, || -> Result<()> {
+                    for w in &mut works {
+                        DUMP_POS.store(w.pos, Ordering::Relaxed);
+                        st.kv[il].push(kv_cell(&w.krow));
+                        if let Some(row) = w.lid_row.take() {
+                            st.lid[il].push(row);
+                        }
+                        self.layer_scores(st, w, il, &b)?;
                     }
-                    self.layer_scores(st, w, il, &b)?;
-                }
+                    Ok(())
+                })?;
                 // Phase 4: one Rayon dispatch for the MLA value decompression.
                 let (vt, vraw) = tensor(self.g, &format!("{b}attn_v_b.weight"))?;
                 let attns: Vec<Vec<f32>> = works.iter().map(|w| w.attn.clone()).collect();
-                let decompressed = heads_matvec_many(vt, vraw, self.cfg.head_counts[il], &attns);
+                let decompressed = phase_time::time(3, || {
+                    heads_matvec_many(vt, vraw, self.cfg.head_counts[il], &attns)
+                });
                 for (w, d) in works.iter_mut().zip(decompressed) {
                     DUMP_POS.store(w.pos, Ordering::Relaxed);
                     w.decompressed = d;
@@ -1311,7 +1320,8 @@ impl<'a> Model<'a> {
                 }
                 // Phase 5: attention gate/output per token; iHC FFN gates,
                 // router and routed-down batched; experts per token.
-                self.layer_post_many(&mut works, il, &b)?;
+                phase_time::time(4, || self.layer_post_many(&mut works, il, &b))?;
+                phase_time::tick();
             }
             // Commit cross-token state only once every layer has seen the whole chunk,
             // so the next chunk's Engram history and RoPE positions stay identical.
@@ -1320,7 +1330,7 @@ impl<'a> Model<'a> {
                 st.prev_token = w.token;
                 st.tokens.push(w.token);
             }
-            logits = self.head(works.last().unwrap())?;
+            logits = phase_time::time(5, || self.head(works.last().unwrap()))?;
         }
         Ok(logits)
     }
