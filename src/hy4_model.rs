@@ -503,6 +503,174 @@ fn experts_matvec_pair(
     (a, b)
 }
 
+/// Per-expert token groups over one prefill chunk: `groups[e]` lists the
+/// `(token index, slot in that token's expert order)` pairs that selected
+/// expert `e`, in token order. Keeping the slot keeps every token's
+/// accumulation order over its experts identical to the per-token path.
+fn expert_groups(ids_all: &[Vec<usize>], n_experts: usize) -> Vec<Vec<(usize, usize)>> {
+    let mut groups = vec![Vec::new(); n_experts];
+    for (ti, ids) in ids_all.iter().enumerate() {
+        for (slot, &e) in ids.iter().enumerate() {
+            groups[e].push((ti, slot));
+        }
+    }
+    groups
+}
+
+/// One `(expert weight row, token activation)` dot: the exact kernel of
+/// `experts_matvec` / `experts_matvec_pair`, shared by the per-token and
+/// grouped dispatches.
+#[inline]
+fn expert_row_dot(
+    t: &TensorInfo,
+    row: &[u8],
+    scratch: &mut [f32],
+    q8: Option<&[crate::q8k::Q8K]>,
+    x: &[f32],
+) -> f32 {
+    if let Some(q8) = q8 {
+        if let Some(v) = kquant_row(t.ty, row, q8) {
+            return v;
+        }
+    }
+    dequant(t.ty, row, scratch).expect("hy4: row length");
+    dot_dequant(t.ty, scratch, x)
+}
+
+/// [`experts_matvec`] for a whole chunk, grouped by expert: every weight row
+/// is read once and dotted against every token that selected that expert.
+/// Output is per token, `[slot][row]` in the token's selection order.
+fn experts_matvec_grouped_with(
+    t: &TensorInfo,
+    raw: &[u8],
+    groups: &[Vec<(usize, usize)>],
+    xs: &[Vec<f32>],
+    n_used: usize,
+    q8s: Option<&[Vec<crate::q8k::Q8K>]>,
+    per_slot: bool,
+) -> Vec<Vec<f32>> {
+    let cols = t.dims[0] as usize;
+    let rows = t.dims[1] as usize;
+    let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
+    let per = rows * rb;
+    let n = xs.len();
+    // Expert-major: one task streams an expert's rows once and dots them
+    // against every token in that expert's group. Each task writes its own
+    // staging vector, so no two tasks touch the same element.
+    let mut staging: Vec<Vec<f32>> = groups
+        .iter()
+        .map(|g| vec![0.0f32; rows * g.len()])
+        .collect();
+    staging.par_iter_mut().enumerate().for_each_init(
+        || vec![0.0f32; cols],
+        |scratch, (e, out_e)| {
+            let grp = &groups[e];
+            if grp.is_empty() {
+                return;
+            }
+            let base = &raw[e * per..(e + 1) * per];
+            for r in 0..rows {
+                let row = &base[r * rb..(r + 1) * rb];
+                for (gi, &(ti, slot)) in grp.iter().enumerate() {
+                    // up/gate share one activation across a token's slots;
+                    // down consumes the per-slot swiglu output.
+                    let act = if per_slot {
+                        &xs[ti][slot * cols..(slot + 1) * cols]
+                    } else {
+                        &xs[ti]
+                    };
+                    let q8 = q8s.map(|q| {
+                        if per_slot {
+                            q[ti * n_used + slot].as_slice()
+                        } else {
+                            q[ti].as_slice()
+                        }
+                    });
+                    out_e[gi * rows + r] = expert_row_dot(t, row, scratch, q8, act);
+                }
+            }
+        },
+    );
+    // Scatter each token's slots back into its selection order.
+    let mut out = vec![vec![0.0f32; n_used * rows]; n];
+    for (e, grp) in groups.iter().enumerate() {
+        for (gi, &(ti, slot)) in grp.iter().enumerate() {
+            out[ti][slot * rows..(slot + 1) * rows]
+                .copy_from_slice(&staging[e][gi * rows..(gi + 1) * rows]);
+        }
+    }
+    out
+}
+
+/// [`experts_matvec`] grouped by expert, with this tensor's own K-quant plan.
+fn experts_matvec_grouped(
+    t: &TensorInfo,
+    raw: &[u8],
+    groups: &[Vec<(usize, usize)>],
+    xs: &[Vec<f32>],
+    n_used: usize,
+) -> Vec<Vec<f32>> {
+    let cols = t.dims[0] as usize;
+    let kquant = matches!(t.ty, GgmlType::Q4K | GgmlType::Q6K) && cols % 256 == 0;
+    let q8s: Option<Vec<Vec<crate::q8k::Q8K>>> = kquant.then(|| {
+        xs.iter()
+            .map(|x| crate::q8k::quantize_q8_k_blocks(x).expect("hy4: 256-aligned activation"))
+            .collect()
+    });
+    experts_matvec_grouped_with(t, raw, groups, xs, n_used, q8s.as_deref(), false)
+}
+
+/// [`experts_matvec_grouped`] where each `(token, slot)` has its own activation
+/// (`xs[ti]` is `[slot][cols]`, the swiglu output of the down projection).
+fn experts_matvec_grouped_slot(
+    t: &TensorInfo,
+    raw: &[u8],
+    groups: &[Vec<(usize, usize)>],
+    xs: &[Vec<f32>],
+    n_used: usize,
+) -> Vec<Vec<f32>> {
+    let cols = t.dims[0] as usize;
+    let kquant = matches!(t.ty, GgmlType::Q4K | GgmlType::Q6K) && cols % 256 == 0;
+    let q8s: Option<Vec<Vec<crate::q8k::Q8K>>> = kquant.then(|| {
+        xs.iter()
+            .flat_map(|x| {
+                x.chunks_exact(cols).map(|c| {
+                    crate::q8k::quantize_q8_k_blocks(c).expect("hy4: 256-aligned activation")
+                })
+            })
+            .collect()
+    });
+    experts_matvec_grouped_with(t, raw, groups, xs, n_used, q8s.as_deref(), true)
+}
+
+/// [`experts_matvec_pair`] grouped by expert: the same joint K-quant decision
+/// (both tensors K-quant, one activation quantization per token).
+fn experts_matvec_pair_grouped(
+    ta: &TensorInfo,
+    ra: &[u8],
+    tb: &TensorInfo,
+    rb: &[u8],
+    groups: &[Vec<(usize, usize)>],
+    xs: &[Vec<f32>],
+    n_used: usize,
+) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    ensure_dims(ta, xs[0].len());
+    ensure_dims(tb, xs[0].len());
+    let cols = ta.dims[0] as usize;
+    let q8s: Option<Vec<Vec<crate::q8k::Q8K>>> = (cols % 256 == 0
+        && matches!(ta.ty, GgmlType::Q4K | GgmlType::Q6K)
+        && matches!(tb.ty, GgmlType::Q4K | GgmlType::Q6K))
+    .then(|| {
+        xs.iter()
+            .map(|x| crate::q8k::quantize_q8_k_blocks(x).expect("hy4: 256-aligned activation"))
+            .collect()
+    });
+    (
+        experts_matvec_grouped_with(ta, ra, groups, xs, n_used, q8s.as_deref(), false),
+        experts_matvec_grouped_with(tb, rb, groups, xs, n_used, q8s.as_deref(), false),
+    )
+}
+
 /// Batched head-slice matvec over a 3-D `[cols, rows, heads]` weight.
 ///
 /// `inputs[i]` is one token's head-major activation `[heads * cols]`; the result is the
@@ -1186,6 +1354,150 @@ fn moe_ffn_from(
         *o += v;
     }
     Ok(out)
+}
+
+/// [`moe_ffn_from`] for a whole prefill chunk: expert selection stays per
+/// token, then every expert's weight rows are streamed once for all the
+/// tokens that selected it. Each `(token, expert, row)` dot is the same
+/// kernel on the same operands, and each token's accumulation over its
+/// experts keeps its selection order, so the result is bit-identical to
+/// calling `moe_ffn_from` per token.
+fn moe_ffn_from_many(
+    g: &Gguf,
+    b: &str,
+    xs: &[Vec<f32>],
+    logits_all: &[Vec<f32>],
+    routed_all: &[Vec<f32>],
+    cfg: &Config,
+    il: usize,
+    poss: &[usize],
+) -> Result<Vec<Vec<f32>>> {
+    let n = xs.len();
+    let n_used = cfg.n_expert_used;
+    let bias = f32_vec(g, &format!("{b}exp_probs_b.bias"))?;
+    let dbg = dump_dir().is_some() && il == moe_dump_layer();
+    let mut ids_all: Vec<Vec<usize>> = Vec::with_capacity(n);
+    let mut weights_all: Vec<Vec<f32>> = Vec::with_capacity(n);
+    let mut raw_all: Vec<Vec<f32>> = Vec::with_capacity(n);
+    for logits in logits_all {
+        let (ids, raw) = select_experts(logits, &bias, n_used);
+        weights_all.push(normalize_expert_weights(
+            &raw,
+            6.103515625e-5,
+            cfg.expert_weights_scale,
+        ));
+        ids_all.push(ids);
+        raw_all.push(raw);
+    }
+    let groups = expert_groups(&ids_all, cfg.n_expert);
+
+    // up/gate: every selected expert's rows streamed once for the chunk.
+    let (ut, uraw) = tensor(g, &format!("{b}ffn_up_exps.weight"))?;
+    let (gt, graw) = tensor(g, &format!("{b}ffn_gate_exps.weight"))?;
+    let (ups, gates) = if mv_many_enabled() {
+        experts_matvec_pair_grouped(ut, uraw, gt, graw, &groups, routed_all, n_used)
+    } else {
+        (
+            experts_matvec_grouped(ut, uraw, &groups, routed_all, n_used),
+            experts_matvec_grouped(gt, graw, &groups, routed_all, n_used),
+        )
+    };
+    let rows_up = ut.dims[1] as usize;
+    // ggml_swiglu_clamp per (token, slot): element-wise, so the tokens can run
+    // in parallel without changing a single value.
+    let mut acts_all: Vec<Vec<f32>> = vec![vec![0.0f32; n_used * rows_up]; n];
+    acts_all
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(ti, out_ti)| {
+            for slot in 0..n_used {
+                let gate = &gates[ti][slot * rows_up..(slot + 1) * rows_up];
+                let up = &ups[ti][slot * rows_up..(slot + 1) * rows_up];
+                let o = &mut out_ti[slot * rows_up..(slot + 1) * rows_up];
+                for ((d, &g), &u) in o.iter_mut().zip(gate).zip(up) {
+                    let g = g.min(10.0);
+                    let u = u.clamp(-10.0, 10.0);
+                    *d = g / (1.0 + expf(-g)) * u;
+                }
+            }
+        });
+    let (dt, draw) = tensor(g, &format!("{b}ffn_down_exps.weight"))?;
+    let downs = experts_matvec_grouped_slot(dt, draw, &groups, &acts_all, n_used);
+    let rows_down = dt.dims[1] as usize;
+
+    // Per-token tail, exactly as `moe_ffn_from`.
+    let mut outs = Vec::with_capacity(n);
+    for ti in 0..n {
+        if dbg {
+            DUMP_POS.store(poss[ti], Ordering::Relaxed);
+            dump("moe_logits", &logits_all[ti]);
+            dump("moe_raw_weights", &raw_all[ti]);
+            dump("moe_weights", &weights_all[ti]);
+            dump(
+                "moe_ids",
+                &ids_all[ti].iter().map(|&e| e as f32).collect::<Vec<_>>(),
+            );
+            dump("moe_routed", &routed_all[ti]);
+            for (slot, &e) in ids_all[ti].iter().enumerate() {
+                dump(
+                    &format!("moe_up_e{e}"),
+                    &ups[ti][slot * rows_up..(slot + 1) * rows_up],
+                );
+                dump(
+                    &format!("moe_gate_e{e}"),
+                    &gates[ti][slot * rows_up..(slot + 1) * rows_up],
+                );
+                dump(
+                    &format!("moe_situ_e{e}"),
+                    &acts_all[ti][slot * rows_up..(slot + 1) * rows_up],
+                );
+                dump(
+                    &format!("moe_down_e{e}"),
+                    &downs[ti][slot * rows_down..(slot + 1) * rows_down],
+                );
+            }
+        }
+        let mut summed = vec![0.0f32; rows_down];
+        for (slot, d) in downs[ti].chunks_exact(rows_down).enumerate() {
+            let w = weights_all[ti][slot];
+            for (s, &v) in summed.iter_mut().zip(d) {
+                *s += w * v;
+            }
+        }
+        if dbg {
+            DUMP_POS.store(poss[ti], Ordering::Relaxed);
+            dump("moe_summed", &summed);
+        }
+        let mut out = mv(g, &format!("{b}ffn_routed_up.weight"), &summed)?;
+        if dbg {
+            dump("moe_routed_up", &out);
+        }
+        let x = &xs[ti];
+        let (sg, su) = if mv_many_enabled() {
+            let (st, sraw) = tensor(g, &format!("{b}ffn_gate_shexp.weight"))?;
+            let (sut, suraw) = tensor(g, &format!("{b}ffn_up_shexp.weight"))?;
+            let mut outs = matvec_many(&[(st, sraw), (sut, suraw)], &[x, x]).into_iter();
+            (outs.next().unwrap(), outs.next().unwrap())
+        } else {
+            (
+                mv(g, &format!("{b}ffn_gate_shexp.weight"), x)?,
+                mv(g, &format!("{b}ffn_up_shexp.weight"), x)?,
+            )
+        };
+        let sa = swiglu_split(&sg, &su);
+        let shared = mv(g, &format!("{b}ffn_down_shexp.weight"), &sa)?;
+        if dbg {
+            dump("moe_sh_gate", &sg);
+            dump("moe_sh_up", &su);
+            dump("moe_sh_act", &sa);
+            dump("moe_shared", &shared);
+        }
+        for (o, &v) in out.iter_mut().zip(&shared) {
+            *o += v;
+        }
+        outs.push(out);
+    }
+    Ok(outs)
 }
 
 /// One prompt token's in-flight work. A batch owns one of these per token; all fields
@@ -2135,13 +2447,11 @@ impl<'a> Model<'a> {
             let logits_all = Self::matvec_batched(ro_t, ro_raw, &ffn_refs);
             let (rd_t, rd_raw) = tensor(g, &format!("{b}ffn_routed_down.weight"))?;
             let routed_all = Self::matvec_batched(rd_t, rd_raw, &ffn_refs);
-            for ((ti, w), (logits, routed)) in works
-                .iter_mut()
-                .enumerate()
-                .zip(logits_all.into_iter().zip(routed_all))
-            {
+            let poss: Vec<usize> = works.iter().map(|w| w.pos).collect();
+            let outs =
+                moe_ffn_from_many(g, b, &ffn_normed, &logits_all, &routed_all, cfg, il, &poss)?;
+            for ((ti, w), ffn_out) in works.iter_mut().enumerate().zip(outs) {
                 DUMP_POS.store(w.pos, Ordering::Relaxed);
-                let ffn_out = moe_ffn_from(g, b, &ffn_normed[ti], &logits, &routed, cfg, il)?;
                 let ffn_out = rms_norm(&ffn_out, &pfn, cfg.eps);
                 if dump_layer(il) {
                     dump("ffn_out", &ffn_out);
@@ -2285,6 +2595,71 @@ mod tests {
         assert_eq!(got.len(), want.len());
         for (g, w) in got.iter().zip(want) {
             assert_eq!(g.to_bits(), w.to_bits());
+        }
+    }
+
+    /// Grouped expert dispatch is a pure reordering of weight reads: every
+    /// (token, expert, row) dot is the same kernel on the same operands and a
+    /// token's slot order is preserved, so the per-token sequence is the
+    /// reference. Covers the K-quant path (Q4_K) and the dequant path (F32).
+    #[test]
+    fn grouped_expert_dispatch_is_bit_identical_to_per_token() {
+        let (cols, rows, n_experts, n_tok, n_used) = (256usize, 6usize, 5usize, 7usize, 4usize);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let xs: Vec<Vec<f32>> = (0..n_tok)
+            .map(|ti| {
+                (0..cols)
+                    .map(|j| ((j * 11 + ti * 5) % 97) as f32 / 97.0 - 0.5)
+                    .collect()
+            })
+            .collect();
+        let ids_all: Vec<Vec<usize>> = (0..n_tok)
+            .map(|ti| {
+                (0..n_used)
+                    .map(|slot| (ti + slot * 2) % n_experts)
+                    .collect()
+            })
+            .collect();
+        let groups = expert_groups(&ids_all, n_experts);
+
+        // K-quant path: Q4_K rows, 144 bytes per 256 values.
+        let q4_raw: Vec<u8> = (0..n_experts * rows * 144).map(|_| next() as u8).collect();
+        let tq4 = info(
+            "exps_q4k",
+            GgmlType::Q4K,
+            vec![cols as u64, rows as u64, n_experts as u64],
+        );
+        let grouped = experts_matvec_grouped(&tq4, &q4_raw, &groups, &xs, n_used);
+        for ti in 0..n_tok {
+            let want = experts_matvec(&tq4, &q4_raw, &ids_all[ti], &vec![xs[ti].clone(); n_used]);
+            for (slot, w) in want.iter().enumerate() {
+                assert_bits(&grouped[ti][slot * rows..(slot + 1) * rows], w);
+            }
+        }
+
+        // Dequant path: F32 rows, plus the grouped up/gate pair.
+        let f32_raw: Vec<u8> = (0..n_experts * rows * cols)
+            .flat_map(|i| ((i as f32) * 0.001 - 2.0).to_le_bytes())
+            .collect();
+        let tf = info(
+            "exps_f32",
+            GgmlType::F32,
+            vec![cols as u64, rows as u64, n_experts as u64],
+        );
+        let (ups, gates) =
+            experts_matvec_pair_grouped(&tf, &f32_raw, &tf, &f32_raw, &groups, &xs, n_used);
+        for ti in 0..n_tok {
+            let (wu, wg) = experts_matvec_pair(&tf, &f32_raw, &tf, &f32_raw, &ids_all[ti], &xs[ti]);
+            for slot in 0..n_used {
+                assert_bits(&ups[ti][slot * rows..(slot + 1) * rows], &wu[slot]);
+                assert_bits(&gates[ti][slot * rows..(slot + 1) * rows], &wg[slot]);
+            }
         }
     }
 
