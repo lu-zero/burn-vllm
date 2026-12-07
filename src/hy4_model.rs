@@ -797,10 +797,7 @@ fn heads_matvec_many(
     let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
     let per = raw.len() / heads;
     let mut out = vec![vec![0.0f32; heads * rows]; inputs.len()];
-    // A single activation row is the plain per-element kernel; with several,
-    // the flattened dispatch below selects between the oracle's nrc=2 MMLA
-    // tile (even row count) and the plain per-row dot, exactly as its
-    // mul_mat does. The choice follows the batch shape, not an env knob.
+    // A single activation row is the plain per-element kernel.
     if inputs.len() == 1 {
         for (o, x) in out.iter_mut().zip(inputs) {
             for h in 0..heads {
@@ -821,75 +818,95 @@ fn heads_matvec_many(
         }
         return out;
     }
-    // Quantize each (token, head) activation once, then flatten the whole batch into a
-    // single Rayon dispatch over (token, head) groups; rows of a group are dotted in
-    // pairs by the 2-row MMLA kernel when the oracle's nrc=2 tile applies.
+    // Several activation rows: group by weight row. Each (head, row) is read
+    // once and dotted against every token, instead of once per token; the
+    // per-(token, row) kernel and its operands are unchanged.
+    let n = inputs.len();
+    let hr = heads * rows;
+    // Pure per-activation quantization: parallel, order preserved.
     let qxs: Vec<QuantX> = inputs
-        .iter()
-        .flat_map(|x| {
-            (0..heads)
-                .map(|h| QuantX::from_f32(&x[h * cols..(h + 1) * cols]))
-                .collect::<Vec<_>>()
-        })
+        .par_iter()
+        .flat_map_iter(|x| (0..heads).map(move |h| QuantX::from_f32(&x[h * cols..(h + 1) * cols])))
         .collect();
-    let mut flat = vec![0.0f32; inputs.len() * heads * rows];
-    // Even row counts take the oracle's nrc=2 MMLA tile; the 2-row kernel
-    // needs i8mm (dot2 returns None without it, falling back per row).
-    let pair_tile = t.ty == GgmlType::Q8_0
-        && q8dot_enabled()
-        && inputs.len() % 2 == 0
-        && inputs.len() >= 2
-        && tile_enabled();
-    flat.par_chunks_mut(rows).enumerate().for_each_init(
-        || vec![0.0f32; cols],
-        |scratch, (idx, dst)| {
-            let h = idx % heads;
-            let ti = idx / heads;
-            let base = &raw[h * per..(h + 1) * per];
-            let xh = &inputs[ti][h * cols..(h + 1) * cols];
-            let qx = &qxs[ti * heads + h];
-            if pair_tile {
-                let mut r = 0usize;
-                while r + 1 < rows {
-                    let row0 = &base[r * rb..(r + 1) * rb];
-                    let row1 = &base[(r + 1) * rb..(r + 2) * rb];
-                    match dot2(row0, row1, qx) {
-                        Some((a, b)) => {
-                            dst[r] = a;
-                            dst[r + 1] = b;
-                        }
-                        None => {
-                            dst[r] = crate::cpu_moe::q8_0_tile_dot(row0, qx);
-                            dst[r + 1] = crate::cpu_moe::q8_0_tile_dot(row1, qx);
+    let q8ok = t.ty == GgmlType::Q8_0 && q8dot_enabled();
+    // Even row counts take the oracle's nrc=2 MMLA tile (as the per-row path
+    // did); the 2-row kernel needs i8mm and falls back per row without it.
+    let pair_tile = q8ok && n % 2 == 0 && n >= 2 && tile_enabled();
+    let mut pooled = pool_lock();
+    if pooled.len() < hr * n {
+        pooled.resize(hr * n, 0.0);
+    }
+    {
+        let flat = &mut pooled[..hr * n];
+        let pair = pair_tile && rows % 2 == 0;
+        let step = if pair { 2 * n } else { n };
+        flat.par_chunks_mut(step).enumerate().for_each_init(
+            || vec![0.0f32; cols],
+            |scratch, (idx, dst)| {
+                let g = idx * (step / n);
+                let h = g / rows;
+                let r0 = g % rows;
+                let base = &raw[h * per..(h + 1) * per];
+                if pair {
+                    let row0 = &base[r0 * rb..(r0 + 1) * rb];
+                    let row1 = &base[(r0 + 1) * rb..(r0 + 2) * rb];
+                    for ti in 0..n {
+                        let qx = &qxs[ti * heads + h];
+                        let (a, b) = match dot2(row0, row1, qx) {
+                            Some(v) => v,
+                            None => (
+                                crate::cpu_moe::q8_0_tile_dot(row0, qx),
+                                crate::cpu_moe::q8_0_tile_dot(row1, qx),
+                            ),
+                        };
+                        dst[ti] = a;
+                        dst[n + ti] = b;
+                    }
+                } else {
+                    for (ri, row) in [r0, r0 + 1]
+                        .into_iter()
+                        .take(step / n)
+                        .map(|r| &base[r * rb..(r + 1) * rb])
+                        .enumerate()
+                    {
+                        for ti in 0..n {
+                            let xh = &inputs[ti][h * cols..(h + 1) * cols];
+                            let qx = &qxs[ti * heads + h];
+                            dst[ri * n + ti] = if q8ok {
+                                if n % 2 == 0 && n >= 2 && tile_enabled() {
+                                    crate::cpu_moe::q8_0_tile_dot(row, qx)
+                                } else {
+                                    crate::cpu_moe::dot_q8_3d(t.ty, row, qx, xh)
+                                }
+                            } else {
+                                dequant(t.ty, row, scratch).expect("hy4: row length");
+                                dot_dequant(t.ty, scratch, xh)
+                            };
                         }
                     }
-                    r += 2;
                 }
-                if r < rows {
-                    dst[r] = crate::cpu_moe::q8_0_tile_dot(&base[r * rb..(r + 1) * rb], qx);
-                }
-            } else {
-                for (r, out) in dst.iter_mut().enumerate() {
-                    let row = &base[r * rb..(r + 1) * rb];
-                    *out = if t.ty == GgmlType::Q8_0 && q8dot_enabled() {
-                        if inputs.len() % 2 == 0 && inputs.len() >= 2 && tile_enabled() {
-                            crate::cpu_moe::q8_0_tile_dot(row, qx)
-                        } else {
-                            // Odd row counts take the oracle's nrc=1 path: the
-                            // per-row plain dot, identical to single-token decode.
-                            crate::cpu_moe::dot_q8_3d(t.ty, row, qx, xh)
-                        }
-                    } else {
-                        dequant(t.ty, row, scratch).expect("hy4: row length");
-                        dot_dequant(t.ty, scratch, xh)
-                    };
+            },
+        );
+    }
+    // Blocked transpose [head*row][token] -> [token][head*row].
+    out.par_chunks_mut(64).enumerate().for_each(|(blk, ob)| {
+        let ti0 = blk * 64;
+        let tn = ob.len();
+        let mut j0 = 0usize;
+        while j0 < hr {
+            let jn = (hr - j0).min(64);
+            let mut tile = [[0.0f32; 64]; 64];
+            for jj in 0..jn {
+                for (k, tk) in tile.iter_mut().enumerate().take(tn) {
+                    tk[jj] = pooled[(j0 + jj) * n + ti0 + k];
                 }
             }
-        },
-    );
-    for (ti, o) in out.iter_mut().enumerate() {
-        o.copy_from_slice(&flat[ti * heads * rows..(ti + 1) * heads * rows]);
-    }
+            for (k, o) in ob.iter_mut().enumerate() {
+                o[j0..j0 + jn].copy_from_slice(&tile[k][..jn]);
+            }
+            j0 += 64;
+        }
+    });
     out
 }
 
@@ -3051,6 +3068,68 @@ mod tests {
                     want[r] = w.iter().zip(xh).map(|(a, b)| a * b).sum();
                 }
                 assert_bits(&out[h * rows..(h + 1) * rows], &want);
+            }
+        }
+    }
+
+    /// The token-grouped head dispatch returns exactly the per-token sequence:
+    /// same kernel selection (nrc=2 tile for even batches, plain dot
+    /// otherwise), same operands, rows dotted in pairs with the odd tail row
+    /// on the single-row path.
+    #[test]
+    fn heads_matvec_many_grouped_matches_per_token_sequence() {
+        let heads = 3usize;
+        let cols = 64usize;
+        let rows = 7usize; // odd: a pair dispatch plus a tail row
+        let blocks = cols / 32;
+        let mut s = 0x1234_5678u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut raw = Vec::new();
+        for _ in 0..heads * rows {
+            for _ in 0..blocks {
+                let d = half::f16::from_f32(((next() % 100) as f32 + 1.0) / 64.0);
+                raw.extend_from_slice(&d.to_le_bytes());
+                for _ in 0..32 {
+                    raw.push(next() as u8);
+                }
+            }
+        }
+        let t = info(
+            "q8_heads_grp",
+            GgmlType::Q8_0,
+            vec![cols as u64, rows as u64],
+        );
+        for n in [2usize, 3, 4, 5] {
+            let xs: Vec<Vec<f32>> = (0..n)
+                .map(|ti| {
+                    (0..heads * cols)
+                        .map(|j| ((j * 7 + ti * 13) % 101) as f32 / 50.0 - 1.0)
+                        .collect()
+                })
+                .collect();
+            let got = heads_matvec_many(&t, &raw, heads, &xs);
+            let tile = n % 2 == 0 && n >= 2 && tile_enabled();
+            for (ti, x) in xs.iter().enumerate() {
+                let mut want = vec![0.0f32; heads * rows];
+                for h in 0..heads {
+                    let base = &raw[h * rows * blocks * 34..];
+                    let xh = &x[h * cols..(h + 1) * cols];
+                    let qx = QuantX::from_f32(xh);
+                    for r in 0..rows {
+                        let row = &base[r * blocks * 34..(r + 1) * blocks * 34];
+                        want[h * rows + r] = if tile {
+                            crate::cpu_moe::q8_0_tile_dot(row, &qx)
+                        } else {
+                            crate::cpu_moe::dot_q8_3d(t.ty, row, &qx, xh)
+                        };
+                    }
+                }
+                assert_bits(&got[ti], &want);
             }
         }
     }
