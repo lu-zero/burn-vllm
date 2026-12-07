@@ -766,6 +766,18 @@ fn experts_matvec_pair_grouped(
 /// batching enabled every (token, head, row) is one Rayon dispatch; otherwise the
 /// original serial token/head/row loops are used. Both paths use the exact same per-row
 /// dequant/dot and element order, so predictions are bit-identical.
+/// Two weight rows against one activation with the 2-row MMLA kernel;
+/// `None` falls back to two single-row dots.
+#[cfg(target_arch = "aarch64")]
+fn dot2(row0: &[u8], row1: &[u8], qx: &QuantX) -> Option<(f32, f32)> {
+    crate::cpu_moe::neon::q8_0_tile_dot2(row0, row1, qx)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn dot2(_row0: &[u8], _row1: &[u8], _qx: &QuantX) -> Option<(f32, f32)> {
+    None
+}
+
 fn heads_matvec_many(
     t: &TensorInfo,
     raw: &[u8],
@@ -810,7 +822,8 @@ fn heads_matvec_many(
         return out;
     }
     // Quantize each (token, head) activation once, then flatten the whole batch into a
-    // single Rayon dispatch over (token, head, row).
+    // single Rayon dispatch over (token, head) groups; rows of a group are dotted in
+    // pairs by the 2-row MMLA kernel when the oracle's nrc=2 tile applies.
     let qxs: Vec<QuantX> = inputs
         .iter()
         .flat_map(|x| {
@@ -820,34 +833,57 @@ fn heads_matvec_many(
         })
         .collect();
     let mut flat = vec![0.0f32; inputs.len() * heads * rows];
-    let items = flat.len();
-    let chunk = rayon_chunk_size(items);
-    flat.par_chunks_mut(chunk).enumerate().for_each_init(
+    // Even row counts take the oracle's nrc=2 MMLA tile; the 2-row kernel
+    // needs i8mm (dot2 returns None without it, falling back per row).
+    let pair_tile = t.ty == GgmlType::Q8_0
+        && q8dot_enabled()
+        && inputs.len() % 2 == 0
+        && inputs.len() >= 2
+        && tile_enabled();
+    flat.par_chunks_mut(rows).enumerate().for_each_init(
         || vec![0.0f32; cols],
-        |scratch, (ci, slice)| {
-            for (k, dst) in slice.iter_mut().enumerate() {
-                let idx = ci * chunk + k;
-                let r = idx % rows;
-                let h = (idx / rows) % heads;
-                let ti = idx / (heads * rows);
-                let base = &raw[h * per..(h + 1) * per];
-                let xh = &inputs[ti][h * cols..(h + 1) * cols];
-                let row = &base[r * rb..(r + 1) * rb];
-                *dst = if t.ty == GgmlType::Q8_0 && q8dot_enabled() {
-                    if inputs.len() % 2 == 0 && inputs.len() >= 2 && tile_enabled() {
-                        // The oracle's mul_mat runs its nrc=2 MMLA tile whenever
-                        // the row counts are even -- for these per-head
-                        // projections that is every batched prefill.
-                        crate::cpu_moe::q8_0_tile_dot(row, &qxs[ti * heads + h])
-                    } else {
-                        // Odd row counts take the oracle's nrc=1 path: the
-                        // per-row plain dot, identical to single-token decode.
-                        crate::cpu_moe::dot_q8_3d(t.ty, row, &qxs[ti * heads + h], xh)
+        |scratch, (idx, dst)| {
+            let h = idx % heads;
+            let ti = idx / heads;
+            let base = &raw[h * per..(h + 1) * per];
+            let xh = &inputs[ti][h * cols..(h + 1) * cols];
+            let qx = &qxs[ti * heads + h];
+            if pair_tile {
+                let mut r = 0usize;
+                while r + 1 < rows {
+                    let row0 = &base[r * rb..(r + 1) * rb];
+                    let row1 = &base[(r + 1) * rb..(r + 2) * rb];
+                    match dot2(row0, row1, qx) {
+                        Some((a, b)) => {
+                            dst[r] = a;
+                            dst[r + 1] = b;
+                        }
+                        None => {
+                            dst[r] = crate::cpu_moe::q8_0_tile_dot(row0, qx);
+                            dst[r + 1] = crate::cpu_moe::q8_0_tile_dot(row1, qx);
+                        }
                     }
-                } else {
-                    dequant(t.ty, row, scratch).expect("hy4: row length");
-                    dot_dequant(t.ty, scratch, xh)
-                };
+                    r += 2;
+                }
+                if r < rows {
+                    dst[r] = crate::cpu_moe::q8_0_tile_dot(&base[r * rb..(r + 1) * rb], qx);
+                }
+            } else {
+                for (r, out) in dst.iter_mut().enumerate() {
+                    let row = &base[r * rb..(r + 1) * rb];
+                    *out = if t.ty == GgmlType::Q8_0 && q8dot_enabled() {
+                        if inputs.len() % 2 == 0 && inputs.len() >= 2 && tile_enabled() {
+                            crate::cpu_moe::q8_0_tile_dot(row, qx)
+                        } else {
+                            // Odd row counts take the oracle's nrc=1 path: the
+                            // per-row plain dot, identical to single-token decode.
+                            crate::cpu_moe::dot_q8_3d(t.ty, row, qx, xh)
+                        }
+                    } else {
+                        dequant(t.ty, row, scratch).expect("hy4: row length");
+                        dot_dequant(t.ty, scratch, xh)
+                    };
+                }
             }
         },
     );
