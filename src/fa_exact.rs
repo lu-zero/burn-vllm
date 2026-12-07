@@ -35,13 +35,15 @@ use crate::hy4_model::{dot_f16_f32_ggml_slices, expf, flash_accum, flash_rescale
 ///
 /// The oracle's per-element arithmetic is a function of the graph shape (its
 /// mul_mat picks different kernels for a one-token decode and a multi-token
-/// prefill), so exact mode also feeds a prompt of at most 128 tokens through
-/// the batched prefill path as a single batch -- mirroring the ubatch the
-/// oracle would run. Without that, the Q/K/V the attention sees are already
-/// not the oracle's at even prompt lengths (the projections, not the
-/// attention, diverge). 128 is the longest prompt verified bit-exact against
-/// the oracle; beyond it the prompt spans oracle ubatches and the DSA
-/// selection starts dropping cells.
+/// prefill), so exact mode also feeds the prompt through the batched prefill
+/// path in oracle-sized ubatches of at most [`UBATCH`] tokens -- mirroring the
+/// graph the oracle would run. Without that, the Q/K/V the attention sees are
+/// already not the oracle's at even prompt lengths (the projections, not the
+/// attention, diverge).
+/// The oracle's default `n_ubatch`: a prompt is split into ubatches of at
+/// most this many tokens, and each ubatch is one flash-attention graph.
+pub(crate) const UBATCH: usize = 512;
+
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("HY4_FA_EXACT").is_some())
