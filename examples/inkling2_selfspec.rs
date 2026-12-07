@@ -36,7 +36,7 @@ mod vec;
 use anyhow::{Context, Result, bail};
 use inkling2::{Model, State};
 use inkling2_lora::Lora;
-use model_loader::Gguf;
+use lm_loader::Gguf;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
