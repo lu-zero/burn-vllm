@@ -1509,6 +1509,116 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 mod neon {
 
+    /// Two-row MMLA dot: one activation load feeds two weight rows. SMMLA's
+    /// lanes are [a0.b0, a0.b1, a1.b0, a1.b1]; with the activation duplicated
+    /// into a0/a1 and b0/b1 the two weight rows, lanes 0/2 hold row 0's chunk
+    /// dot and lanes 1/3 row 1's (each 8-element dot is complete per lane, so
+    /// the duplicate lanes are simply ignored). The per-block f32
+    /// accumulation is the scalar mirror's `acc += (dot as f32) * (dw * da)`.
+    pub fn q8_0_tile_dot2(w0: &[u8], w1: &[u8], a: &QuantX) -> Option<(f32, f32)> {
+        if !i8mm_available() {
+            return None;
+        }
+        let nb = a.d.len();
+        if a.qs_q8.len() < nb * 32 || w0.len() < nb * 34 || w1.len() < nb * 34 {
+            return None;
+        }
+        // SAFETY: i8mm detected above; every access is bounds-checked.
+        Some(unsafe { q8_0_tile_dot2_impl(w0, w1, a, nb) })
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn q8_0_tile_dot2_impl(w0: &[u8], w1: &[u8], a: &QuantX, nb: usize) -> (f32, f32) {
+        use core::arch::aarch64::*;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        for b in 0..nb {
+            let mut acc = vdupq_n_s32(0);
+            for chunk in 0..4usize {
+                let a_off = b * 32 + chunk * 8;
+                let w_off = b * 34 + 2 + chunk * 8;
+                let a8 = vld1_s8(a.qs_q8.as_ptr().add(a_off));
+                let a16 = vcombine_s8(a8, a8);
+                let b16 = vcombine_s8(
+                    vld1_s8(w0.as_ptr().add(w_off).cast::<i8>()),
+                    vld1_s8(w1.as_ptr().add(w_off).cast::<i8>()),
+                );
+                acc = smmla(acc, a16, b16);
+            }
+            let mut lanes = [0i32; 4];
+            vst1q_s32(lanes.as_mut_ptr(), acc);
+            let dw0 = f16::from_le_bytes([w0[b * 34], w0[b * 34 + 1]]).to_f32();
+            let dw1 = f16::from_le_bytes([w1[b * 34], w1[b * 34 + 1]]).to_f32();
+            let da = f16::from_f32(a.d[b]).to_f32();
+            acc0 += (lanes[0] as f32) * (dw0 * da);
+            acc1 += (lanes[1] as f32) * (dw1 * da);
+        }
+        (acc0, acc1)
+    }
+
+    /// The 2-row MMLA kernel returns exactly the two scalar row dots: many
+    /// block counts, activation scales including 0 and negatives, and weight
+    /// rows at unaligned byte offsets.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn q8_0_tile_dot2_matches_two_scalar_dots() {
+        if !neon::i8mm_available() {
+            return;
+        }
+        let mut s = 0x0bad_c0de_1234_5678u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for nb in [1usize, 2, 3, 7, 8, 33, 64] {
+            let cols = nb * 32;
+            let qs_q8: Vec<i8> = (0..cols)
+                .map(|_| ((next() % 255) as i32 - 127) as i8)
+                .collect();
+            let d: Vec<f32> = (0..nb)
+                .map(|b| match b % 4 {
+                    0 => 0.0,
+                    1 => -(((next() % 1000) as f32) + 1.0) / 512.0,
+                    _ => (((next() % 1000) as f32) + 1.0) / 512.0,
+                })
+                .collect();
+            let a = QuantX {
+                qs: Vec::new(),
+                qs_q8,
+                d,
+                bsum: Vec::new(),
+            };
+            let mut mk_row = |next: &mut dyn FnMut() -> u64| -> Vec<u8> {
+                let mut row = Vec::new();
+                for _ in 0..nb {
+                    let d = half::f16::from_f32(((next() % 100) as f32 + 1.0) / 64.0);
+                    row.extend_from_slice(&d.to_le_bytes());
+                    for _ in 0..32 {
+                        row.push(next() as u8);
+                    }
+                }
+                // Padding so the unaligned views have nb*34 readable bytes.
+                for _ in 0..8 {
+                    row.push(next() as u8);
+                }
+                row
+            };
+            let w0 = mk_row(&mut next);
+            let w1 = mk_row(&mut next);
+            for off in [0usize, 1, 3] {
+                let r0 = &w0[off..off + nb * 34];
+                let r1 = &w1[off..off + nb * 34];
+                let want = super::q8_0_tile_dot2(r0, r1, &a);
+                let got = neon::q8_0_tile_dot2(r0, r1, &a).expect("i8mm");
+                assert_eq!(got.0.to_bits(), want.0.to_bits(), "nb {nb} off {off} row0");
+                assert_eq!(got.1.to_bits(), want.1.to_bits(), "nb {nb} off {off} row1");
+            }
+        }
+    }
+
+
     /// Runtime i8mm support for [`q8_0_gemm_tile`].
     #[inline]
     pub fn i8mm_available() -> bool {
