@@ -1693,13 +1693,27 @@ impl<'a> Model<'a> {
                 // (cheap, causal) attention score loop. Later batch tokens cannot see
                 // earlier tokens' future layers because each layer is a full barrier.
                 phase_time::time(2, || -> Result<()> {
-                    for w in &mut works {
-                        DUMP_POS.store(w.pos, Ordering::Relaxed);
-                        st.kv[il].push(kv_cell(&w.krow));
-                        if let Some(row) = w.lid_row.take() {
-                            st.lid[il].push(row);
+                    if crate::fa_exact::enabled() && std::env::var_os("HY4_USE_INDEXER").is_none() {
+                        // Exact mode: commit the chunk's cells first, then one
+                        // row-grouped attention pass over the whole chunk (the
+                        // per-row causal bound keeps each token's view exact).
+                        for w in &mut works {
+                            DUMP_POS.store(w.pos, Ordering::Relaxed);
+                            st.kv[il].push(kv_cell(&w.krow));
+                            if let Some(row) = w.lid_row.take() {
+                                st.lid[il].push(row);
+                            }
                         }
-                        self.layer_scores(st, w, il, &b)?;
+                        self.layer_scores_many(st, &mut works, il, &b)?;
+                    } else {
+                        for w in &mut works {
+                            DUMP_POS.store(w.pos, Ordering::Relaxed);
+                            st.kv[il].push(kv_cell(&w.krow));
+                            if let Some(row) = w.lid_row.take() {
+                                st.lid[il].push(row);
+                            }
+                            self.layer_scores(st, w, il, &b)?;
+                        }
                     }
                     Ok(())
                 })?;
@@ -2180,6 +2194,113 @@ impl<'a> Model<'a> {
                 std::mem::take(&mut qb_all[ti]),
                 &kva_all[ti],
             )?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::layer_scores`] for a whole prefill chunk. Every cell of the
+    /// chunk must already be committed; row `ti` sees only the first
+    /// `n0 + ti + 1` of them (causal), exactly the oracle's masked range.
+    /// Exact mode runs one dispatch over (head, 64-row Q tile) with the K/V
+    /// tiles shared by all rows of the tile; the per-row arithmetic is
+    /// unchanged.
+    fn layer_scores_many(
+        &self,
+        st: &State,
+        works: &mut [TokenWork],
+        il: usize,
+        b: &str,
+    ) -> Result<()> {
+        let g = self.g;
+        let cfg = &self.cfg;
+        let heads = cfg.head_counts[il];
+        let vdim = cfg.value_len;
+        let sinks = f32_vec(g, &format!("{b}attn_sinks.weight"))?;
+        let scale = 1.0 / (cfg.key_len_mla as f32).sqrt();
+        let n = works.len();
+        let n0 = st.kv[il].len() - n;
+        let keys: Vec<&[f32]> = st.kv[il].iter().map(|k| k.as_slice()).collect();
+        let values: Vec<&[f32]> = st.kv[il].iter().map(|k| &k[..vdim]).collect();
+        let vis: Vec<usize> = (0..n).map(|ti| n0 + ti + 1).collect();
+        let kr = cfg.kv_lora_rank;
+        let qdim = cfg.key_len_mla;
+        let qnope_dim = qdim - cfg.qk_rope_dim;
+        let q_row = |w: &TokenWork, h: usize| -> Vec<f32> {
+            let mut qv = Vec::with_capacity(kr + cfg.qk_rope_dim);
+            qv.extend_from_slice(&w.qabsorbed[h * kr..(h + 1) * kr]);
+            qv.extend_from_slice(&w.qb[h * qdim + qnope_dim..h * qdim + qdim]);
+            qv
+        };
+        let mut attn_all = vec![vec![0.0f32; heads * vdim]; n];
+        if n < 64 {
+            // Below one Q tile the oracle runs the one-chunk kernel per row.
+            let mut flat = vec![0.0f32; n * heads * vdim];
+            flat.par_chunks_mut(vdim)
+                .enumerate()
+                .for_each(|(idx, out)| {
+                    let ti = idx / heads;
+                    let h = idx % heads;
+                    let qv = q_row(&works[ti], h);
+                    let r = crate::fa_exact::flash_row(
+                        &qv,
+                        &keys[..vis[ti]],
+                        &values[..vis[ti]],
+                        None,
+                        vdim,
+                        sinks[h],
+                        scale,
+                    );
+                    out.copy_from_slice(&r);
+                });
+            for (ti, a) in attn_all.iter_mut().enumerate() {
+                a.copy_from_slice(&flat[ti * heads * vdim..(ti + 1) * heads * vdim]);
+            }
+        } else {
+            // Row-grouped tiled kernel: one task per (head, Q tile of 64 rows).
+            let mut kt = crate::fa_exact::KTiles::new(keys[0].len());
+            kt.fill(&keys);
+            let tasks: Vec<(usize, usize)> = (0..heads)
+                .flat_map(|h| (0..n).step_by(64).map(move |r0| (h, r0)))
+                .collect();
+            let works_ref: &[TokenWork] = works;
+            let results: Vec<(usize, usize, Vec<Vec<f32>>)> = tasks
+                .par_iter()
+                .map(|&(h, r0)| {
+                    let r1 = (r0 + 64).min(n);
+                    let qrows: Vec<Vec<f32>> =
+                        (r0..r1).map(|ti| q_row(&works_ref[ti], h)).collect();
+                    let qrefs: Vec<&[f32]> = qrows.iter().map(|q| q.as_slice()).collect();
+                    let sinks_row = vec![sinks[h]; r1 - r0];
+                    let out = crate::fa_exact::flash_tiled_head_kt(
+                        &qrefs,
+                        &kt,
+                        &keys,
+                        &values,
+                        &vis[r0..r1],
+                        vdim,
+                        &sinks_row,
+                        scale,
+                    );
+                    (h, r0, out)
+                })
+                .collect();
+            for (h, r0, rows_out) in results {
+                for (i, row) in rows_out.into_iter().enumerate() {
+                    attn_all[r0 + i][h * vdim..(h + 1) * vdim].copy_from_slice(&row);
+                }
+            }
+        }
+        for (ti, (w, a)) in works.iter_mut().zip(attn_all).enumerate() {
+            DUMP_POS.store(w.pos, Ordering::Relaxed);
+            if dump_layer(il) {
+                let qv = q_row(w, 0);
+                let scores: Vec<f32> = keys[..vis[ti]]
+                    .iter()
+                    .map(|key| dot_f16_f32_ggml_slices(key, &qv) * scale)
+                    .collect();
+                dump("scores_h0", &scores);
+            }
+            w.attn = a;
         }
         Ok(())
     }
