@@ -67,7 +67,10 @@ fn main() {
         // despite HashMap iteration order.
         let mut cands: Vec<_> = g.tensors.values().filter(|t| t.ty == ty).collect();
         cands.sort_by(|a, b| b.dims[0].cmp(&a.dims[0]).then_with(|| a.name.cmp(&b.name)));
-        let info = *cands.first().unwrap_or_else(|| panic!("no tensor of type {ty} in {path}"));
+        let Some(&info) = cands.first() else {
+            eprintln!("{ty:?}   not present in {path}, skipped");
+            continue;
+        };
         let (be, _bb) = ty.block();
         let row_elems = info.dims[0] as usize;
         // Block types: one full row. Block-size-1 types (F16/BF16/F32): the row may be
