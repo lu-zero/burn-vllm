@@ -216,11 +216,16 @@ fn main() -> Result<()> {
         // that arithmetic is shaped by the batch: a prompt of up to 128
         // tokens fits one oracle ubatch, so the exact mode mirrors that shape
         // (see fa_exact's module docs).
-        let exact_prompt_batch = fa_exact::enabled() && prompt.len() > 1 && prompt.len() <= 128;
+        let exact_prompt_batch = fa_exact::enabled() && prompt.len() > 1;
         let mut logits = if hy4_model::prefill_batch_enabled() {
             model.forward_prompt_batch(&mut st, &prompt)?
         } else if exact_prompt_batch {
-            model.forward_prompt_batch_with(&mut st, &prompt, prompt.len())?
+            // Mirror the oracle's ubatch split: one FA graph per ubatch.
+            let mut l = Vec::new();
+            for chunk in prompt.chunks(fa_exact::UBATCH) {
+                l = model.forward_prompt_batch_with(&mut st, chunk, chunk.len())?;
+            }
+            l
         } else {
             st.fa_ubatch = prompt.len();
             let mut l = Vec::new();
