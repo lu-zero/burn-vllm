@@ -377,13 +377,15 @@ fn softmax_tile(row: &mut [f32; 64], max: f32) -> f64 {
     sum
 }
 
-/// One query row of `ggml_compute_forward_flash_attn_ext_tiled`.
+/// One query row of `ggml_compute_forward_flash_attn_ext_tiled`, scalar
+/// mirror: the reference the NEON version must equal bit for bit.
 ///
 /// `keys`/`values` are the KV cells in index order (in this model V is a view
 /// of K), `masks` the per-cell mask value before the slope (slope is 1 here).
 /// The KV tiles are 64-wide chunks of the cell range, as the oracle's loop
 /// over `n_kv` columns; tiles whose mask is all `-INFINITY` are skipped.
-pub(crate) fn flash_tiled_row(
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
+pub(crate) fn flash_tiled_row_scalar(
     q: &[f32],
     keys: &[&[f32]],
     values: &[&[f32]],
@@ -450,4 +452,398 @@ pub(crate) fn flash_tiled_row(
         *x *= inv;
     }
     vkq
+}
+
+// ---------------------------------------------------------------------------
+// NEON versions of the tiled hot loops. Each vector op is exactly the per-lane
+// op the scalar mirror spells out (same fma, same order over the reduction
+// index), so the results are bit-identical; the tests compare the two
+// implementations over randomized and edge-case inputs.
+// ---------------------------------------------------------------------------
+
+/// `ggml_v_expf` for four lanes: the NEON polynomial from vec.h, op for op.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn v_expf4(x: core::arch::aarch64::float32x4_t) -> core::arch::aarch64::float32x4_t {
+    use core::arch::aarch64::*;
+    // SAFETY: NEON is baseline on aarch64.
+    unsafe {
+        let r = vdupq_n_f32(f32::from_bits(0x4b40_0000)); // 0x1.8p23
+        let z = vfmaq_f32(r, x, vdupq_n_f32(f32::from_bits(0x3fb8_aa3b))); // 0x1.715476p+0
+        let n = vsubq_f32(z, r);
+        let b = vfmsq_f32(x, n, vdupq_n_f32(f32::from_bits(0x3f31_7200))); // 0x1.62e4p-1
+        let b = vfmsq_f32(b, n, vdupq_n_f32(f32::from_bits(0x35bf_be8e))); // 0x1.7f7d1cp-20
+        let e = vshlq_n_u32::<23>(vreinterpretq_u32_f32(z));
+        let k = vreinterpretq_f32_u32(vaddq_u32(e, vdupq_n_u32(1f32.to_bits())));
+        let c = vcagtq_f32(n, vdupq_n_f32(126.0));
+        let u = vmulq_f32(b, b);
+        let t1 = vfmaq_f32(
+            vdupq_n_f32(f32::from_bits(0x3d2b_9f17)), // 0x1.573e2ep-5
+            vdupq_n_f32(f32::from_bits(0x3c07_2010)), // 0x1.0e4020p-7
+            b,
+        );
+        let t2 = vfmaq_f32(
+            vdupq_n_f32(f32::from_bits(0x3eff_fedb)), // 0x1.fffdb6p-2
+            vdupq_n_f32(f32::from_bits(0x3e2a_af33)), // 0x1.555e66p-3
+            b,
+        );
+        let t3 = vfmaq_f32(t2, t1, u);
+        let j = vfmaq_f32(
+            vmulq_f32(vdupq_n_f32(f32::from_bits(0x3f7f_fff6)), b), // 0x1.ffffecp-1
+            t3,
+            u,
+        );
+        let res = vfmaq_f32(k, j, k);
+        if vpaddd_u64(vreinterpretq_u64_u32(c)) == 0 {
+            return res;
+        }
+        let d = vandq_u32(vclezq_f32(n), vdupq_n_u32(0x8200_0000));
+        let s1 = vreinterpretq_f32_u32(vaddq_u32(d, vdupq_n_u32(0x7f00_0000)));
+        let s2 = vreinterpretq_f32_u32(vsubq_u32(e, d));
+        let inner = vmulq_f32(vfmaq_f32(s2, s2, j), s1);
+        vbslq_f32(
+            vcagtq_f32(n, vdupq_n_f32(192.0)),
+            vmulq_f32(s1, s1),
+            vbslq_f32(c, inner, res),
+        )
+    }
+}
+
+/// The oracle's `ggml_vec_soft_max_f32` over one 64-wide KV tile: the NEON
+/// polynomial exp per 4 lanes, `vaddvq_f32` group sums in a double.
+#[cfg(target_arch = "aarch64")]
+fn softmax_tile_neon(row: &mut [f32; 64], max: f32) -> f64 {
+    use core::arch::aarch64::*;
+    let mut sum = 0f64;
+    // SAFETY: NEON is baseline on aarch64.
+    unsafe {
+        let vmax = vdupq_n_f32(max);
+        for i in (0..64).step_by(4) {
+            let val = v_expf4(vsubq_f32(vld1q_f32(row.as_ptr().add(i)), vmax));
+            vst1q_f32(row.as_mut_ptr().add(i), val);
+            sum += f64::from(vaddvq_f32(val));
+        }
+    }
+    sum
+}
+
+/// KQ for one 64-wide KV tile: the simd_gemm fma chain per output element,
+/// four keys per vector lane (Bv[r] = four keys' values at one reduction
+/// index, p = the query scalar), so each lane keeps the scalar chain's order.
+#[cfg(target_arch = "aarch64")]
+fn kq_tile_neon(
+    q: &[f32],
+    keys: &[&[f32]],
+    ic: usize,
+    kv_tile: usize,
+    scale: f32,
+    kq: &mut [f32; 64],
+) {
+    use core::arch::aarch64::*;
+    let qlen = q.len();
+    let nfull = kv_tile & !3;
+    // SAFETY: NEON is baseline on aarch64; every load reads qlen f32 from a key
+    // row (the caller's cells are all qlen wide).
+    unsafe {
+        // 16 independent 4-key chains hide the fma latency.
+        let mut acc = [vdupq_n_f32(0.0); 16];
+        let mut d = 0usize;
+        while d + 4 <= qlen {
+            let q0 = *q.get_unchecked(d);
+            let q1 = *q.get_unchecked(d + 1);
+            let q2 = *q.get_unchecked(d + 2);
+            let q3 = *q.get_unchecked(d + 3);
+            for g in 0..nfull / 4 {
+                let a0 = vld1q_f32(keys[ic + 4 * g].as_ptr().add(d));
+                let a1 = vld1q_f32(keys[ic + 4 * g + 1].as_ptr().add(d));
+                let a2 = vld1q_f32(keys[ic + 4 * g + 2].as_ptr().add(d));
+                let a3 = vld1q_f32(keys[ic + 4 * g + 3].as_ptr().add(d));
+                // 4x4 transpose: r0..r3 hold one reduction index across keys.
+                let t0 = vtrn1q_f32(a0, a1);
+                let t1 = vtrn2q_f32(a0, a1);
+                let t2 = vtrn1q_f32(a2, a3);
+                let t3 = vtrn2q_f32(a2, a3);
+                let r0 = vreinterpretq_f32_f64(vtrn1q_f64(
+                    vreinterpretq_f64_f32(t0),
+                    vreinterpretq_f64_f32(t2),
+                ));
+                let r1 = vreinterpretq_f32_f64(vtrn2q_f64(
+                    vreinterpretq_f64_f32(t0),
+                    vreinterpretq_f64_f32(t2),
+                ));
+                let r2 = vreinterpretq_f32_f64(vtrn1q_f64(
+                    vreinterpretq_f64_f32(t1),
+                    vreinterpretq_f64_f32(t3),
+                ));
+                let r3 = vreinterpretq_f32_f64(vtrn2q_f64(
+                    vreinterpretq_f64_f32(t1),
+                    vreinterpretq_f64_f32(t3),
+                ));
+                // The f64 trn order yields d0, d2, d1, d3 -- apply in d order.
+                acc[g] = vfmaq_n_f32(acc[g], r0, q0);
+                acc[g] = vfmaq_n_f32(acc[g], r2, q1);
+                acc[g] = vfmaq_n_f32(acc[g], r1, q2);
+                acc[g] = vfmaq_n_f32(acc[g], r3, q3);
+            }
+            d += 4;
+        }
+        for g in 0..nfull / 4 {
+            let mut lanes = [0.0f32; 4];
+            vst1q_f32(lanes.as_mut_ptr(), acc[g]);
+            for (l, lane) in lanes.iter_mut().enumerate() {
+                for d in d..qlen {
+                    *lane = q[d].mul_add(keys[ic + 4 * g + l][d], *lane);
+                }
+                kq[4 * g + l] = *lane * scale;
+            }
+        }
+        // Keys that do not fill a vector run the scalar chain.
+        for j in nfull..kv_tile {
+            let mut acc = 0.0f32;
+            for (&qv, &kv) in q.iter().zip(keys[ic + j]) {
+                acc = qv.mul_add(kv, acc);
+            }
+            kq[j] = acc * scale;
+        }
+    }
+}
+
+/// NEON [`flash_tiled_row_scalar`]: same tile sequence, vector KQ and softmax.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn flash_tiled_row_neon(
+    q: &[f32],
+    keys: &[&[f32]],
+    values: &[&[f32]],
+    masks: Option<&[f32]>,
+    vdim: usize,
+    sink: f32,
+    scale: f32,
+) -> Vec<f32> {
+    let mut vkq = vec![0.0f32; vdim];
+    let mut m = f32::NEG_INFINITY;
+    let mut s_sum = 0.0f32;
+    let mut kq = [0.0f32; 64];
+    let mut ic = 0usize;
+    while ic < keys.len() {
+        let kv_tile = (keys.len() - ic).min(64);
+        kq_tile_neon(q, keys, ic, kv_tile, scale, &mut kq);
+        for slot in kq.iter_mut().skip(kv_tile) {
+            *slot = f32::NEG_INFINITY;
+        }
+        if let Some(mv) = masks {
+            for j in 0..kv_tile {
+                kq[j] += mv[ic + j];
+            }
+        }
+        let tile_max = kq.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if tile_max == f32::NEG_INFINITY {
+            ic += 64;
+            continue;
+        }
+        let mold = m;
+        let mnew = mold.max(tile_max);
+        if mnew > mold {
+            let ms = expf(mold - mnew);
+            flash_rescale(&mut vkq, ms);
+            s_sum *= ms;
+        }
+        m = mnew;
+        let tot = softmax_tile_neon(&mut kq, mnew);
+        s_sum = (f64::from(s_sum) + tot) as f32;
+        for j in 0..kv_tile {
+            flash_accum(&mut vkq, values[ic + j], kq[j]);
+        }
+        ic += 64;
+    }
+    let mut ms = 1.0f32;
+    let mut vs = 1.0f32;
+    if sink > m {
+        ms = expf(m - sink);
+        flash_rescale(&mut vkq, ms);
+    } else {
+        vs = expf(sink - m);
+    }
+    // Fused here: the tiled function's compiler contracted this update.
+    s_sum = s_sum.mul_add(ms, vs);
+    let inv = if s_sum == 0.0 { 0.0 } else { 1.0 / s_sum };
+    for x in &mut vkq {
+        *x *= inv;
+    }
+    vkq
+}
+
+/// One query row of `ggml_compute_forward_flash_attn_ext_tiled`: the NEON
+/// implementation on aarch64, the scalar mirror elsewhere.
+pub(crate) fn flash_tiled_row(
+    q: &[f32],
+    keys: &[&[f32]],
+    values: &[&[f32]],
+    masks: Option<&[f32]>,
+    vdim: usize,
+    sink: f32,
+    scale: f32,
+) -> Vec<f32> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        flash_tiled_row_neon(q, keys, values, masks, vdim, sink, scale)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        flash_tiled_row_scalar(q, keys, values, masks, vdim, sink, scale)
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod neon_tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        /// Uniform in [0, 1).
+        fn unit(&mut self) -> f32 {
+            (self.next() >> 40) as f32 / (1u64 << 24) as f32
+        }
+        fn sym(&mut self, a: f32) -> f32 {
+            (self.unit() * 2.0 - 1.0) * a
+        }
+    }
+
+    fn bits(a: &[f32], b: &[f32]) {
+        assert_eq!(a.len(), b.len());
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "lane {i}: {x:?} vs {y:?}");
+        }
+    }
+
+    /// The 4-lane polynomial against the scalar mirror, including the special
+    /// branches (overflow/underflow, denormal range, huge negatives, -inf).
+    #[test]
+    fn neon_v_expf_matches_scalar_lanes() {
+        use core::arch::aarch64::*;
+        let mut rng = Rng(0x5eed_1234_9876_4321);
+        let mut cases: Vec<f32> = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            -126.0,
+            -127.0,
+            -192.0,
+            -193.0,
+            -104.0,
+            -103.9,
+            88.0,
+            88.4,
+            1e30,
+            -1e30,
+            f32::NEG_INFINITY,
+        ];
+        for i in 0..512 {
+            cases.push(-(i as f32) * 0.37);
+            cases.push(rng.sym(90.0));
+            cases.push(rng.sym(130.0));
+            cases.push(rng.sym(2.0));
+        }
+        for c in cases.chunks_exact(4) {
+            let mut want = [0.0f32; 4];
+            for (w, &x) in want.iter_mut().zip(c) {
+                *w = v_expf_lane(x);
+            }
+            let mut got = [0.0f32; 4];
+            // SAFETY: NEON is baseline on aarch64.
+            unsafe {
+                vst1q_f32(got.as_mut_ptr(), v_expf4(vld1q_f32(c.as_ptr())));
+            }
+            bits(&got, &want);
+        }
+    }
+
+    /// Softmax over one tile: random rows plus ties in the max, -inf columns,
+    /// and rows whose tails sit in the exp underflow range.
+    #[test]
+    fn neon_softmax_matches_scalar() {
+        let mut rng = Rng(0xdead_beef_cafe_0001);
+        for case in 0..64 {
+            let mut row = [0.0f32; 64];
+            for (i, x) in row.iter_mut().enumerate() {
+                *x = match case % 4 {
+                    0 => rng.sym(20.0),
+                    1 => (i % 7) as f32 - 3.0, // many exact ties
+                    2 => rng.sym(1.0) - 120.0, // exp underflow range
+                    _ => {
+                        if i % 5 == 0 {
+                            f32::NEG_INFINITY
+                        } else {
+                            rng.sym(200.0)
+                        }
+                    }
+                };
+            }
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            if max == f32::NEG_INFINITY {
+                continue;
+            }
+            let mut a = row;
+            let mut b = row;
+            let want = softmax_tile(&mut a, max);
+            let got = softmax_tile_neon(&mut b, max);
+            assert_eq!(want.to_bits(), got.to_bits(), "case {case} sum");
+            bits(&b, &a);
+        }
+    }
+
+    /// The whole tiled row: NEON against the scalar mirror on random KV cells
+    /// and masks, with denormal-range logits and fully masked tiles.
+    #[test]
+    fn neon_tiled_row_matches_scalar() {
+        let mut rng = Rng(0x0123_4567_89ab_cdef);
+        let qlens = [576usize, 576, 576, 574, 128];
+        let vdims = [512usize, 8, 512, 512, 64];
+        let n_kvs = [1usize, 3, 64, 65, 130];
+        for case in 0..qlens.len() {
+            let qlen = qlens[case];
+            let vdim = vdims[case].min(qlen);
+            let n_kv = n_kvs[case];
+            let amp = if case == 2 { 1e10f32 } else { 1.0 };
+            let q: Vec<f32> = (0..qlen).map(|_| rng.sym(amp)).collect();
+            let keys: Vec<Vec<f32>> = (0..n_kv)
+                .map(|_| (0..qlen).map(|_| rng.sym(amp)).collect())
+                .collect();
+            let key_refs: Vec<&[f32]> = keys.iter().map(|k| k.as_slice()).collect();
+            let value_refs: Vec<&[f32]> = keys.iter().map(|k| &k[..vdim]).collect();
+            let masks: Option<Vec<f32>> = (case != 1).then(|| {
+                (0..n_kv)
+                    .map(|j| {
+                        if case == 4 && j % 64 >= 3 {
+                            f32::NEG_INFINITY // fully masked tiles
+                        } else if j % 9 == 0 {
+                            f32::NEG_INFINITY
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect()
+            });
+            let mask_ref = masks.as_deref();
+            let sink = rng.sym(2.0);
+            let want =
+                flash_tiled_row_scalar(&q, &key_refs, &value_refs, mask_ref, vdim, sink, 0.0625);
+            let got =
+                flash_tiled_row_neon(&q, &key_refs, &value_refs, mask_ref, vdim, sink, 0.0625);
+            assert_eq!(got.len(), want.len(), "case {case}");
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "case {case} lane {i}: {g:?} vs {w:?}"
+                );
+            }
+        }
+    }
 }
