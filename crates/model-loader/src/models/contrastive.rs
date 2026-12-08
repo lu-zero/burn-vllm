@@ -87,16 +87,16 @@ impl ContrastiveConfig {
         g.require_model_file()?;
         g.require_architecture(&["mistral_contrastive"])?;
 
-        let text_layers = max_layer(g, "text_model.layers.")
-            .map(|m| m + 1)
-            .ok_or(ValidationError::MissingTensor {
+        let text_layers = max_layer(g, "text_model.layers.").map(|m| m + 1).ok_or(
+            ValidationError::MissingTensor {
                 name: "text_model.layers.0.input_layernorm.weight".to_owned(),
-            })?;
-        let vision_layers = max_layer(g, "vision_model.layers.")
-            .map(|m| m + 1)
-            .ok_or(ValidationError::MissingTensor {
+            },
+        )?;
+        let vision_layers = max_layer(g, "vision_model.layers.").map(|m| m + 1).ok_or(
+            ValidationError::MissingTensor {
                 name: "vision_model.layers.0.input_layernorm.weight".to_owned(),
-            })?;
+            },
+        )?;
         let temporal_layers = max_layer(g, "temporal_encoder.blocks.").map_or(0, |m| m + 1);
 
         let (text_hidden, vocab) = dims2(g, "text_model.embed_tokens.weight")?;
@@ -299,7 +299,10 @@ mod tests {
             ("text_model.norm.weight", vec![h]),
             ("text_model.text_projection.weight", vec![h, 128]),
             ("text_model.layers.0.input_layernorm.weight", vec![h]),
-            ("text_model.layers.0.post_attention_layernorm.weight", vec![h]),
+            (
+                "text_model.layers.0.post_attention_layernorm.weight",
+                vec![h],
+            ),
             ("text_model.layers.0.self_attn.q_proj.weight", vec![h, h]),
             ("text_model.layers.0.self_attn.k_proj.weight", vec![h, h]),
             ("text_model.layers.0.self_attn.v_proj.weight", vec![h, h]),
@@ -310,7 +313,10 @@ mod tests {
             ("vision_model.patch_conv.weight", vec![2, 2, 3, h]),
             ("vision_model.ln_pre.weight", vec![h]),
             ("vision_model.layers.0.input_layernorm.weight", vec![h]),
-            ("vision_model.layers.0.post_attention_layernorm.weight", vec![h]),
+            (
+                "vision_model.layers.0.post_attention_layernorm.weight",
+                vec![h],
+            ),
             ("vision_model.layers.0.self_attn.q_proj.weight", vec![h, h]),
             ("vision_model.layers.0.self_attn.k_proj.weight", vec![h, h]),
             ("vision_model.layers.0.self_attn.v_proj.weight", vec![h, h]),
@@ -319,7 +325,10 @@ mod tests {
             ("vision_model.layers.0.mlp.up_proj.weight", vec![h, ti]),
             ("vision_model.layers.0.mlp.down_proj.weight", vec![ti, h]),
             ("vision_model.pre_mm_projector_norm.weight", vec![h]),
-            ("vision_model.patch_merger.merging_layer.weight", vec![4 * h, h]),
+            (
+                "vision_model.patch_merger.merging_layer.weight",
+                vec![4 * h, h],
+            ),
             ("vision_model.contrastive_pre_norm.weight", vec![h]),
             ("vision_model.visual_projection.weight", vec![h, 128]),
             ("temporal_encoder.blocks.0.q_proj.weight", vec![h, h]),
@@ -336,7 +345,10 @@ mod tests {
             ("temporal_encoder.blocks.0.norm2.bias", vec![h]),
             ("temporal_encoder.blocks.0.mlp.c_fc.weight", vec![h, 4 * h]),
             ("temporal_encoder.blocks.0.mlp.c_fc.bias", vec![4 * h]),
-            ("temporal_encoder.blocks.0.mlp.c_proj.weight", vec![4 * h, h]),
+            (
+                "temporal_encoder.blocks.0.mlp.c_proj.weight",
+                vec![4 * h, h],
+            ),
             ("temporal_encoder.blocks.0.mlp.c_proj.bias", vec![h]),
             ("temporal_encoder.norm.weight", vec![h]),
             ("temporal_encoder.norm.bias", vec![h]),
@@ -434,5 +446,4 @@ mod tests {
         assert_eq!(cfg.temporal_layers, 4);
         assert_eq!(cfg.temporal_heads, 8);
     }
-
 }

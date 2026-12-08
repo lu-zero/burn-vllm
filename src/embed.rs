@@ -210,13 +210,7 @@ fn rope_2d(gh: usize, gw: usize, hd: usize, theta: f32) -> (Vec<f32>, Vec<f32>) 
 
 /// 3D RoPE (temporal encoder) cos/sin tables `[t, hd/2]` over (frame, row, col) positions.
 /// The temporal frequencies split `hd/2` into time, height and width thirds.
-fn rope_3d(
-    frames: usize,
-    gh: usize,
-    gw: usize,
-    hd: usize,
-    theta: f32,
-) -> (Vec<f32>, Vec<f32>) {
+fn rope_3d(frames: usize, gh: usize, gw: usize, hd: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
     let half = hd / 2;
     let n_h = half / 3;
     let n_w = half / 3;
@@ -290,8 +284,13 @@ impl EmbedModel {
             });
         }
         let pre_mm_norm = upload_f32(&gpu, &mut s, "vision_model.pre_mm_projector_norm.weight")?;
-        let merger = upload_weight(&gpu, &mut s, "vision_model.patch_merger.merging_layer.weight")?;
-        let contrastive_norm = upload_f32(&gpu, &mut s, "vision_model.contrastive_pre_norm.weight")?;
+        let merger = upload_weight(
+            &gpu,
+            &mut s,
+            "vision_model.patch_merger.merging_layer.weight",
+        )?;
+        let contrastive_norm =
+            upload_f32(&gpu, &mut s, "vision_model.contrastive_pre_norm.weight")?;
         let visual_projection =
             upload_weight(&gpu, &mut s, "vision_model.visual_projection.weight")?;
 
@@ -327,7 +326,8 @@ impl EmbedModel {
         };
         s.finish()?;
 
-        let (nw, nb) = temporal_norm.unwrap_or_else(|| (gpu.upload_f32(&[0.0]), gpu.upload_f32(&[0.0])));
+        let (nw, nb) =
+            temporal_norm.unwrap_or_else(|| (gpu.upload_f32(&[0.0]), gpu.upload_f32(&[0.0])));
         Ok(Self {
             cfg,
             gpu,
@@ -507,9 +507,13 @@ impl EmbedModel {
     /// Embed images (each frame through the ViT, max-pooled over merged tokens).
     pub fn embed_images(&self, images: &[PreparedImage]) -> Result<Vec<f32>> {
         let (y, tokens, _, _) = self.encode_patches(images)?;
-        let x = self
-            .gpu
-            .rmsnorm(&y, &self.vision.contrastive_norm, tokens, self.cfg.vision_dim, self.cfg.eps);
+        let x = self.gpu.rmsnorm(
+            &y,
+            &self.vision.contrastive_norm,
+            tokens,
+            self.cfg.vision_dim,
+            self.cfg.eps,
+        );
         let host = self.gpu.read_f32(&x);
         let dim = self.cfg.vision_dim;
         let mut pooled = vec![f32::MIN; dim];
@@ -563,7 +567,10 @@ impl EmbedModel {
 
     /// Embed a video clip: per-frame ViT, temporal encoder, max pool, projection.
     pub fn embed_video(&self, frames: &[PreparedImage]) -> Result<Vec<f32>> {
-        ensure!(self.cfg.temporal_layers > 0, "checkpoint has no temporal encoder");
+        ensure!(
+            self.cfg.temporal_layers > 0,
+            "checkpoint has no temporal encoder"
+        );
         let (y, tokens, gh, gw) = self.encode_patches(frames)?;
         let x = self.temporal_forward(y, frames.len(), gh, gw)?;
         let x = self.gpu.rmsnorm(

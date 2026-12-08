@@ -215,7 +215,9 @@ impl Tokenizer {
             })
             .collect::<Result<_>>()?;
         let mut merges = HashMap::new();
-        let merge_list = model["merges"].as_array().context("tokenizer.json merges")?;
+        let merge_list = model["merges"]
+            .as_array()
+            .context("tokenizer.json merges")?;
         for (rank, m) in merge_list.iter().enumerate() {
             let (a, b) = match m {
                 serde_json::Value::String(s) => s.split_once(' ').context("bad merge")?,
@@ -233,7 +235,9 @@ impl Tokenizer {
             merges.entry((ia, ib)).or_insert((rank as u32, im));
         }
 
-        let added = json["added_tokens"].as_array().map_or(&[][..], Vec::as_slice);
+        let added = json["added_tokens"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
         let max_id = added
             .iter()
             .filter_map(|a| a["id"].as_u64())
@@ -406,10 +410,8 @@ mod tests {
     }
 
     fn write_json(name: &str, json: serde_json::Value) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "burn-vllm-{name}-{}.json",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("burn-vllm-{name}-{}.json", std::process::id()));
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
         path
     }
@@ -448,10 +450,7 @@ mod tests {
     #[test]
     fn hf_tokenizer_json() {
         // ignore_merges: a piece present verbatim in the vocab skips the merge loop.
-        let path = write_json(
-            "tok-ignore",
-            hf_json(true, serde_json::json!([["h", "i"]])),
-        );
+        let path = write_json("tok-ignore", hf_json(true, serde_json::json!([["h", "i"]])));
         let tok = Tokenizer::from_hf_json(&path).unwrap();
         std::fs::remove_file(&path).ok();
         assert_eq!(tok.encode("hi there").unwrap(), vec![5, 6]);
@@ -486,7 +485,10 @@ mod tests {
                 ],
             ),
             ("hi there", vec![1, 8101, 2156, 2]),
-            ("What is the capital of France?", vec![1, 7493, 1395, 1278, 8961, 1307, 5498, 1063, 2]),
+            (
+                "What is the capital of France?",
+                vec![1, 7493, 1395, 1278, 8961, 1307, 5498, 1063, 2],
+            ),
         ] {
             let ids = tok.encode_sequence(text).unwrap();
             assert_eq!(ids, want, "{text}");

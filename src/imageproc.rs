@@ -127,12 +127,7 @@ pub fn load_image(path: &Path, max_size: usize) -> Result<PreparedImage> {
 
 /// Non-overlapping `patch x patch` patches in convolution-column order
 /// `(channel, kh, kw)`: `out[token, (c*patch + kh)*patch + kw]`, token = row*gw + col.
-pub fn patch_columns(
-    planes: &[f32],
-    h: usize,
-    w: usize,
-    patch: usize,
-) -> (Vec<f32>, usize, usize) {
+pub fn patch_columns(planes: &[f32], h: usize, w: usize, patch: usize) -> (Vec<f32>, usize, usize) {
     let (gh, gw) = (h / patch, w / patch);
     let k = 3 * patch * patch;
     let mut out = vec![0f32; gh * gw * k];
@@ -179,7 +174,10 @@ pub fn load_video_frames(path: &Path, n: usize, max_size: usize) -> Result<Vec<P
     let stream = &meta["streams"][0];
     let w = stream["width"].as_u64().context("video width")? as usize;
     let h = stream["height"].as_u64().context("video height")? as usize;
-    let frames = match stream["nb_frames"].as_str().and_then(|s| s.parse::<f64>().ok()) {
+    let frames = match stream["nb_frames"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+    {
         Some(f) if f >= 1.0 => f,
         _ => {
             let fps = stream["avg_frame_rate"]
