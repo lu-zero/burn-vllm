@@ -384,7 +384,8 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), LayoutEr
                         | (((scales_h >> (2 * ib)) & 3) as i32) << 4;
                     let dl = d * (ls - 32) as f32;
                     for j in 0..16 {
-                        y[ib * 32 + j] = dl * KVALUES_IQ4NL[(qs[ib * 16 + j] & 0xF) as usize] as f32;
+                        y[ib * 32 + j] =
+                            dl * KVALUES_IQ4NL[(qs[ib * 16 + j] & 0xF) as usize] as f32;
                         y[ib * 32 + 16 + j] =
                             dl * KVALUES_IQ4NL[(qs[ib * 16 + j] >> 4) as usize] as f32;
                     }

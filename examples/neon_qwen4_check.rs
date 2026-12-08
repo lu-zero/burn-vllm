@@ -111,7 +111,9 @@ fn bench(ty: GgmlType, src: &[u8], x: &[f32], qx: &QuantX, row_bytes: usize) -> 
 }
 
 fn main() {
-    let path = std::env::args().nth(1).unwrap_or_else(|| DEFAULT_PATH.into());
+    let path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| DEFAULT_PATH.into());
     let g = Gguf::open_allow_split(&path).expect("open GGUF");
 
     // (type, relative tolerance). Q8_0/Q5_K/IQ4_XS/IQ4_NL compare an integer weight dot
