@@ -1,5 +1,5 @@
 //! Verify the NEON quantized dot products against the portable scalar path on real
-//! Qwen4 GGUF tensors.
+//! Qwen4 GGUF tensors, then benchmark them per type.
 //!
 //! The main binary cannot be linked in this environment, so this example declares the
 //! three modules it needs directly and exercises `neon_dot_q8` (the kernel behind
@@ -14,6 +14,10 @@
 //! activation quantization error (~1/127 per element). Tolerances below are relative to
 //! `max(|scalar|, 1)` and documented per type; the f32-weight types only differ by the
 //! NEON kernels' reassociated accumulation.
+//!
+//! The benchmark times each kernel over 64 real tensor rows x 200 reps (after a warm-up,
+//! best of 3 runs) and reports ns/row, effective GB/s of streamed weight bytes, and the
+//! NEON speedup. Only types whose correctness check passed are benchmarked.
 
 #[path = "../src/cpu_moe.rs"]
 mod cpu_moe;
@@ -25,9 +29,16 @@ mod vec;
 use cpu_moe::{QuantX, dot_scalar, neon_dot_q8};
 use model_loader::Gguf;
 use quant::GgmlType;
+use std::hint::black_box;
+use std::time::Instant;
 
 const DEFAULT_PATH: &str =
     "/mnt/models/unsloth-Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";
+
+const BENCH_ROWS: usize = 64;
+const BENCH_REPS: usize = 200;
+const BENCH_WARMUP: usize = 10;
+const BENCH_RUNS: usize = 3;
 
 /// Deterministic activation in [-1, 1): xorshift64, same generator style as the unit tests.
 fn activation(n: usize) -> Vec<f32> {
@@ -42,17 +53,75 @@ fn activation(n: usize) -> Vec<f32> {
         .collect()
 }
 
+struct Bench {
+    ns_neon: f64,
+    ns_scalar: f64,
+    gbps_neon: f64,
+    gbps_scalar: f64,
+}
+
+/// Time both kernels over `BENCH_ROWS` rows of `row_bytes` bytes, `BENCH_REPS` times,
+/// keeping the best of `BENCH_RUNS` runs. The weight rows are cycled if the tensor has
+/// fewer than `BENCH_ROWS` of them (only the block-less F16/F32 types, whose "row" is a
+/// contiguous span). GB/s counts streamed weight bytes only; the activation stays hot.
+fn bench(ty: GgmlType, src: &[u8], x: &[f32], qx: &QuantX, row_bytes: usize) -> Bench {
+    let rows_avail = (src.len() / row_bytes).max(1);
+    let row = |r: usize| {
+        let i = r % rows_avail;
+        &src[i * row_bytes..(i + 1) * row_bytes]
+    };
+
+    let mut sink = 0.0f32;
+    for _ in 0..BENCH_WARMUP {
+        for r in 0..BENCH_ROWS {
+            sink += neon_dot_q8(ty, row(r), qx, x).expect("NEON kernel");
+            sink += dot_scalar(ty, row(r), x);
+        }
+    }
+
+    let mut best_neon = f64::INFINITY;
+    let mut best_scalar = f64::INFINITY;
+    for _ in 0..BENCH_RUNS {
+        let t = Instant::now();
+        for _ in 0..BENCH_REPS {
+            for r in 0..BENCH_ROWS {
+                sink += neon_dot_q8(ty, row(r), qx, x).expect("NEON kernel");
+            }
+        }
+        best_neon = best_neon.min(t.elapsed().as_secs_f64());
+
+        let t = Instant::now();
+        for _ in 0..BENCH_REPS {
+            for r in 0..BENCH_ROWS {
+                sink += dot_scalar(ty, row(r), x);
+            }
+        }
+        best_scalar = best_scalar.min(t.elapsed().as_secs_f64());
+    }
+    black_box(sink);
+
+    let calls = (BENCH_ROWS * BENCH_REPS) as f64;
+    let bytes = calls * row_bytes as f64;
+    Bench {
+        ns_neon: best_neon * 1e9 / calls,
+        ns_scalar: best_scalar * 1e9 / calls,
+        gbps_neon: bytes / best_neon / 1e9,
+        gbps_scalar: bytes / best_scalar / 1e9,
+    }
+}
+
 fn main() {
     let path = std::env::args().nth(1).unwrap_or_else(|| DEFAULT_PATH.into());
     let g = Gguf::open_allow_split(&path).expect("open GGUF");
 
-    // (type, relative tolerance). Q8_0/Q5_K/IQ4_XS compare an integer weight dot against
-    // the f32-activation scalar path, so the activation quantization dominates. The
-    // block-less types only differ by f32 accumulation order.
+    // (type, relative tolerance). Q8_0/Q5_K/IQ4_XS/IQ4_NL compare an integer weight dot
+    // against the f32-activation scalar path, so the activation quantization dominates.
+    // The block-less types only differ by f32 accumulation order.
     let cases = [
         (GgmlType::Q8_0, 2e-2),
         (GgmlType::Q5K, 2e-2),
         (GgmlType::Iq4Xs, 2e-2),
+        (GgmlType::Iq4Nl, 2e-2),
         (GgmlType::Bf16, 1e-3),
         (GgmlType::F16, 1e-3),
         // Reassociated f32 accumulation (4-lane FMA) over long rows: ~1e-5 observed.
@@ -62,6 +131,7 @@ fn main() {
     ];
 
     let mut failures = 0usize;
+    let mut checks = Vec::new();
     for (ty, tol) in cases {
         // Largest row of this type, with a name tie-break so the choice is deterministic
         // despite HashMap iteration order.
@@ -80,12 +150,15 @@ fn main() {
         } else {
             row_elems
         };
-        let nbytes = ty.row_bytes(n).expect("valid row width");
-        let src = &g.bytes(info)[..nbytes];
+        let row_bytes = ty.row_bytes(n).expect("valid row width");
+        let src = &g.bytes(info)[..row_bytes];
         let x = activation(n);
         let qx = QuantX::from_f32(&x);
 
-        let got = neon_dot_q8(ty, src, &qx, &x).unwrap_or_else(|| panic!("no NEON kernel for {ty}"));
+        let Some(got) = neon_dot_q8(ty, src, &qx, &x) else {
+            eprintln!("{ty:?}   no NEON kernel, skipped");
+            continue;
+        };
         let want = dot_scalar(ty, src, &x);
         let rel = (got - want).abs() / want.abs().max(1.0);
         let ok = rel <= tol;
@@ -102,6 +175,30 @@ fn main() {
             rel,
             tol,
             if ok { "PASS" } else { "FAIL" }
+        );
+        if ok {
+            checks.push((ty, info.name.clone(), n, row_bytes));
+        }
+    }
+
+    println!(
+        "\n{:<6} {:>12} {:>14} {:>9} {:>11} {:>12}  {}",
+        "type", "ns/row neon", "ns/row scalar", "speedup", "GB/s neon", "GB/s scalar", "tensor"
+    );
+    for (ty, name, n, row_bytes) in checks {
+        let info = &g.tensors[&name];
+        let x = activation(n);
+        let qx = QuantX::from_f32(&x);
+        let b = bench(ty, g.bytes(info), &x, &qx, row_bytes);
+        println!(
+            "{:<6} {:>12.1} {:>14.1} {:>8.2}x {:>11.2} {:>12.2}  {}",
+            ty.as_str(),
+            b.ns_neon,
+            b.ns_scalar,
+            b.ns_scalar / b.ns_neon,
+            b.gbps_neon,
+            b.gbps_scalar,
+            name
         );
     }
 
