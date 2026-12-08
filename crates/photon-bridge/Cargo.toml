@@ -6,7 +6,7 @@ publish = false
 description = "Run the PHOTON reference model from a burn-vllm checkout"
 
 [dependencies]
-photon-core = { path = "../../../photon/crates/photon-core" }
+photon-lm = "0.1"
 anyhow = "1"
 serde_json = "1"
 

@@ -9,10 +9,10 @@ use std::env;
 use std::fs;
 
 use anyhow::{Context, Result, bail};
-use photon_core::bundle::PhotonBundle;
-use photon_core::burn_tensor::{Device, Int, Tensor};
-use photon_core::config::PhotonConfig;
-use photon_core::model::Photon;
+use photon_lm::bundle::PhotonBundle;
+use photon_lm::burn_tensor::{Device, Int, Tensor};
+use photon_lm::config::PhotonConfig;
+use photon_lm::model::Photon;
 
 const USAGE: &str = "\
 usage: photon-bridge [--bundle <file.json|file.photon>] [--strict]
