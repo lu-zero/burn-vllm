@@ -1510,6 +1510,7 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 mod neon {
 
+
     /// IQ4_XS superblocks against our per-32 Q8 activations. The 4-bit codes index the
     /// non-linear `kvalues_iq4nl` table before the signed dot.
     pub fn dot_iq4xs_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
