@@ -208,6 +208,33 @@ pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX) -> Option<f32> 
     }
 }
 
+/// Portable per-32-block activation quantization: the reference the SIMD paths match.
+pub(crate) fn quantize_scalar(x: &[f32], qs: &mut [i8], d: &mut [f32], bsum: &mut [f32]) {
+    for (bi, xc) in x.chunks_exact(32).enumerate() {
+        let mut amax = 0.0f32;
+        let mut sum = 0.0f32;
+        for &v in xc {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+            sum += v;
+        }
+        let scale = amax / 127.0;
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        d[bi] = scale;
+        bsum[bi] = sum;
+        for (o, &v) in qs[bi * 32..(bi + 1) * 32].iter_mut().zip(xc.iter()) {
+            *o = (v * inv).round().clamp(-127.0, 127.0) as i8;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn neon_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32], bsum: &mut [f32]) {
+    neon::quantize_into(x, qs, d, bsum)
+}
+
 pub(crate) fn dot_scalar(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     let (be, _bb) = ty.block();
     debug_assert_eq!(x.len() % be, 0);
@@ -1713,7 +1740,7 @@ mod neon {
     /// IQ2_XXS superblocks: 256-entry u64 grids expanded to i8, signs from `ksign`.
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq2xxs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
-        use model_loader::iq_grids::IQ2XXS_GRID;
+        use lm_loader::iq_grids::IQ2XXS_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 66);
@@ -1751,7 +1778,7 @@ mod neon {
     /// IQ2_XS superblocks: 512-entry u64 grids, 9-bit grid index + 7-bit sign index.
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq2xs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
-        use model_loader::iq_grids::IQ2XS_GRID;
+        use lm_loader::iq_grids::IQ2XS_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 74);
@@ -1798,7 +1825,7 @@ mod neon {
     /// IQ3_XXS superblocks: 256-entry grid expansion, 7-bit sign indices into `ksign`.
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq3xxs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
-        use model_loader::iq_grids::IQ3XXS_GRID;
+        use lm_loader::iq_grids::IQ3XXS_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 98);
@@ -1841,7 +1868,7 @@ mod neon {
     /// IQ2_S superblocks: 1024-entry u64 grids, 10-bit grid index and a shared high byte.
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq2s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
-        use model_loader::iq_grids::IQ2S_GRID;
+        use lm_loader::iq_grids::IQ2S_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 82);
@@ -1887,7 +1914,7 @@ mod neon {
     /// IQ3_S superblocks: 512-entry grid expansion with a per-32-block scale.
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq3s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
-        use model_loader::iq_grids::IQ3S_GRID;
+        use lm_loader::iq_grids::IQ3S_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 110);
@@ -1927,7 +1954,7 @@ mod neon {
     /// stays in integer arithmetic; the final scale carries the `1/8`.
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq1s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
-        use model_loader::iq_grids::IQ1S_GRID;
+        use lm_loader::iq_grids::IQ1S_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 50);
@@ -1964,7 +1991,7 @@ mod neon {
     /// sign offsets.
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq1m_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
-        use model_loader::iq_grids::IQ1S_GRID;
+        use lm_loader::iq_grids::IQ1S_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 56);
@@ -2094,6 +2121,65 @@ mod neon {
                         *sum += (dot as f32) * scale;
                     }
                 }
+            }
+        }
+    }
+
+    /// Per-32-block symmetric i8 activation quantization, the NEON port of
+    /// `avx2::quantize_into_avx2`. `d` and the codes are bit-identical to
+    /// `quantize_scalar` (same `amax / 127` scale and round-half-away-from-zero);
+    /// only `bsum`'s f32 summation order differs. NEON is baseline on aarch64.
+    pub fn quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32], bsum: &mut [f32]) {
+        // SAFETY: NEON is baseline on aarch64 and every access stays inside the slices.
+        unsafe {
+            let nb = x.len() / 32;
+            debug_assert!(qs.len() >= nb * 32 && d.len() >= nb && bsum.len() >= nb);
+            let xp = x.as_ptr();
+            let qp = qs.as_mut_ptr();
+            let dp = d.as_mut_ptr();
+            let bp = bsum.as_mut_ptr();
+            let lo = vdupq_n_s32(-127);
+            let hi = vdupq_n_s32(127);
+            for bi in 0..nb {
+                let p = xp.add(bi * 32);
+                let mut vs = [vdupq_n_f32(0.0); 8];
+                for (k, v) in vs.iter_mut().enumerate() {
+                    *v = vld1q_f32(p.add(k * 4));
+                }
+                // A max tree is exact, so `amax` matches the scalar loop bit-for-bit.
+                let mx = vmaxq_f32(
+                    vmaxq_f32(
+                        vmaxq_f32(vabsq_f32(vs[0]), vabsq_f32(vs[1])),
+                        vmaxq_f32(vabsq_f32(vs[2]), vabsq_f32(vs[3])),
+                    ),
+                    vmaxq_f32(
+                        vmaxq_f32(vabsq_f32(vs[4]), vabsq_f32(vs[5])),
+                        vmaxq_f32(vabsq_f32(vs[6]), vabsq_f32(vs[7])),
+                    ),
+                );
+                let acc = vaddq_f32(
+                    vaddq_f32(vaddq_f32(vs[0], vs[1]), vaddq_f32(vs[2], vs[3])),
+                    vaddq_f32(vaddq_f32(vs[4], vs[5]), vaddq_f32(vs[6], vs[7])),
+                );
+                *bp.add(bi) = vaddvq_f32(acc);
+                let amax = vmaxvq_f32(mx);
+                let scale = amax / 127.0;
+                *dp.add(bi) = scale;
+                let vinv = vdupq_n_f32(if scale > 0.0 { 1.0 / scale } else { 0.0 });
+                let mut codes: [int8x8_t; 4] = [vdup_n_s8(0); 4];
+                for (k, code) in codes.iter_mut().enumerate() {
+                    // FCVTAS rounds to nearest with ties away from zero, i.e. exactly
+                    // `f32::round`, in one baseline instruction.
+                    let r0 = vcvtaq_s32_f32(vmulq_f32(vs[2 * k], vinv));
+                    let r1 = vcvtaq_s32_f32(vmulq_f32(vs[2 * k + 1], vinv));
+                    let c0 = vqmovn_s32(vminq_s32(vmaxq_s32(r0, lo), hi));
+                    let c1 = vqmovn_s32(vminq_s32(vmaxq_s32(r1, lo), hi));
+                    *code = vqmovn_s16(vcombine_s16(c0, c1));
+                }
+                vst1_s8(qp.add(bi * 32), codes[0]);
+                vst1_s8(qp.add(bi * 32 + 8), codes[1]);
+                vst1_s8(qp.add(bi * 32 + 16), codes[2]);
+                vst1_s8(qp.add(bi * 32 + 24), codes[3]);
             }
         }
     }
@@ -2325,6 +2411,60 @@ mod neon {
                     let p = w as f64 * (q as f32 * qx.d[i / 32]) as f64;
                     (sum + p, abs + p.abs())
                 })
+        }
+
+        #[test]
+        fn quantize_matches_the_scalar_path() {
+            let mut state = 0x0ddc_0ffe_e1de_4a55u64;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let mut cases: Vec<Vec<f32>> = vec![
+                // amax = 127 makes the scale exactly 1, so every value is a potential
+                // exact .5 tie and the codes are just round(x).
+                vec![
+                    127.0,
+                    2.5,
+                    3.5,
+                    -2.5,
+                    -3.5,
+                    0.5,
+                    -0.5,
+                    126.5,
+                    -126.5,
+                    0.49999997,
+                    -0.49999997,
+                ],
+                vec![0.0; 64],
+                vec![-0.0; 32],
+            ];
+            for &len in &[32usize, 64, 96, 256, 1024, 4096] {
+                cases.push(
+                    (0..len)
+                        .map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) - 0.5)
+                        .collect(),
+                );
+            }
+            for mut x in cases {
+                x.resize(x.len().div_ceil(32) * 32, 0.0);
+                let len = x.len();
+                let mut qn = vec![0i8; len];
+                let mut dn = vec![0f32; len / 32];
+                let mut bn = vec![0f32; len / 32];
+                let mut qs = vec![0i8; len];
+                let mut ds = vec![0f32; len / 32];
+                let mut bs = vec![0f32; len / 32];
+                quantize_into(&x, &mut qn, &mut dn, &mut bn);
+                quantize_scalar(&x, &mut qs, &mut ds, &mut bs);
+                assert_eq!(qn, qs);
+                assert_eq!(dn, ds);
+                for (&a, &b) in bn.iter().zip(&bs) {
+                    assert!((a - b).abs() <= 1e-5 * b.abs().max(1.0), "{a} vs {b}");
+                }
+            }
         }
 
         #[test]
