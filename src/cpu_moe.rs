@@ -198,6 +198,7 @@ pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX, x: &[f32]) -> O
         GgmlType::Q8_0 => neon::dot_q8_0_q8(src, qx),
         GgmlType::Q5K => neon::dot_q5k_q8(src, qx),
         GgmlType::Iq4Xs => neon::dot_iq4xs_q8(src, qx),
+        GgmlType::Iq4Nl => neon::dot_iq4nl_q8(src, qx),
         GgmlType::Bf16 => neon::dot_bf16_f32(src, x),
         GgmlType::F16 => neon::dot_f16_f32(src, x),
         GgmlType::F32 => neon::dot_f32_neon(src, x),
@@ -1626,6 +1627,16 @@ mod neon {
         Some(unsafe { dot_iq4xs_q8_dotprod(src, qx) })
     }
 
+    /// IQ4_NL blocks (32 values, one f16 scale) against our per-32 Q8 activations.
+    /// Like IQ4_XS but with a single scale per block and no min correction.
+    pub fn dot_iq4nl_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_iq4nl_q8_dotprod(src, qx) })
+    }
+
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_q8_0_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         unsafe {
@@ -1751,6 +1762,37 @@ mod neon {
                     sum += dot as f32 * (d * (ls - 32) as f32 * *dp.add(sb * 8 + ib));
                     qp = qp.add(32);
                 }
+            }
+            sum
+        }
+    }
+
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_iq4nl_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        unsafe {
+            let nb = qx.d.len();
+            debug_assert!(src.len() >= nb * 18);
+            let values = vld1q_s8(IQ4NL_VALUES.as_ptr());
+            let lo4 = vdupq_n_u8(0x0F);
+            let zero = vdupq_n_s32(0);
+            let mut sum = 0.0f32;
+            let mut bp = src.as_ptr();
+            let mut qp = qx.qs.as_ptr();
+            let dp = qx.d.as_ptr();
+            for b in 0..nb {
+                let d = f16::from_le_bytes([*bp, *bp.add(1)]).to_f32();
+                let q4 = vld1q_u8(bp.add(2));
+                let q0 = vqtbl1q_s8(values, vandq_u8(q4, lo4));
+                let q1 = vqtbl1q_s8(values, vshrq_n_u8(q4, 4));
+                let x0 = vld1q_s8(qp);
+                let x1 = vld1q_s8(qp.add(16));
+                let dot = vaddvq_s32(vaddq_s32(
+                    vdotq_s32(zero, q0, x0),
+                    vdotq_s32(zero, q1, x1),
+                ));
+                sum += dot as f32 * (d * *dp.add(b));
+                bp = bp.add(18);
+                qp = qp.add(32);
             }
             sum
         }
