@@ -3679,13 +3679,15 @@ name = "photon-bridge"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "photon-core",
+ "photon-lm",
  "serde_json",
 ]
 
 [[package]]
-name = "photon-core"
+name = "photon-lm"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa6e23c8a892795951966d033708d4660576f5c39eae30d50fa0c7d2dde5e412"
 dependencies = [
  "burn-tensor",
  "serde",
