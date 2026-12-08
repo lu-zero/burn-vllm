@@ -1,6 +1,9 @@
 //! Verify the NEON quantized dot products against the portable scalar path on real
 //! Qwen4 GGUF tensors, then benchmark them per type.
 //!
+//! Meaningful on aarch64 only: elsewhere `neon_dot_q8` is a stub returning `None`
+//! and the NEON comparisons are skipped (the benchmark's NEON timings panic if run).
+//!
 //! The main binary cannot be linked in this environment, so this example declares the
 //! three modules it needs directly and exercises `neon_dot_q8` (the kernel behind
 //! `VecBackend::dot_q8`) end to end.
@@ -19,10 +22,6 @@
 //! best of 3 runs) and reports ns/row, effective GB/s of streamed weight bytes, and the
 //! NEON speedup. Only types whose correctness check passed are benchmarked.
 
-// This example exercises the aarch64 NEON kernels only; on other targets the
-// imports below do not exist, so compile it to an empty program there.
-#![cfg(target_arch = "aarch64")]
-
 #[path = "../src/cpu_moe.rs"]
 mod cpu_moe;
 #[path = "../src/quant.rs"]
@@ -30,7 +29,16 @@ mod quant;
 #[path = "../src/vec.rs"]
 mod vec;
 
-use cpu_moe::{QuantX, dot_scalar, neon_dot_q8};
+#[cfg(target_arch = "aarch64")]
+use cpu_moe::neon_dot_q8;
+use cpu_moe::{QuantX, dot_scalar};
+
+/// Non-aarch64 hosts have no NEON kernels: the example still compiles and
+/// runs its scalar reference, with every NEON comparison skipped.
+#[cfg(not(target_arch = "aarch64"))]
+fn neon_dot_q8(_ty: GgmlType, _src: &[u8], _qx: &QuantX, _x: &[f32]) -> Option<f32> {
+    None
+}
 use model_loader::Gguf;
 use quant::GgmlType;
 use std::hint::black_box;
