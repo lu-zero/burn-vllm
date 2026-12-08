@@ -274,6 +274,13 @@ pub(crate) fn dot_scalar(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     debug_assert_eq!(x.len() % be, 0);
     let mut sum = 0.0f32;
     match ty {
+        GgmlType::Iq1S | GgmlType::Iq1M => {
+            let mut w = vec![0.0f32; be];
+            for (xc, b) in x.chunks_exact(be).zip(src.chunks_exact(_bb)) {
+                crate::quant::dequant(ty, b, &mut w).expect("validated row");
+                sum += w.iter().zip(xc).map(|(a, b)| a * b).sum::<f32>();
+            }
+        }
         GgmlType::Mxfp4 => {
             for (xc, b) in x.chunks_exact(32).zip(src.chunks_exact(17)) {
                 let d = E8M0_LUT[b[0] as usize];
@@ -1533,7 +1540,7 @@ mod neon {
     /// stays in integer arithmetic; the final scale carries the `1/8`.
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq1s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
-        use model_loader::iq_grids::IQ1S_GRID;
+        use lm_loader::iq_grids::IQ1S_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 50);
@@ -1570,7 +1577,7 @@ mod neon {
     /// sign offsets.
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq1m_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
-        use model_loader::iq_grids::IQ1S_GRID;
+        use lm_loader::iq_grids::IQ1S_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 56);
@@ -2983,6 +2990,29 @@ mod neon {
             let neon = unsafe { dot_q6k_q8_dotprod(&src, &qx) };
             let portable = dot(GgmlType::Q6K, &src, &x);
             assert!((neon - portable).abs() <= 1e-3 * portable.abs().max(1.0));
+        }
+    }
+}
+
+/// Portable reference activation quantization (per-32 symmetric Q8 with an
+/// f32 block sum), the scalar arm the SIMD backends are checked against.
+pub fn quantize_scalar(x: &[f32], qs: &mut [i8], d: &mut [f32], bsum: &mut [f32]) {
+    for (bi, xc) in x.chunks_exact(32).enumerate() {
+        let mut amax = 0.0f32;
+        let mut sum = 0.0f32;
+        for &v in xc {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+            sum += v;
+        }
+        let scale = amax / 127.0;
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        d[bi] = scale;
+        bsum[bi] = sum;
+        for (o, &v) in qs[bi * 32..(bi + 1) * 32].iter_mut().zip(xc.iter()) {
+            *o = (v * inv).round().clamp(-127.0, 127.0) as i8;
         }
     }
 }

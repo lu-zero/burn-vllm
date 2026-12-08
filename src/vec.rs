@@ -76,24 +76,7 @@ impl VecBackend for Scalar {
     }
 
     fn quantize_into(&self, x: &[f32], qs: &mut [i8], d: &mut [f32], bsum: &mut [f32]) {
-        for (bi, xc) in x.chunks_exact(32).enumerate() {
-            let mut amax = 0.0f32;
-            let mut sum = 0.0f32;
-            for &v in xc {
-                let a = v.abs();
-                if a > amax {
-                    amax = a;
-                }
-                sum += v;
-            }
-            let scale = amax / 127.0;
-            let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-            d[bi] = scale;
-            bsum[bi] = sum;
-            for (o, &v) in qs[bi * 32..(bi + 1) * 32].iter_mut().zip(xc.iter()) {
-                *o = (v * inv).round().clamp(-127.0, 127.0) as i8;
-            }
-        }
+        crate::cpu_moe::quantize_scalar(x, qs, d, bsum);
     }
 }
 
