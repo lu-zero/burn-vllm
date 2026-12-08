@@ -12,7 +12,7 @@
 //! - `Q3_K`:  w0 = raw 110-byte superblocks padded to 112 bytes (28 words), w1 unused.
 //! - `IQ3_S`: w0 = raw 110-byte superblocks padded to 112 bytes (28 words), w1 = codebook.
 //! - `IQ2_S`: w0 = raw 82-byte superblocks padded to 84 bytes (21 words), w1 = codebook.
-//! - `NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ4_NL`, `IQ4_XS`: host-dequantized into F32 words like `Q5_1`.
+//! - `NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ4_NL`: host-dequantized into F32 words like `Q5_1`.
 
 use half::f16;
 use lm_loader::iq_grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID};
