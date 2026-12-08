@@ -19,6 +19,10 @@
 //! best of 3 runs) and reports ns/row, effective GB/s of streamed weight bytes, and the
 //! NEON speedup. Only types whose correctness check passed are benchmarked.
 
+// This example exercises the aarch64 NEON kernels only; on other targets the
+// imports below do not exist, so compile it to an empty program there.
+#![cfg(target_arch = "aarch64")]
+
 #[path = "../src/cpu_moe.rs"]
 mod cpu_moe;
 #[path = "../src/quant.rs"]
