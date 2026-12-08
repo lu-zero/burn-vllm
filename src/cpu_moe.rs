@@ -1653,10 +1653,7 @@ mod neon {
                 let q1 = vld1q_s8(bp.add(18) as *const i8);
                 let x0 = vld1q_s8(qp);
                 let x1 = vld1q_s8(qp.add(16));
-                let dot = vaddvq_s32(vaddq_s32(
-                    vdotq_s32(zero, q0, x0),
-                    vdotq_s32(zero, q1, x1),
-                ));
+                let dot = vaddvq_s32(vaddq_s32(vdotq_s32(zero, q0, x0), vdotq_s32(zero, q1, x1)));
                 sum += dot as f32 * (d * *dp.add(b));
                 bp = bp.add(34);
                 qp = qp.add(32);
@@ -1755,10 +1752,8 @@ mod neon {
                     let q1 = vqtbl1q_s8(values, vshrq_n_u8(q4, 4));
                     let x0 = vld1q_s8(qp);
                     let x1 = vld1q_s8(qp.add(16));
-                    let dot = vaddvq_s32(vaddq_s32(
-                        vdotq_s32(zero, q0, x0),
-                        vdotq_s32(zero, q1, x1),
-                    ));
+                    let dot =
+                        vaddvq_s32(vaddq_s32(vdotq_s32(zero, q0, x0), vdotq_s32(zero, q1, x1)));
                     sum += dot as f32 * (d * (ls - 32) as f32 * *dp.add(sb * 8 + ib));
                     qp = qp.add(32);
                 }
@@ -1786,10 +1781,7 @@ mod neon {
                 let q1 = vqtbl1q_s8(values, vshrq_n_u8(q4, 4));
                 let x0 = vld1q_s8(qp);
                 let x1 = vld1q_s8(qp.add(16));
-                let dot = vaddvq_s32(vaddq_s32(
-                    vdotq_s32(zero, q0, x0),
-                    vdotq_s32(zero, q1, x1),
-                ));
+                let dot = vaddvq_s32(vaddq_s32(vdotq_s32(zero, q0, x0), vdotq_s32(zero, q1, x1)));
                 sum += dot as f32 * (d * *dp.add(b));
                 bp = bp.add(18);
                 qp = qp.add(32);
