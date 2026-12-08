@@ -9,6 +9,7 @@ mod kernels;
 mod kolibri;
 mod model;
 mod quant;
+mod qwen35;
 mod radix;
 mod sampler;
 mod selftest;
@@ -161,6 +162,98 @@ fn enable_kernel_cache() {
     CubeClRuntimeConfig::try_set(cfg);
 }
 
+/// Dense Qwen3.5 on the direct CPU path: prefill the prompt token by token, then
+/// sample/generate. With `QWEN35_LOGITS=<file>` every forward's logits are written in
+/// the Olala format (int32 rows, int32 vocab, f32 data) for oracle comparison.
+fn run_qwen35_cpu(args: &Cli, gguf: &model_loader::Gguf) -> Result<()> {
+    let tok = tokenizer::Tokenizer::from_gguf(gguf)?;
+    let model = qwen35::Model::new(gguf)?;
+    let cfg = &model.cfg;
+    eprintln!(
+        "qwen35 CPU: {} layers ({} full attention), hidden {}, {} heads, vocab {}",
+        cfg.n_layers,
+        (0..cfg.n_layers).filter(|&l| cfg.is_full_attn(l)).count(),
+        cfg.hidden,
+        cfg.n_heads,
+        cfg.vocab
+    );
+    let mut st = qwen35::State::new(cfg);
+    let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
+        .iter()
+        .filter_map(|s| tok.token_id(s))
+        .chain([tok.eos])
+        .collect();
+    let mut sampler = sampler::Sampler::new(args.sampling());
+    let dump = std::env::var("QWEN35_LOGITS").ok();
+    for (pi, raw_prompt) in args.prompts.iter().enumerate() {
+        let text = if args.raw {
+            raw_prompt.clone()
+        } else {
+            generate::chat_prompt([("user", raw_prompt.as_str())], !args.no_think)
+        };
+        let prompt = tok.encode(&text)?;
+        if args.prompts.len() > 1 {
+            eprintln!(
+                "--- prompt {}: {} tokens {:?} ---",
+                pi + 1,
+                prompt.len(),
+                prompt
+            );
+        } else {
+            eprintln!("prompt: {} tokens {:?}", prompt.len(), prompt);
+        }
+        let started = Instant::now();
+        let mut logits = Vec::new();
+        for &t in &prompt {
+            logits = model.forward(&mut st, t)?;
+        }
+        let prefill = started.elapsed();
+        let mut rows: Vec<Vec<f32>> = vec![logits.clone()];
+        print!("{text}");
+        std::io::stdout().flush()?;
+        let mut out_bytes = Vec::new();
+        let mut printed = 0;
+        let decode = Instant::now();
+        let mut generated = 0;
+        for _ in 0..args.n {
+            let next = sampler.sample(&logits);
+            if stop.contains(&next) {
+                break;
+            }
+            out_bytes.extend(tok.token_bytes(next));
+            let valid = match std::str::from_utf8(&out_bytes[printed..]) {
+                Ok(s) => s.len(),
+                Err(e) => e.valid_up_to(),
+            };
+            print!(
+                "{}",
+                std::str::from_utf8(&out_bytes[printed..printed + valid]).unwrap()
+            );
+            std::io::stdout().flush()?;
+            printed += valid;
+            generated += 1;
+            logits = model.forward(&mut st, next)?;
+            rows.push(logits.clone());
+        }
+        println!();
+        let decode_secs = decode.elapsed().as_secs_f64();
+        eprintln!(
+            "prefill: {} tok in {:.2}s ({:.1} tok/s) | decode: {} tok in {:.2}s ({:.2} tok/s)",
+            prompt.len(),
+            prefill.as_secs_f64(),
+            prompt.len() as f64 / prefill.as_secs_f64().max(1e-9),
+            generated,
+            decode_secs,
+            generated as f64 / decode_secs.max(1e-9),
+        );
+        if let Some(path) = &dump {
+            qwen35::write_olala(path, &rows)?;
+            eprintln!("wrote {} rows of logits to {path}", rows.len());
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = Cli::parse();
     if args.cpu_threads == Some(0) {
@@ -264,6 +357,10 @@ fn main() -> Result<()> {
             generated as f64 / secs.max(1e-6)
         );
         return Ok(());
+    // Dense Qwen3.5 also runs entirely on the CPU path: the direct-CPU forward reads the
+    // mmap'd GGUF and needs no CubeCL device (which fails on GPU-less hosts).
+    if gguf.architecture()? == "qwen35" {
+        return run_qwen35_cpu(&args, &gguf);
     }
 
     let gpu = gpu::Gpu::new(device(args.backend.as_deref())?);
