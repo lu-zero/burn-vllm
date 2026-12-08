@@ -1843,17 +1843,15 @@ mod neon {
             let mut acc0 = vdupq_n_f32(0.0);
             let mut acc1 = vdupq_n_f32(0.0);
             let xp = x.as_ptr();
-            let mut buf = [0.0f32; 8];
+            let sp = src.as_ptr() as *const u16;
             while i + 8 <= n {
-                for (j, v) in buf.iter_mut().enumerate() {
-                    *v = f16::from_le_bytes([src[2 * (i + j)], src[2 * (i + j) + 1]]).to_f32();
-                }
-                acc0 = vfmaq_f32(acc0, vld1q_f32(buf.as_ptr()), vld1q_f32(xp.add(i)));
-                acc1 = vfmaq_f32(
-                    acc1,
-                    vld1q_f32(buf.as_ptr().add(4)),
-                    vld1q_f32(xp.add(i + 4)),
+                // Widen 8 halves with the NEON conversion instead of the half crate.
+                let h = vcombine_f16(
+                    vreinterpret_f16_u16(vld1_u16(sp.add(i))),
+                    vreinterpret_f16_u16(vld1_u16(sp.add(i + 4))),
                 );
+                acc0 = vfmaq_f32(acc0, vcvt_f32_f16(vget_low_f16(h)), vld1q_f32(xp.add(i)));
+                acc1 = vfmaq_f32(acc1, vcvt_high_f32_f16(h), vld1q_f32(xp.add(i + 4)));
                 i += 8;
             }
             let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
