@@ -423,6 +423,7 @@ mod tests {
             raw: false,
             no_think: false,
             n: 256,
+            dump_logits: None,
             temp: None,
             top_k: None,
             top_p: None,
