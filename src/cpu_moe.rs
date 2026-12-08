@@ -1511,6 +1511,7 @@ mod neon {
 
 
 
+
     /// IQ4_XS superblocks against our per-32 Q8 activations. The 4-bit codes index the
     /// non-linear `kvalues_iq4nl` table before the signed dot.
     pub fn dot_iq4xs_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
