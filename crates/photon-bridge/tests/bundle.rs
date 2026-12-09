@@ -2,8 +2,8 @@ use std::fs;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use photon_core::burn_tensor::Device;
-use photon_core::{Photon, PhotonConfig};
+use photon_lm::burn_tensor::Device;
+use photon_lm::{Photon, PhotonConfig};
 
 #[test]
 fn loads_json_and_binary_bundles() {
