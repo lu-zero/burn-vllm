@@ -126,7 +126,7 @@ impl Qwen35Config {
     }
 
     pub fn is_full_attn(&self, layer: usize) -> bool {
-        (layer + 1) % self.full_attn_interval == 0
+        (layer + 1).is_multiple_of(self.full_attn_interval)
     }
 
     pub fn conv_dim(&self) -> usize {
