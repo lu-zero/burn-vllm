@@ -16,7 +16,7 @@ wgpu = ["burn-cubecl/wgpu", "burn-cubecl/vulkan"]
 [dependencies]
 model-loader = { path = "crates/model-loader" }
 burn-cubecl = { version = "0.23.0-pre.2", default-features = false, features = ["std", "autotune", "persistence"] }
-burn-backend = { version = "0.23.0-pre.2", default-features = false }
+burn-backend = { version = "0.23.0-pre.3", default-features = false }
 burn-std = { version = "0.23.0-pre.2", default-features = false }
 futures-lite = "2"
 half = "2"
