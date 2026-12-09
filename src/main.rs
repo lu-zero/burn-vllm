@@ -204,8 +204,19 @@ fn run_qwen35_cpu(args: &Cli, gguf: &model_loader::Gguf) -> Result<()> {
         }
         let started = Instant::now();
         let mut logits = Vec::new();
-        for &t in &prompt {
-            logits = model.forward(&mut st, t)?;
+        // llama.cpp runs the prompt as ubatches of at most n_ubatch tokens; the
+        // per-ubatch GEMM/GEMV row split is what the CPU path reproduces.
+        let ubatch = args.chunk.max(1);
+        for chunk in prompt.chunks(ubatch) {
+            logits = if std::env::var_os("QWEN35_SEQ_PREFILL").is_some() {
+                let mut l = Vec::new();
+                for &t in chunk {
+                    l = model.forward(&mut st, t)?;
+                }
+                l
+            } else {
+                model.forward_batch(&mut st, chunk)?
+            };
         }
         let prefill = started.elapsed();
         let mut rows: Vec<Vec<f32>> = vec![logits.clone()];
