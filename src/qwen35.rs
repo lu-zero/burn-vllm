@@ -10,6 +10,7 @@
 //! primitives, the NEON polynomial `expf` used by SiLU, RMS norm, interleaved M-RoPE,
 //! the SSM convolution, the gated delta net recurrence and flash attention.
 
+use crate::cpu_moe::{Q8_0A, Q8K, quantize_q8_0, quantize_q8_k};
 use anyhow::{Result, ensure};
 use half::f16;
 use model_loader::{GgmlType, Gguf, Qwen35Config, TensorInfo};
@@ -50,6 +51,54 @@ fn dump_end_step() {
     }
 }
 
+/// Coarse per-phase timing (`QWEN35_PHASE_TIME=1`), like HY4_PHASE_TIME.
+mod phase {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    pub const NAMES: [&str; 8] = [
+        "embed",
+        "matvec",
+        "gdn",
+        "attention",
+        "norm",
+        "conv",
+        "head",
+        "other",
+    ];
+    pub static NANOS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+    #[inline]
+    fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("QWEN35_PHASE_TIME").is_some())
+    }
+
+    #[inline]
+    pub fn time<R>(i: usize, f: impl FnOnce() -> R) -> R {
+        if !enabled() {
+            return f();
+        }
+        let t = Instant::now();
+        let r = f();
+        NANOS[i].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        r
+    }
+
+    pub fn report() {
+        if !enabled() {
+            return;
+        }
+        let parts: Vec<String> = NAMES
+            .iter()
+            .zip(NANOS.iter())
+            .map(|(n, v)| format!("{n}={:.1}ms", v.load(Ordering::Relaxed) as f64 / 1e6))
+            .collect();
+        eprintln!("qwen35 phases: {}", parts.join(" "));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Exact ggml primitives
 // ---------------------------------------------------------------------------
@@ -64,12 +113,6 @@ fn u32_at(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
-/// ggml's `nearest_int`: round to nearest, ties to even (the magic-number trick).
-#[inline]
-fn nearest_int(v: f32) -> i32 {
-    v.round_ties_even() as i32
-}
-
 /// `vaddvq_f32`: pairwise tree reduction, `(v0 + v1) + (v2 + v3)`.
 #[inline]
 fn hsum_f32x4(v: [f32; 4]) -> f32 {
@@ -79,6 +122,14 @@ fn hsum_f32x4(v: [f32; 4]) -> f32 {
 /// ggml `ggml_vec_dot_f32` on aarch64 NEON: four 4-lane FMA accumulators over
 /// 16-element steps, a pairwise tree reduction, then scalar leftovers.
 pub fn dot_f32_exact(x: &[f32], y: &[f32]) -> f32 {
+    if let Some(v) = crate::cpu_moe::neon_dot_f32(x, y) {
+        return v;
+    }
+    dot_f32_scalar(x, y)
+}
+
+/// Scalar reference for [`dot_f32_exact`] (the NEON primitive's fallback).
+fn dot_f32_scalar(x: &[f32], y: &[f32]) -> f32 {
     let n = x.len().min(y.len());
     let mut sum = [[0.0f32; 4]; 4];
     let np = n & !15;
@@ -109,6 +160,14 @@ pub fn dot_f32_exact(x: &[f32], y: &[f32]) -> f32 {
 
 /// ggml `ggml_vec_mad_f32`: `y += x * v`, one fused multiply-add per element.
 pub fn mad_f32_exact(y: &mut [f32], x: &[f32], v: f32) {
+    if crate::cpu_moe::neon_mad_f32(y, x, v).is_some() {
+        return;
+    }
+    mad_f32_scalar(y, x, v);
+}
+
+/// Scalar reference for [`mad_f32_exact`] (the NEON primitive's fallback).
+fn mad_f32_scalar(y: &mut [f32], x: &[f32], v: f32) {
     for (o, &xi) in y.iter_mut().zip(x) {
         *o = xi.mul_add(v, *o);
     }
@@ -161,77 +220,6 @@ pub fn rms_norm_w(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
 // ---------------------------------------------------------------------------
 // Q8 activation quantization (ggml reference)
 // ---------------------------------------------------------------------------
-
-/// Per-256 Q8_K activation: `d`, signed codes, and the per-16 sums.
-struct Q8K {
-    d: Vec<f32>,
-    qs: Vec<i8>,
-    bsums: Vec<i16>,
-}
-
-fn quantize_q8_k(x: &[f32]) -> Q8K {
-    let nb = x.len() / 256;
-    let mut out = Q8K {
-        d: vec![0.0; nb],
-        qs: vec![0; nb * 256],
-        bsums: vec![0; nb * 16],
-    };
-    for i in 0..nb {
-        let xb = &x[i * 256..(i + 1) * 256];
-        let mut max = 0.0f32;
-        let mut amax = 0.0f32;
-        for &v in xb {
-            let ax = v.abs();
-            if ax > amax {
-                amax = ax;
-                max = v;
-            }
-        }
-        if amax == 0.0 {
-            continue;
-        }
-        let iscale = -127.0f32 / max;
-        let q = &mut out.qs[i * 256..(i + 1) * 256];
-        for (o, &v) in q.iter_mut().zip(xb) {
-            *o = nearest_int(iscale * v).min(127) as i8;
-        }
-        for j in 0..16 {
-            let mut sum = 0i32;
-            for ii in 0..16 {
-                sum += q[j * 16 + ii] as i32;
-            }
-            out.bsums[i * 16 + j] = sum as i16;
-        }
-        out.d[i] = 1.0 / iscale;
-    }
-    out
-}
-
-/// Per-32 Q8_0 activation (ggml `quantize_row_q8_0_ref`), with `d` kept as the f16
-/// value the block actually stores.
-struct Q8_0A {
-    d: Vec<f32>,
-    qs: Vec<i8>,
-}
-
-fn quantize_q8_0(x: &[f32]) -> Q8_0A {
-    let nb = x.len() / 32;
-    let mut out = Q8_0A {
-        d: vec![0.0; nb],
-        qs: vec![0; nb * 32],
-    };
-    for i in 0..nb {
-        let xb = &x[i * 32..(i + 1) * 32];
-        let amax = xb.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        let d = amax / 127.0;
-        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-        out.d[i] = f16::from_f32(d).to_f32();
-        for (o, &v) in out.qs[i * 32..(i + 1) * 32].iter_mut().zip(xb) {
-            *o = (v * id).round() as i8;
-        }
-    }
-    out
-}
 
 // ---------------------------------------------------------------------------
 // K-quant dot products (aarch64 DotProd reference paths)
@@ -536,7 +524,6 @@ fn vpaddq_s16(a: I16x8, b: I16x8) -> I16x8 {
 }
 
 #[inline]
-#[inline]
 fn vmla_s32(a: I32x2, b: I32x2, c: I32x2) -> I32x2 {
     [
         a[0].wrapping_add(b[0].wrapping_mul(c[0])),
@@ -544,7 +531,6 @@ fn vmla_s32(a: I32x2, b: I32x2, c: I32x2) -> I32x2 {
     ]
 }
 
-#[inline]
 #[inline]
 fn vmulq_s32(a: I32x4, b: I32x4) -> I32x4 {
     [
@@ -773,6 +759,73 @@ fn repack_q8_0_4(src: &[u8], rows: usize, nblocks: usize) -> Vec<u8> {
             di += 136;
         }
     }
+    out
+}
+
+/// Parallel repack wrappers: distributing the writes across Rayon workers also
+/// distributes the buffer's pages over the NUMA nodes the workers run on, which
+/// matters for the bandwidth-bound matvecs.
+fn repack_q4k_par(src: &[u8], rows: usize, nblocks: usize) -> Vec<u8> {
+    let slab_in = 8 * nblocks * 144;
+    let slab_out = nblocks * 1152;
+    let mut out = vec![0u8; rows / 8 * slab_out];
+    out.par_chunks_mut(slab_out)
+        .enumerate()
+        .for_each(|(rg, dst)| {
+            dst.copy_from_slice(&repack_q4k_8(
+                &src[rg * slab_in..(rg + 1) * slab_in],
+                8,
+                nblocks,
+            ));
+        });
+    out
+}
+
+fn repack_q5k_par(src: &[u8], rows: usize, nblocks: usize) -> Vec<u8> {
+    let slab_in = 8 * nblocks * 176;
+    let slab_out = nblocks * 1408;
+    let mut out = vec![0u8; rows / 8 * slab_out];
+    out.par_chunks_mut(slab_out)
+        .enumerate()
+        .for_each(|(rg, dst)| {
+            dst.copy_from_slice(&repack_q5k_8(
+                &src[rg * slab_in..(rg + 1) * slab_in],
+                8,
+                nblocks,
+            ));
+        });
+    out
+}
+
+fn repack_q6k_par(src: &[u8], rows: usize, nblocks: usize) -> Vec<u8> {
+    let slab_in = 8 * nblocks * 210;
+    let slab_out = nblocks * 1680;
+    let mut out = vec![0u8; rows / 8 * slab_out];
+    out.par_chunks_mut(slab_out)
+        .enumerate()
+        .for_each(|(rg, dst)| {
+            dst.copy_from_slice(&repack_q6k_8(
+                &src[rg * slab_in..(rg + 1) * slab_in],
+                8,
+                nblocks,
+            ));
+        });
+    out
+}
+
+fn repack_q8_0_par(src: &[u8], rows: usize, nblocks: usize) -> Vec<u8> {
+    let slab_in = 4 * nblocks * 34;
+    let slab_out = nblocks * 136;
+    let mut out = vec![0u8; rows / 4 * slab_out];
+    out.par_chunks_mut(slab_out)
+        .enumerate()
+        .for_each(|(rg, dst)| {
+            dst.copy_from_slice(&repack_q8_0_4(
+                &src[rg * slab_in..(rg + 1) * slab_in],
+                4,
+                nblocks,
+            ));
+        });
     out
 }
 
@@ -1141,6 +1194,10 @@ impl<'a> Mat<'a> {
 /// Matvec with the exact per-type kernel, parallel over rows (each row is one
 /// independent dot, so the row split cannot change the arithmetic).
 fn matvec(m: &Mat, x: &[f32]) -> Vec<f32> {
+    phase::time(1, || matvec_inner(m, x))
+}
+
+fn matvec_inner(m: &Mat, x: &[f32]) -> Vec<f32> {
     assert_eq!(x.len(), m.cols);
     if let Some(rep) = &m.repacked {
         // Each 8-row (or 4-row) group is independent, so the row split across
@@ -1150,28 +1207,40 @@ fn matvec(m: &Mat, x: &[f32]) -> Vec<f32> {
                 let a = quantize_q8_k(x);
                 let nb = m.cols / 256;
                 rep.par_chunks(nb * 1152)
-                    .flat_map_iter(|c| gemv_q4k_8(c, nb, &a))
+                    .flat_map_iter(|c| match crate::cpu_moe::neon_gemv_q4k_8(c, nb, &a) {
+                        Some(v) => v,
+                        None => gemv_q4k_8(c, nb, &a),
+                    })
                     .collect()
             }
             GgmlType::Q5K => {
                 let a = quantize_q8_k(x);
                 let nb = m.cols / 256;
                 rep.par_chunks(nb * 1408)
-                    .flat_map_iter(|c| gemv_q5k_8(c, nb, &a))
+                    .flat_map_iter(|c| match crate::cpu_moe::neon_gemv_q5k_8(c, nb, &a) {
+                        Some(v) => v,
+                        None => gemv_q5k_8(c, nb, &a),
+                    })
                     .collect()
             }
             GgmlType::Q6K => {
                 let a = quantize_q8_k(x);
                 let nb = m.cols / 256;
                 rep.par_chunks(nb * 1680)
-                    .flat_map_iter(|c| gemv_q6k_8(c, nb, &a))
+                    .flat_map_iter(|c| match crate::cpu_moe::neon_gemv_q6k_8(c, nb, &a) {
+                        Some(v) => v,
+                        None => gemv_q6k_8(c, nb, &a),
+                    })
                     .collect()
             }
             GgmlType::Q8_0 => {
                 let a = quantize_q8_0(x);
                 let nb = m.cols / 32;
                 rep.par_chunks(nb * 136)
-                    .flat_map_iter(|c| gemv_q8_0_4(c, nb, &a))
+                    .flat_map_iter(|c| match crate::cpu_moe::neon_gemv_q8_0_4(c, nb, &a) {
+                        Some(v) => v,
+                        None => gemv_q8_0_4(c, nb, &a),
+                    })
                     .collect()
             }
             _ => unreachable!(),
@@ -1288,16 +1357,16 @@ fn mat_tensor<'a>(g: &'a Gguf, name: &str) -> Result<Mat<'a>> {
     } else {
         match t.ty {
             GgmlType::Q4K if rows % 8 == 0 && cols % 256 == 0 => {
-                Some(repack_q4k_8(data, rows, cols / 256))
+                Some(repack_q4k_par(data, rows, cols / 256))
             }
             GgmlType::Q5K if rows % 8 == 0 && cols % 256 == 0 => {
-                Some(repack_q5k_8(data, rows, cols / 256))
+                Some(repack_q5k_par(data, rows, cols / 256))
             }
             GgmlType::Q6K if rows % 8 == 0 && cols % 256 == 0 => {
-                Some(repack_q6k_8(data, rows, cols / 256))
+                Some(repack_q6k_par(data, rows, cols / 256))
             }
             GgmlType::Q8_0 if rows % 4 == 0 && cols % 32 == 0 => {
-                Some(repack_q8_0_4(data, rows, cols / 32))
+                Some(repack_q8_0_par(data, rows, cols / 32))
             }
             _ => None,
         }
@@ -1607,29 +1676,31 @@ impl<'a> Model<'a> {
         let sscale = 1.0f32 / (hd as f32).sqrt();
         let mut attn = vec![0.0f32; vdim];
         let state = &mut st.ssm[li];
-        let mut delta = vec![0.0f32; hd];
-        for h in 0..nv {
-            let m = &mut state[h * hd * hd..(h + 1) * hd * hd];
-            let d = decay[h];
-            for e in m.iter_mut() {
-                *e *= d;
+        phase::time(7, || {
+            let mut delta = vec![0.0f32; hd];
+            for h in 0..nv {
+                let m = &mut state[h * hd * hd..(h + 1) * hd * hd];
+                let d = decay[h];
+                for e in m.iter_mut() {
+                    *e *= d;
+                }
+                // GDN broadcasts the key heads over the value heads (H_v % H_k == 0).
+                let kh = h % nk;
+                let kb = &k[kh * hd..(kh + 1) * hd];
+                let vb = &v_part[h * hd..(h + 1) * hd];
+                for j in 0..hd {
+                    let row = &mut m[j * hd..(j + 1) * hd];
+                    let sum = dot_f32_exact(row, kb);
+                    delta[j] = (vb[j] - sum) * bsig[h];
+                    mad_f32_exact(row, kb, delta[j]);
+                }
+                let qb = &q[kh * hd..(kh + 1) * hd];
+                for j in 0..hd {
+                    let row = &m[j * hd..(j + 1) * hd];
+                    attn[h * hd + j] = dot_f32_exact(row, qb) * sscale;
+                }
             }
-            // GDN broadcasts the key heads over the value heads (H_v % H_k == 0).
-            let kh = h % nk;
-            let kb = &k[kh * hd..(kh + 1) * hd];
-            let vb = &v_part[h * hd..(h + 1) * hd];
-            for j in 0..hd {
-                let row = &mut m[j * hd..(j + 1) * hd];
-                let sum = dot_f32_exact(row, kb);
-                delta[j] = (vb[j] - sum) * bsig[h];
-                mad_f32_exact(row, kb, delta[j]);
-            }
-            let qb = &q[kh * hd..(kh + 1) * hd];
-            for j in 0..hd {
-                let row = &m[j * hd..(j + 1) * hd];
-                attn[h * hd + j] = dot_f32_exact(row, qb) * sscale;
-            }
-        }
+        });
         dump(&format!("attn_output-{li}"), &attn);
 
         // Gated RMS norm over each value head, then the output projection.
@@ -1650,20 +1721,20 @@ impl<'a> Model<'a> {
 
     pub fn forward(&self, st: &mut State, token: u32) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
-        let mut cur = self.dequant_q6k_row(token as usize);
+        let mut cur = phase::time(0, || self.dequant_q6k_row(token as usize));
         dump("model.input_embed", &cur);
         for (il, layer) in self.layers.iter().enumerate() {
             let inp_sa = cur;
-            let xn = rms_norm_w(&inp_sa, layer.attn_norm, cfg.eps);
+            let xn = phase::time(4, || rms_norm_w(&inp_sa, layer.attn_norm, cfg.eps));
             dump(&format!("attn_norm-{il}"), &xn);
             let attn = match &layer.attn {
-                AttnKind::Full(w) => self.full_attn(st, il, w, &xn)?,
-                AttnKind::Linear(w) => self.linear_attn(st, il, w, &xn)?,
+                AttnKind::Full(w) => phase::time(3, || self.full_attn(st, il, w, &xn))?,
+                AttnKind::Linear(w) => phase::time(2, || self.linear_attn(st, il, w, &xn))?,
             };
             cur = attn.iter().zip(&inp_sa).map(|(a, b)| a + b).collect();
             dump(&format!("attn_residual-{il}"), &cur);
             let ffn_res = cur.clone();
-            let xn2 = rms_norm_w(&cur, layer.post_norm, cfg.eps);
+            let xn2 = phase::time(4, || rms_norm_w(&cur, layer.post_norm, cfg.eps));
             dump(&format!("attn_post_norm-{il}"), &xn2);
             let g = matvec(&layer.ffn_gate, &xn2);
             let u = matvec(&layer.ffn_up, &xn2);
@@ -1679,15 +1750,20 @@ impl<'a> Model<'a> {
             dump(&format!("post_ffn-{il}"), &cur);
             dump(&format!("l_out-{il}"), &cur);
         }
-        let h = rms_norm_w(&cur, self.output_norm, cfg.eps);
+        let h = phase::time(4, || rms_norm_w(&cur, self.output_norm, cfg.eps));
         dump("result_norm", &h);
         let head = self.output.as_ref().unwrap_or(&self.tok_embd);
-        let logits = matvec(head, &h);
+        let logits = phase::time(6, || matvec(head, &h));
         dump("result_output", &logits);
         st.pos += 1;
         dump_end_step();
         Ok(logits)
     }
+}
+
+/// Print the per-phase timing totals when `QWEN35_PHASE_TIME=1`.
+pub fn phase_report() {
+    phase::report();
 }
 
 /// Write logits rows in the Olala format: int32 rows, int32 vocab, f32 data.
@@ -1745,6 +1821,179 @@ mod tests {
     fn read_f32(path: &str) -> Vec<f32> {
         let b = std::fs::read(path).unwrap();
         bytemuck::cast_slice(&b).to_vec()
+    }
+
+    /// Deterministic xorshift fixture generator.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn f32(&mut self) -> f32 {
+            ((self.next() >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+        }
+    }
+
+    fn assert_same_bits(got: &[f32], want: &[f32], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        for (i, (a, b)) in got.iter().zip(want).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{what}: element {i}: {a} vs {b}");
+        }
+    }
+
+    /// The NEON kernels must reproduce the scalar reference bit for bit, on random
+    /// data and on the edge patterns (zeros, saturated codes, extreme scales).
+    #[test]
+    fn neon_matches_scalar_bit_exactly() {
+        if crate::cpu_moe::neon_dot_f32(&[1.0], &[1.0]).is_none() {
+            eprintln!("skipping: host has no Neon backend");
+            return;
+        }
+        let mut rng = Rng(0x243f_6a88_85a3_08d3);
+        // f32 dot / mad
+        for n in [16usize, 64, 128, 256, 130] {
+            for trial in 0..4 {
+                let mut x: Vec<f32> = (0..n).map(|_| rng.f32()).collect();
+                let mut y: Vec<f32> = (0..n).map(|_| rng.f32()).collect();
+                if trial == 0 {
+                    x.fill(0.0);
+                    y.fill(0.0);
+                } else if trial == 1 {
+                    for (v, k) in x.iter_mut().zip(0..) {
+                        *v = match k % 5 {
+                            0 => -0.0,
+                            1 => 1e-40,
+                            2 => -1e-40,
+                            3 => f32::MIN_POSITIVE,
+                            _ => f32::MAX,
+                        };
+                    }
+                    for (v, k) in y.iter_mut().zip(0..) {
+                        *v = match k % 4 {
+                            0 => 127.0,
+                            1 => -127.0,
+                            2 => 0.5,
+                            _ => -0.5,
+                        };
+                    }
+                }
+                if let Some(v) = crate::cpu_moe::neon_dot_f32(&x, &y) {
+                    assert_eq!(
+                        v.to_bits(),
+                        dot_f32_scalar(&x, &y).to_bits(),
+                        "dot_f32 n={n} trial={trial}"
+                    );
+                }
+                let mut a = y.clone();
+                let mut b = y.clone();
+                if crate::cpu_moe::neon_mad_f32(&mut a, &x, 0.37).is_some() {
+                    mad_f32_scalar(&mut b, &x, 0.37);
+                    assert_same_bits(&a, &b, "mad_f32");
+                }
+            }
+        }
+
+        // Repacked GEMV kernels, on random blocks and on saturated/edge blocks.
+        let mut gemv_checks = 0usize;
+        for trial in 0..6 {
+            let (q4, q5, q6, q8w) = sample_repack_sources(&mut rng, trial);
+            let x: Vec<f32> = (0..1024)
+                .map(|k| match (trial, k % 7) {
+                    (0, _) => 0.0,
+                    (1, 0) => -0.0,
+                    (1, 1) => 1e-42,
+                    (1, 2) => -1e-42,
+                    (1, 3) => 1.0,
+                    (1, 4) => -1.0,
+                    _ => rng.f32(),
+                })
+                .collect();
+            let a_k = quantize_q8_k(&x);
+            let a_0 = quantize_q8_0(&x);
+            if let Some(v) = crate::cpu_moe::neon_gemv_q4k_8(&q4, 4, &a_k) {
+                assert_same_bits(&v, &gemv_q4k_8(&q4, 4, &a_k), "gemv_q4k_8");
+                gemv_checks += 1;
+            }
+            if let Some(v) = crate::cpu_moe::neon_gemv_q5k_8(&q5, 4, &a_k) {
+                assert_same_bits(&v, &gemv_q5k_8(&q5, 4, &a_k), "gemv_q5k_8");
+                gemv_checks += 1;
+            }
+            if let Some(v) = crate::cpu_moe::neon_gemv_q6k_8(&q6, 4, &a_k) {
+                assert_same_bits(&v, &gemv_q6k_8(&q6, 4, &a_k), "gemv_q6k_8");
+                gemv_checks += 1;
+            }
+            if let Some(v) = crate::cpu_moe::neon_gemv_q8_0_4(&q8w, 32, &a_0) {
+                assert_same_bits(&v, &gemv_q8_0_4(&q8w, 32, &a_0), "gemv_q8_0_4");
+                gemv_checks += 1;
+            }
+        }
+        eprintln!("neon gemv bit-equality checks: {gemv_checks}");
+    }
+
+    /// Raw source blocks (8 or 4 rows) for the repack kernels: random in most
+    /// trials, all-zero / all-0xFF / extreme-scale in the edge trials.
+    fn sample_repack_sources(rng: &mut Rng, trial: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut q4 = vec![0u8; 8 * 4 * 144];
+        let mut q5 = vec![0u8; 8 * 4 * 176];
+        let mut q6 = vec![0u8; 8 * 4 * 210];
+        let mut q8w = vec![0u8; 4 * 32 * 34];
+        for r in 0..8 {
+            for b in 0..4 {
+                let o4 = (r * 4 + b) * 144;
+                let o5 = (r * 4 + b) * 176;
+                let o6 = (r * 4 + b) * 210;
+                let d = match trial {
+                    2 => 0.0,
+                    3 => 65504.0,
+                    4 => 1e-5,
+                    _ => 0.001 + (rng.next() & 0xFF) as f32 / 4096.0,
+                };
+                for blk in [&mut q4[o4..o4 + 144], &mut q5[o5..o5 + 176]] {
+                    blk[0..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+                    blk[2..4].copy_from_slice(&f16::from_f32(d * 0.5).to_le_bytes());
+                    for byte in blk[4..].iter_mut() {
+                        *byte = match trial {
+                            2 => 0,
+                            3 => 0xFF,
+                            _ => rng.next() as u8,
+                        };
+                    }
+                }
+                q6[o6..o6 + 2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+                for byte in q6[o6 + 2..o6 + 210].iter_mut() {
+                    *byte = match trial {
+                        2 => 0,
+                        3 => 0xFF,
+                        _ => rng.next() as u8,
+                    };
+                }
+            }
+        }
+        for r in 0..4 {
+            for b in 0..32 {
+                let o = (r * 32 + b) * 34;
+                q8w[o..o + 2].copy_from_slice(
+                    &f16::from_f32(0.01 + (rng.next() & 0xFF) as f32 / 8192.0).to_le_bytes(),
+                );
+                for byte in q8w[o + 2..o + 34].iter_mut() {
+                    *byte = match trial {
+                        2 => 0,
+                        3 => 0xFF,
+                        _ => rng.next() as u8,
+                    };
+                }
+            }
+        }
+        (
+            repack_q4k_8(&q4, 8, 4),
+            repack_q5k_8(&q5, 8, 4),
+            repack_q6k_8(&q6, 8, 4),
+            repack_q8_0_4(&q8w, 4, 32),
+        )
     }
 
     #[test]
