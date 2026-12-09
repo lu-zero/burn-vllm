@@ -251,6 +251,7 @@ fn run_qwen35_cpu(args: &Cli, gguf: &model_loader::Gguf) -> Result<()> {
             eprintln!("wrote {} rows of logits to {path}", rows.len());
         }
     }
+    qwen35::phase_report();
     Ok(())
 }
 
