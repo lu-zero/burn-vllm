@@ -177,12 +177,33 @@ fn run_qwen35_cpu(args: &Cli, gguf: &model_loader::Gguf) -> Result<()> {
         cfg.n_heads,
         cfg.vocab
     );
-    let mut st = qwen35::State::new(cfg);
     let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
         .iter()
         .filter_map(|s| tok.token_id(s))
         .chain([tok.eos])
         .collect();
+    if let Some(addr) = args.serve {
+        // Dense qwen35 serves from the same CPU forward the CLI uses.
+        let params = generate::Params {
+            max_new: args.n,
+            chunk: args.chunk,
+            sampling: args.sampling(),
+            spec_k: 0,
+            stop,
+        };
+        return server::serve_cpu(
+            model,
+            tok,
+            server::Options {
+                addr,
+                model_name: "burn-vllm-qwen35".into(),
+                think: !args.no_think,
+                ctx: args.ctx,
+                base: params,
+            },
+        );
+    }
+    let mut st = qwen35::State::new(cfg);
     let mut sampler = sampler::Sampler::new(args.sampling());
     let dump = std::env::var("QWEN35_LOGITS").ok();
     for (pi, raw_prompt) in args.prompts.iter().enumerate() {

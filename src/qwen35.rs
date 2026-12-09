@@ -2092,6 +2092,22 @@ impl<'a> Model<'a> {
     }
 }
 
+impl crate::server::CpuRunner for Model<'_> {
+    type State = State;
+
+    fn new_state(&self) -> State {
+        State::new(&self.cfg)
+    }
+
+    fn prefill(&self, st: &mut State, chunk: &[u32]) -> Result<Vec<f32>> {
+        self.forward_batch(st, chunk)
+    }
+
+    fn decode(&self, st: &mut State, token: u32) -> Result<Vec<f32>> {
+        self.forward(st, token)
+    }
+}
+
 /// Print the per-phase timing totals when `QWEN35_PHASE_TIME=1`.
 pub fn phase_report() {
     phase::report();
