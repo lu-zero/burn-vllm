@@ -165,7 +165,7 @@ fn enable_kernel_cache() {
 /// Dense Qwen3.5 on the direct CPU path: prefill the prompt token by token, then
 /// sample/generate. With `QWEN35_LOGITS=<file>` every forward's logits are written in
 /// the Olala format (int32 rows, int32 vocab, f32 data) for oracle comparison.
-fn run_qwen35_cpu(args: &Cli, gguf: &model_loader::Gguf) -> Result<()> {
+fn run_qwen35_cpu(args: &Cli, gguf: &lm_loader::Gguf) -> Result<()> {
     let tok = tokenizer::Tokenizer::from_gguf(gguf)?;
     let model = qwen35::Model::new(gguf)?;
     let cfg = &model.cfg;
@@ -396,6 +396,8 @@ fn main() -> Result<()> {
             generated as f64 / secs.max(1e-6)
         );
         return Ok(());
+    }
+
     // Dense Qwen3.5 also runs entirely on the CPU path: the direct-CPU forward reads the
     // mmap'd GGUF and needs no CubeCL device (which fails on GPU-less hosts).
     if gguf.architecture()? == "qwen35" {

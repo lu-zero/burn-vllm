@@ -13,7 +13,7 @@
 use crate::cpu_moe::{Q8_0A, Q8K, quantize_q8_0, quantize_q8_k};
 use anyhow::{Result, ensure};
 use half::f16;
-use model_loader::{GgmlType, Gguf, Qwen35Config, TensorInfo};
+use lm_loader::{GgmlType, Gguf, Qwen35Config, TensorInfo};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -1556,7 +1556,7 @@ fn mat_tensor<'a>(g: &'a Gguf, name: &str) -> Result<Mat<'a>> {
 
 impl<'a> Model<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
-        let cfg = model_loader::validate_qwen35(g)?;
+        let cfg = lm_loader::validate_qwen35(g)?;
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for il in 0..cfg.n_layers {
             let b = |s: &str| format!("blk.{il}.{s}");
