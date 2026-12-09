@@ -20,7 +20,7 @@ burn-backend = { version = "0.23.0-pre.3", default-features = false }
 burn-std = { version = "0.23.0-pre.3", default-features = false }
 futures-lite = "2.7.0"
 half = "2.7.1"
-bytemuck = "1"
+bytemuck = "1.25.2"
 anyhow = "1.0.105"
 fancy-regex = "0.21"
 rayon = "1"
