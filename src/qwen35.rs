@@ -1790,15 +1790,33 @@ impl<'a> Model<'a> {
         let mut ic = 0usize;
         while ic <= pos {
             let kv_tile = (pos + 1 - ic).min(64);
-            // KQ = Q·K over the tile, sequential FMA per (query, key).
+            // KQ = Q·K over the tile, sequential FMA per (query, key); four keys
+            // are independent chains, so they interleave without changing any
+            // chain's order.
             let mut kq = [f32::NEG_INFINITY; 64];
-            for (tk, k) in kq.iter_mut().enumerate().take(kv_tile) {
+            let mut tk = 0;
+            while tk + 4 <= kv_tile {
+                let off = ((ic + tk) * nkv + kv_head) * hd;
+                let mut acc = [0.0f32; 4];
+                for dk in 0..hd {
+                    let qv = qh[dk];
+                    for (l, a) in acc.iter_mut().enumerate() {
+                        *a = kc[off + l * nkv * hd + dk].mul_add(qv, *a);
+                    }
+                }
+                for l in 0..4 {
+                    kq[tk + l] = acc[l] * scale;
+                }
+                tk += 4;
+            }
+            while tk < kv_tile {
                 let off = ((ic + tk) * nkv + kv_head) * hd;
                 let mut acc = 0.0f32;
                 for dk in 0..hd {
                     acc = kc[off + dk].mul_add(qh[dk], acc);
                 }
-                *k = acc * scale;
+                kq[tk] = acc * scale;
+                tk += 1;
             }
             let tile_max = kq.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
             if tile_max == f32::NEG_INFINITY {
@@ -1825,14 +1843,28 @@ impl<'a> Model<'a> {
                 sum += hsum_f32x4(vals) as f64;
             }
             s_sum = ((s_sum as f64) + sum) as f32;
-            // V accumulation: per output lane, sequential FMA over the tile.
-            for (dv, o) in vkq.iter_mut().enumerate() {
-                let mut acc = *o;
+            // V accumulation: per output lane, sequential FMA over the tile;
+            // four lanes interleave (each lane's order is unchanged).
+            let mut dv = 0;
+            while dv + 4 <= hd {
+                let mut acc = [vkq[dv], vkq[dv + 1], vkq[dv + 2], vkq[dv + 3]];
+                for (tk, &ev) in e.iter().enumerate().take(kv_tile) {
+                    let off = ((ic + tk) * nkv + kv_head) * hd + dv;
+                    for (l, a) in acc.iter_mut().enumerate() {
+                        *a = vc[off + l].mul_add(ev, *a);
+                    }
+                }
+                vkq[dv..dv + 4].copy_from_slice(&acc);
+                dv += 4;
+            }
+            while dv < hd {
+                let mut acc = vkq[dv];
                 for (tk, &ev) in e.iter().enumerate().take(kv_tile) {
                     let off = ((ic + tk) * nkv + kv_head) * hd;
                     acc = vc[off + dv].mul_add(ev, acc);
                 }
-                *o = acc;
+                vkq[dv] = acc;
+                dv += 1;
             }
             ic += 64;
         }
