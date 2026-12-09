@@ -188,6 +188,155 @@ pub fn scale_f32_exact(y: &mut [f32], v: f32) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// INT8 KV cache (TileKV-style engine-native KV, enabled by QWEN35_KV_INT8=1)
+// ---------------------------------------------------------------------------
+
+/// Whether the full-attention KV cache stores INT8 values instead of the
+/// F16-widened f32 values of the exact path.
+pub fn kv_int8_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("QWEN35_KV_INT8") {
+        Ok(v) => !v.is_empty() && v != "0",
+        Err(_) => false,
+    })
+}
+
+/// Whether the F16 attention path shares each cached K/V read among the query
+/// heads of a GQA group (TileKV's shared-read idea). Exactness-preserving;
+/// `QWEN35_SHARED_READ=0` turns it off for A/B comparison.
+pub fn shared_read() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("QWEN35_SHARED_READ") {
+        Ok(v) => v.is_empty() || v != "0",
+        Err(_) => true,
+    })
+}
+
+/// Symmetric per-row INT8 quantization: returns `(scale, values)` with
+/// `scale = max|x| / 127`. An all-zero row gets scale 1 and zero codes.
+#[inline]
+fn quantize_i8(x: &[f32]) -> (f32, Vec<i8>) {
+    let mut amax = 0.0f32;
+    for &v in x {
+        amax = amax.max(v.abs());
+    }
+    if !(amax > 0.0) {
+        return (1.0, vec![0; x.len()]);
+    }
+    let scale = amax / 127.0;
+    let inv = 1.0 / scale;
+    (
+        scale,
+        x.iter()
+            .map(|&v| (v * inv).round().clamp(-127.0, 127.0) as i8)
+            .collect(),
+    )
+}
+
+/// Scalar INT8 dot product (the fallback for [`dot_i8`]).
+fn dot_i8_scalar(a: &[i8], b: &[i8]) -> i32 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| x as i32 * y as i32)
+        .sum()
+}
+
+/// INT8 dot product: NEON `SDOT` on aarch64 with DotProd, scalar elsewhere.
+#[inline]
+fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if i8kern::dotprod() {
+            return unsafe { i8kern::dot(a, b) };
+        }
+    }
+    dot_i8_scalar(a, b)
+}
+
+/// Scalar reference for [`vmac4`]: `acc[d] += wscale * sum_m wq[m] * vblock[d*4+m]`.
+fn vmac4_scalar(acc: &mut [f32], vblock: &[i8], wq: [i8; 4], wscale: f32) {
+    for (d, a) in acc.iter_mut().enumerate() {
+        let mut s = 0i32;
+        for m in 0..4 {
+            s += wq[m] as i32 * vblock[d * 4 + m] as i32;
+        }
+        *a += wscale * s as f32;
+    }
+}
+
+/// Weighted value accumulation over four packed tokens: the four INT8 weights
+/// are dotted against `vblock` (4 dims x 4 tokens per 16-byte chunk) and the
+/// group scale is applied to the integer sums outside the multiply.
+#[inline]
+fn vmac4(acc: &mut [f32], vblock: &[i8], wq: [i8; 4], wscale: f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if i8kern::dotprod() {
+            return unsafe { i8kern::vmac4(acc, vblock, wq, wscale) };
+        }
+    }
+    vmac4_scalar(acc, vblock, wq, wscale);
+}
+
+/// NEON INT8 kernels. `SDOT` is the aarch64 matrix op for INT8 (the analogue of
+/// AMX's `TDPBSSD`/`TDPBUSD` in the TileKV paper).
+#[cfg(target_arch = "aarch64")]
+mod i8kern {
+    use std::arch::aarch64::*;
+
+    pub fn dotprod() -> bool {
+        std::arch::is_aarch64_feature_detected!("dotprod")
+    }
+
+    #[target_feature(enable = "dotprod")]
+    pub unsafe fn dot(a: &[i8], b: &[i8]) -> i32 {
+        let n = a.len().min(b.len());
+        let mut acc = vdupq_n_s32(0);
+        let mut i = 0;
+        while i + 16 <= n {
+            let va = unsafe { vld1q_s8(a.as_ptr().add(i)) };
+            let vb = unsafe { vld1q_s8(b.as_ptr().add(i)) };
+            acc = unsafe { vdotq_s32(acc, va, vb) };
+            i += 16;
+        }
+        let mut r = unsafe { vaddvq_s32(acc) };
+        while i < n {
+            r += a[i] as i32 * b[i] as i32;
+            i += 1;
+        }
+        r
+    }
+
+    #[target_feature(enable = "dotprod")]
+    pub unsafe fn vmac4(acc: &mut [f32], vblock: &[i8], wq: [i8; 4], wscale: f32) {
+        let a = [wq[0], wq[1], wq[2], wq[3], wq[0], wq[1], wq[2], wq[3],
+                 wq[0], wq[1], wq[2], wq[3], wq[0], wq[1], wq[2], wq[3]];
+        let va = unsafe { vld1q_s8(a.as_ptr()) };
+        let zero = vdupq_n_s32(0);
+        let hd = acc.len().min(vblock.len() / 4);
+        let mut d = 0;
+        while d + 4 <= hd {
+            let vb = unsafe { vld1q_s8(vblock.as_ptr().add(d * 4)) };
+            let ai = unsafe { vdotq_s32(zero, va, vb) };
+            let af = unsafe { vcvtq_f32_s32(ai) };
+            let old = unsafe { vld1q_f32(acc.as_ptr().add(d)) };
+            // Multiply then add (two roundings) to match the scalar reference.
+            let new = unsafe { vaddq_f32(old, vmulq_n_f32(af, wscale)) };
+            unsafe { vst1q_f32(acc.as_mut_ptr().add(d), new) };
+            d += 4;
+        }
+        while d < hd {
+            let mut s = 0i32;
+            for m in 0..4 {
+                s += wq[m] as i32 * vblock[d * 4 + m] as i32;
+            }
+            acc[d] = (s as f32).mul_add(wscale, acc[d]);
+            d += 1;
+        }
+    }
+}
+
 /// ggml `ggml_vec_dot_f16_f32`: chunks of 64 f16 weights widened to f32 and dotted
 /// with the f32 activation, the chunk results accumulated in a double.
 
@@ -1709,50 +1858,64 @@ impl<'a> Model<'a> {
         dump(&format!("Qcur-{li}"), &q);
         dump(&format!("Kcur-{li}"), &k);
 
-        // Append K/V as F16 (the cache type), keeping the widened values.
-        let kc = &mut st.kv_k[li];
-        let vc = &mut st.kv_v[li];
-        for h in 0..nkv {
-            for i in 0..hd {
-                kc.push(f16::from_f32(k[h * hd + i]).to_f32());
-                vc.push(f16::from_f32(v[h * hd + i]).to_f32());
-            }
-        }
+        // Append K/V to the cache: F16-widened f32 by default, INT8 with
+        // per-token/per-head scales when QWEN35_KV_INT8 is set.
+        st.kv[li].append(&k, &v, nkv, hd);
 
         let scale = 1.0f32 / (hd as f32).sqrt();
         let n_kv = pos + 1;
+        let cache = &st.kv[li];
         let mut out = vec![0.0f32; qd];
-        for h in 0..nh {
-            let kv_head = h * nkv / nh;
-            let qh = &q[h * hd..(h + 1) * hd];
-            let mut vkq = vec![0.0f32; hd];
-            let mut m = f32::NEG_INFINITY;
-            let mut s_sum = 0.0f32;
-            if attn_tiled() {
-                out[h * hd..(h + 1) * hd]
-                    .copy_from_slice(&self.attn_row_tiled(kc, vc, qh, kv_head, pos, nkv, hd));
-                continue;
-            }
-            for ic in 0..n_kv {
-                let off = (ic * nkv + kv_head) * hd;
-                let mut s = dot_kv_f32_exact(&kc[off..off + hd], qh);
-                s *= scale;
-                let mold = m;
-                let mut ms = 1.0f32;
-                let mut vs = 1.0f32;
-                if s > m {
-                    m = s;
-                    ms = (mold - m).exp();
-                    scale_f32_exact(&mut vkq, ms);
-                } else {
-                    vs = (s - m).exp();
+        if cache.is_int8() {
+            let group = nh / nkv;
+            for kvh in 0..nkv {
+                let qg: Vec<&[f32]> = (0..group)
+                    .map(|g| &q[(kvh * group + g) * hd..(kvh * group + g + 1) * hd])
+                    .collect();
+                let res = Self::attn_group_int8(cache, &qg, kvh, nkv, hd, scale);
+                for g in 0..group {
+                    out[(kvh * group + g) * hd..(kvh * group + g + 1) * hd]
+                        .copy_from_slice(&res[g * hd..(g + 1) * hd]);
                 }
-                mad_f32_exact(&mut vkq, &vc[off..off + hd], vs);
-                s_sum = ms.mul_add(s_sum, vs);
             }
-            let s_inv = if s_sum == 0.0 { 0.0 } else { 1.0 / s_sum };
-            scale_f32_exact(&mut vkq, s_inv);
-            out[h * hd..(h + 1) * hd].copy_from_slice(&vkq);
+        } else {
+            let (kc, vc) = cache.f16_slices();
+            if shared_read() && !attn_tiled() {
+                out = self.attn_heads_shared(kc, vc, &q, nkv, nh, hd, n_kv);
+            } else {
+                for h in 0..nh {
+                    let kv_head = h * nkv / nh;
+                    let qh = &q[h * hd..(h + 1) * hd];
+                    let mut vkq = vec![0.0f32; hd];
+                    let mut m = f32::NEG_INFINITY;
+                    let mut s_sum = 0.0f32;
+                    if attn_tiled() {
+                        out[h * hd..(h + 1) * hd]
+                            .copy_from_slice(&self.attn_row_tiled(kc, vc, qh, kv_head, pos, nkv, hd));
+                        continue;
+                    }
+                    for ic in 0..n_kv {
+                        let off = (ic * nkv + kv_head) * hd;
+                        let mut s = dot_kv_f32_exact(&kc[off..off + hd], qh);
+                        s *= scale;
+                        let mold = m;
+                        let mut ms = 1.0f32;
+                        let mut vs = 1.0f32;
+                        if s > m {
+                            m = s;
+                            ms = (mold - m).exp();
+                            scale_f32_exact(&mut vkq, ms);
+                        } else {
+                            vs = (s - m).exp();
+                        }
+                        mad_f32_exact(&mut vkq, &vc[off..off + hd], vs);
+                        s_sum = ms.mul_add(s_sum, vs);
+                    }
+                    let s_inv = if s_sum == 0.0 { 0.0 } else { 1.0 / s_sum };
+                    scale_f32_exact(&mut vkq, s_inv);
+                    out[h * hd..(h + 1) * hd].copy_from_slice(&vkq);
+                }
+            }
         }
         // The attention output is gated by sigmoid(gate) before the output projection.
         dump(&format!("attn_pregate-{li}"), &out);
@@ -1765,6 +1928,164 @@ impl<'a> Model<'a> {
         let res = matvec(&w.out, &out);
         dump(&format!("attn_output-{li}"), &res);
         Ok(res)
+    }
+
+    /// Decode/short-batch F16 attention with the query heads of each GQA group
+    /// sharing every K/V read: the token loop is outside the head loop, so a
+    /// cached K/V block is loaded once per group instead of once per head.
+    /// Each head keeps its own running max, sum and output, and its sequence of
+    /// arithmetic is unchanged, so the result is bit-identical to the per-head
+    /// loop (TileKV's shared-read idea, exactness-preserving).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_heads_shared(
+        &self,
+        kc: &[f32],
+        vc: &[f32],
+        q: &[f32],
+        nkv: usize,
+        nh: usize,
+        hd: usize,
+        n_kv: usize,
+    ) -> Vec<f32> {
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let group = nh / nkv;
+        let mut out = vec![0.0f32; nh * hd];
+        for kvh in 0..nkv {
+            let mut m = vec![f32::NEG_INFINITY; group];
+            let mut s_sum = vec![0.0f32; group];
+            let mut acc = vec![vec![0.0f32; hd]; group];
+            for ic in 0..n_kv {
+                let off = (ic * nkv + kvh) * hd;
+                let kb = &kc[off..off + hd];
+                let vb = &vc[off..off + hd];
+                for gi in 0..group {
+                    let h = kvh * group + gi;
+                    let qh = &q[h * hd..(h + 1) * hd];
+                    let mut s = dot_kv_f32_exact(kb, qh);
+                    s *= scale;
+                    let mold = m[gi];
+                    let mut ms = 1.0f32;
+                    let mut vs = 1.0f32;
+                    if s > mold {
+                        m[gi] = s;
+                        ms = (mold - s).exp();
+                        scale_f32_exact(&mut acc[gi], ms);
+                    } else {
+                        vs = (s - mold).exp();
+                    }
+                    mad_f32_exact(&mut acc[gi], vb, vs);
+                    s_sum[gi] = ms.mul_add(s_sum[gi], vs);
+                }
+            }
+            for gi in 0..group {
+                let h = kvh * group + gi;
+                let s_inv = if s_sum[gi] == 0.0 {
+                    0.0
+                } else {
+                    1.0 / s_sum[gi]
+                };
+                scale_f32_exact(&mut acc[gi], s_inv);
+                out[h * hd..(h + 1) * hd].copy_from_slice(&acc[gi]);
+            }
+        }
+        out
+    }
+
+    /// One GQA group over an INT8 KV cache: INT8 Q·K scores with the query and
+    /// key scales applied outside the integer dot, online softmax, and a
+    /// scale-weighted INT8 value accumulation in groups of four tokens
+    /// (TileKV's engine-native KV products). The token loop is outside the head
+    /// loop, so each cached K/V block read serves the whole group; every head
+    /// keeps its own state and its arithmetic order, so results match the
+    /// per-head version exactly.
+    fn attn_group_int8(
+        cache: &KvCache,
+        q: &[&[f32]],
+        kv_head: usize,
+        nkv: usize,
+        hd: usize,
+        attn_scale: f32,
+    ) -> Vec<f32> {
+        let KvCache::Int8 { k, ks, v, vs, len } = cache else {
+            return Vec::new();
+        };
+        let group = q.len();
+        let mut out = vec![0.0f32; group * hd];
+        let mut m = vec![f32::NEG_INFINITY; group];
+        let mut s_sum = vec![0.0f32; group];
+        let mut acc = vec![vec![0.0f32; hd]; group];
+        let mut qscale = vec![0.0f32; group];
+        let mut qi = Vec::with_capacity(group);
+        for (gi, qh) in q.iter().enumerate() {
+            let (sc, qq) = quantize_i8(qh);
+            qscale[gi] = sc;
+            qi.push(qq);
+        }
+        let mut t = 0usize;
+        while t < *len {
+            let g = t / 4;
+            for gi in 0..group {
+                // Scores of the (up to) four tokens of this group.
+                let mut s = [f32::NEG_INFINITY; 4];
+                for (mm, sv) in s.iter_mut().enumerate() {
+                    let tt = t + mm;
+                    if tt < *len {
+                        let off = (tt * nkv + kv_head) * hd;
+                        let dot = dot_i8(&qi[gi], &k[off..off + hd]);
+                        *sv = dot as f32 * qscale[gi] * ks[tt * nkv + kv_head] * attn_scale;
+                    }
+                }
+                let tile_max = s.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+                let mold = m[gi];
+                let mnew = mold.max(tile_max);
+                if mnew > mold {
+                    let ms = (mold - mnew).exp();
+                    scale_f32_exact(&mut acc[gi], ms);
+                    s_sum[gi] *= ms;
+                }
+                m[gi] = mnew;
+                // Softmax weights, each multiplied by its value scale before the sum.
+                let mut w = [0.0f32; 4];
+                for mm in 0..4 {
+                    let tt = t + mm;
+                    if tt < *len {
+                        let e = (s[mm] - m[gi]).exp();
+                        s_sum[gi] += e;
+                        w[mm] = e * vs[tt * nkv + kv_head];
+                    }
+                }
+                // Round the four weights to INT8 with one scale per group.
+                let wmax = w.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+                let (wscale, wq) = if wmax > 0.0 {
+                    let sc = wmax / 127.0;
+                    let inv = 1.0 / sc;
+                    (
+                        sc,
+                        [
+                            (w[0] * inv).round().clamp(-127.0, 127.0) as i8,
+                            (w[1] * inv).round().clamp(-127.0, 127.0) as i8,
+                            (w[2] * inv).round().clamp(-127.0, 127.0) as i8,
+                            (w[3] * inv).round().clamp(-127.0, 127.0) as i8,
+                        ],
+                    )
+                } else {
+                    (1.0, [0i8; 4])
+                };
+                let base = (g * nkv + kv_head) * hd * 4;
+                vmac4(&mut acc[gi], &v[base..base + hd * 4], wq, wscale);
+            }
+            t += 4;
+        }
+        for gi in 0..group {
+            let s_inv = if s_sum[gi] == 0.0 {
+                0.0
+            } else {
+                1.0 / s_sum[gi]
+            };
+            scale_f32_exact(&mut acc[gi], s_inv);
+            out[gi * hd..(gi + 1) * hd].copy_from_slice(&acc[gi]);
+        }
+        out
     }
 
     /// One query row of llama.cpp's tiled flash attention
@@ -2129,11 +2450,101 @@ pub fn write_olala(path: &str, rows: &[Vec<f32>]) -> Result<()> {
     Ok(())
 }
 
-/// Persistent per-sequence state: F16-widened KV cache, GDN convolution windows
-/// and GDN recurrences, one slot per layer.
+/// KV cache of one full-attention layer.
+enum KvCache {
+    /// The exact path: F16 values widened to f32 as the oracle stores them.
+    F16 { k: Vec<f32>, v: Vec<f32> },
+    /// Engine-native KV: INT8 keys/values with one f32 scale per token and KV head.
+    Int8 {
+        /// `[token][kv_head][head_dim]` key codes.
+        k: Vec<i8>,
+        /// `[token][kv_head]` key scales.
+        ks: Vec<f32>,
+        /// `[token/4][kv_head][head_dim][4]` value codes: four tokens packed per
+        /// dimension so one 16-byte SDOT chunk covers 4 dims x 4 tokens.
+        v: Vec<i8>,
+        /// `[token][kv_head]` value scales.
+        vs: Vec<f32>,
+        /// Number of cached tokens.
+        len: usize,
+    },
+}
+
+impl KvCache {
+    fn new(int8: bool) -> Self {
+        if int8 {
+            KvCache::Int8 {
+                k: Vec::new(),
+                ks: Vec::new(),
+                v: Vec::new(),
+                vs: Vec::new(),
+                len: 0,
+            }
+        } else {
+            KvCache::F16 {
+                k: Vec::new(),
+                v: Vec::new(),
+            }
+        }
+    }
+
+    fn is_int8(&self) -> bool {
+        matches!(self, KvCache::Int8 { .. })
+    }
+
+    fn f16_slices(&self) -> (&[f32], &[f32]) {
+        match self {
+            KvCache::F16 { k, v } => (k, v),
+            KvCache::Int8 { .. } => (&[], &[]),
+        }
+    }
+
+    /// Append one token's K/V. `k` and `v` are `[kv_head][head_dim]`.
+    fn append(&mut self, k: &[f32], v: &[f32], nkv: usize, hd: usize) {
+        match self {
+            KvCache::F16 { k: kc, v: vc } => {
+                for h in 0..nkv {
+                    for i in 0..hd {
+                        kc.push(f16::from_f32(k[h * hd + i]).to_f32());
+                        vc.push(f16::from_f32(v[h * hd + i]).to_f32());
+                    }
+                }
+            }
+            KvCache::Int8 {
+                k: kq,
+                ks,
+                v: vq,
+                vs,
+                len,
+            } => {
+                let t = *len;
+                // Start a fresh packed group (zero-filled) every four tokens.
+                if t % 4 == 0 {
+                    vq.resize(vq.len() + nkv * hd * 4, 0);
+                }
+                let g = t / 4;
+                let m = t % 4;
+                for h in 0..nkv {
+                    let (kscale, kcodes) = quantize_i8(&k[h * hd..(h + 1) * hd]);
+                    kq.extend_from_slice(&kcodes);
+                    ks.push(kscale);
+                    let (vscale, vcodes) = quantize_i8(&v[h * hd..(h + 1) * hd]);
+                    let base = (g * nkv + h) * hd * 4;
+                    for (d, &c) in vcodes.iter().enumerate() {
+                        vq[base + d * 4 + m] = c;
+                    }
+                    vs.push(vscale);
+                }
+                *len = t + 1;
+            }
+        }
+    }
+}
+
+/// Persistent per-sequence state: KV cache, GDN convolution windows and GDN
+/// recurrences, one slot per layer.
 pub struct State {
-    kv_k: Vec<Vec<f32>>,
-    kv_v: Vec<Vec<f32>>,
+    kv: Vec<KvCache>,
     conv: Vec<Vec<f32>>,
     ssm: Vec<Vec<f32>>,
     pub pos: usize,
@@ -2141,6 +2552,12 @@ pub struct State {
 
 impl State {
     pub fn new(cfg: &Qwen35Config) -> Self {
+        Self::with_kv_int8(cfg, kv_int8_enabled())
+    }
+
+    /// Build a state with an explicit KV cache format (for A/B tests and the
+    /// server); `int8` selects engine-native INT8 KV over the exact F16 path.
+    pub fn with_kv_int8(cfg: &Qwen35Config, int8: bool) -> Self {
         let nl = cfg.n_layers;
         let conv_dim = 2 * cfg.ssm_nk * cfg.ssm_dk + cfg.ssm_nv * cfg.ssm_dk;
         let mut conv = vec![Vec::new(); nl];
@@ -2152,8 +2569,7 @@ impl State {
             }
         }
         Self {
-            kv_k: vec![Vec::new(); nl],
-            kv_v: vec![Vec::new(); nl],
+            kv: (0..nl).map(|_| KvCache::new(int8)).collect(),
             conv,
             ssm,
             pos: 0,
@@ -2189,6 +2605,58 @@ mod tests {
         assert_eq!(got.len(), want.len(), "{what}: length");
         for (i, (a, b)) in got.iter().zip(want).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "{what}: element {i}: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn int8_kv_kernels_match_scalar() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for hd in [16usize, 64, 256] {
+            for _ in 0..4 {
+                let a: Vec<i8> = (0..hd).map(|_| rng.next() as i8).collect();
+                let b: Vec<i8> = (0..hd).map(|_| rng.next() as i8).collect();
+                assert_eq!(dot_i8(&a, &b), dot_i8_scalar(&a, &b), "dot_i8 hd={hd}");
+                let vblock: Vec<i8> = (0..hd * 4).map(|_| rng.next() as i8).collect();
+                let wq = [3i8, -7, 127, -126];
+                let mut x: Vec<f32> = (0..hd).map(|_| rng.f32()).collect();
+                let mut y = x.clone();
+                vmac4(&mut x, &vblock, wq, 0.37);
+                vmac4_scalar(&mut y, &vblock, wq, 0.37);
+                assert_eq!(x, y, "vmac4 hd={hd}");
+            }
+        }
+    }
+
+    #[test]
+    fn int8_kv_pack_roundtrips() {
+        let nkv = 2usize;
+        let hd = 16usize;
+        let mut cache = KvCache::new(true);
+        let mut k_all = Vec::new();
+        let mut v_all = Vec::new();
+        for t in 0..5 {
+            let k: Vec<f32> = (0..nkv * hd).map(|i| (t * 31 + i) as f32 * 0.1 - 2.0).collect();
+            let v: Vec<f32> = (0..nkv * hd).map(|i| ((t * 17 + i) % 11) as f32 - 5.0).collect();
+            k_all.push(k.clone());
+            v_all.push(v.clone());
+            cache.append(&k, &v, nkv, hd);
+        }
+        let KvCache::Int8 { k, ks, v, vs, len } = &cache else {
+            panic!("expected an INT8 cache")
+        };
+        assert_eq!(*len, 5);
+        for t in 0..5 {
+            for h in 0..nkv {
+                let (ks_want, k_want) = quantize_i8(&k_all[t][h * hd..(h + 1) * hd]);
+                let (vs_want, v_want) = quantize_i8(&v_all[t][h * hd..(h + 1) * hd]);
+                assert_eq!(ks[t * nkv + h].to_bits(), ks_want.to_bits());
+                assert_eq!(vs[t * nkv + h].to_bits(), vs_want.to_bits());
+                for d in 0..hd {
+                    assert_eq!(k[(t * nkv + h) * hd + d], k_want[d]);
+                    let packed = v[((t / 4 * nkv + h) * hd + d) * 4 + t % 4];
+                    assert_eq!(packed, v_want[d], "token {t} head {h} dim {d}");
+                }
+            }
         }
     }
 
