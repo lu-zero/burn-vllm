@@ -145,7 +145,7 @@ pub fn tile_codeword(tile: &[u8], bits: usize, t: usize) -> u16 {
     (((u64::from(a) << 32) | u64::from(b)) >> s0) as u16
 }
 
-fn round_half(value: f32) -> f32 {
+pub(crate) fn round_half(value: f32) -> f32 {
     f16::from_f32(value).to_f32()
 }
 
@@ -188,6 +188,18 @@ pub fn decode_tile(tile: &[u8], bits: usize, codebook: Codebook, out: &mut [f32;
     }
 }
 
+/// Whether the aarch64 NEON fast paths can run on this CPU.
+fn use_neon() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::exl3_neon::available()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
 /// Reconstruct the raw trellis into row-major `[k, n]` f32 before Hadamards.
 pub fn reconstruct_inner(
     trellis: &[u8],
@@ -196,6 +208,19 @@ pub fn reconstruct_inner(
     bits: usize,
     codebook: Codebook,
     out: &mut [f32],
+) -> Result<()> {
+    reconstruct_inner_impl(trellis, k, n, bits, codebook, out, use_neon())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_inner_impl(
+    trellis: &[u8],
+    k: usize,
+    n: usize,
+    bits: usize,
+    codebook: Codebook,
+    out: &mut [f32],
+    use_neon: bool,
 ) -> Result<()> {
     if !(1..=8).contains(&bits) {
         return Err(Exl3Error(format!("bits must be in [1, 8], got {bits}")).into());
@@ -225,16 +250,31 @@ pub fn reconstruct_inner(
         ))
         .into());
     }
+    #[cfg(target_arch = "aarch64")]
+    let plan = if use_neon && codebook == Codebook::Mul1 {
+        Some(crate::exl3_neon::CodewordPlan::new(bits))
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = use_neon;
     let mut tile_out = [0.0f32; 256];
     for i in 0..tiles_k {
         for j in 0..tiles_n {
             let start = (i * tiles_n + j) * tile_bytes;
-            decode_tile(
-                &trellis[start..start + tile_bytes],
-                bits,
-                codebook,
-                &mut tile_out,
-            );
+            let tile = &trellis[start..start + tile_bytes];
+            #[cfg(target_arch = "aarch64")]
+            {
+                if let Some(plan) = &plan {
+                    // SAFETY: `use_neon` only came back true after the fp16
+                    // conversion instructions were detected at runtime.
+                    unsafe { crate::exl3_neon::decode_tile_mul1(tile, plan, &mut tile_out) };
+                } else {
+                    decode_tile(tile, bits, codebook, &mut tile_out);
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            decode_tile(tile, bits, codebook, &mut tile_out);
             for r in 0..16 {
                 let dst = (i * 16 + r) * n + j * 16;
                 out[dst..dst + 16].copy_from_slice(&tile_out[r * 16..r * 16 + 16]);
@@ -276,6 +316,29 @@ pub fn dequantize_linear(
     codebook: Codebook,
     out: &mut [f32],
 ) -> Result<()> {
+    validate_linear(k, n, suh, svh)?;
+    dequantize_validated(trellis, suh, svh, k, n, bits, codebook, out, use_neon())
+}
+
+/// Fully scalar variant of [`dequantize_linear`], the parity oracle for the
+/// NEON tests.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn dequantize_linear_scalar(
+    trellis: &[u8],
+    suh: &[u16],
+    svh: &[u16],
+    k: usize,
+    n: usize,
+    bits: usize,
+    codebook: Codebook,
+    out: &mut [f32],
+) -> Result<()> {
+    validate_linear(k, n, suh, svh)?;
+    dequantize_validated(trellis, suh, svh, k, n, bits, codebook, out, false)
+}
+
+fn validate_linear(k: usize, n: usize, suh: &[u16], svh: &[u16]) -> Result<()> {
     if !k.is_multiple_of(HAD_DIM) || !n.is_multiple_of(HAD_DIM) {
         return Err(Exl3Error(format!(
             "k and n must be multiples of {HAD_DIM}, got {k} and {n}"
@@ -290,9 +353,48 @@ pub fn dequantize_linear(
         ))
         .into());
     }
-    reconstruct_inner(trellis, k, n, bits, codebook, out)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dequantize_validated(
+    trellis: &[u8],
+    suh: &[u16],
+    svh: &[u16],
+    k: usize,
+    n: usize,
+    bits: usize,
+    codebook: Codebook,
+    out: &mut [f32],
+    use_neon: bool,
+) -> Result<()> {
+    reconstruct_inner_impl(trellis, k, n, bits, codebook, out, use_neon)?;
     let scale = 1.0f32 / (HAD_DIM as f32).sqrt();
 
+    #[cfg(target_arch = "aarch64")]
+    if use_neon {
+        dequantize_tail_neon(out, k, n, suh, svh, scale);
+        return Ok(());
+    }
+    dequantize_tail_scalar(out, k, n, suh, svh, scale);
+    Ok(())
+}
+
+fn dequantize_tail_scalar(
+    out: &mut [f32],
+    k: usize,
+    n: usize,
+    suh: &[u16],
+    svh: &[u16],
+    scale: f32,
+) {
+    hadamard_rows_scalar(out, k, n, scale);
+    suh_scale_scalar(out, n, suh);
+    hadamard_cols_scalar(out, k, n, scale);
+    svh_scale_scalar(out, k, n, svh);
+}
+
+fn hadamard_rows_scalar(out: &mut [f32], k: usize, n: usize, scale: f32) {
     for b in (0..k).step_by(HAD_DIM) {
         fwht128(out, b * n, n, n);
         for i in 0..HAD_DIM {
@@ -302,15 +404,19 @@ pub fn dequantize_linear(
             }
         }
     }
+}
 
-    for (i, scale) in suh.iter().enumerate() {
-        let s = f16::from_bits(*scale).to_f32();
+fn suh_scale_scalar(out: &mut [f32], n: usize, suh: &[u16]) {
+    for (i, suh) in suh.iter().enumerate() {
+        let s = f16::from_bits(*suh).to_f32();
         let row = i * n;
         for value in &mut out[row..row + n] {
             *value = round_half(*value * s);
         }
     }
+}
 
+fn hadamard_cols_scalar(out: &mut [f32], k: usize, n: usize, scale: f32) {
     for i in 0..k {
         let row = i * n;
         for b in (0..n).step_by(HAD_DIM) {
@@ -320,14 +426,69 @@ pub fn dequantize_linear(
             }
         }
     }
+}
 
+fn svh_scale_scalar(out: &mut [f32], k: usize, n: usize, svh: &[u16]) {
     for i in 0..k {
         let row = i * n;
         for (j, scale) in svh.iter().enumerate() {
             out[row + j] = round_half(out[row + j] * f16::from_bits(*scale).to_f32());
         }
     }
-    Ok(())
+}
+
+/// NEON twins of the scalar stages. Each loop keeps the scalar order of
+/// operations and rounding points; only the element loop is vectorized.
+#[cfg(target_arch = "aarch64")]
+fn dequantize_tail_neon(out: &mut [f32], k: usize, n: usize, suh: &[u16], svh: &[u16], scale: f32) {
+    hadamard_rows_neon(out, k, n, scale);
+    suh_scale_neon(out, n, suh);
+    hadamard_cols_neon(out, k, n, scale);
+    svh_scale_neon(out, k, n, svh);
+}
+
+// SAFETY (all `*_neon` stages): aarch64 baseline includes NEON, and the fp16
+// rounding is only reached when the caller detected the fp16 extension.
+#[cfg(target_arch = "aarch64")]
+fn hadamard_rows_neon(out: &mut [f32], k: usize, n: usize, scale: f32) {
+    for b in (0..k).step_by(HAD_DIM) {
+        unsafe { crate::exl3_neon::fwht128(out, b * n, n, n) };
+        for i in 0..HAD_DIM {
+            let row = (b + i) * n;
+            unsafe { crate::exl3_neon::scale_round(&mut out[row..row + n], scale) };
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn suh_scale_neon(out: &mut [f32], n: usize, suh: &[u16]) {
+    for (i, suh) in suh.iter().enumerate() {
+        let row = i * n;
+        let s = f16::from_bits(*suh).to_f32();
+        unsafe { crate::exl3_neon::scale_round(&mut out[row..row + n], s) };
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn hadamard_cols_neon(out: &mut [f32], k: usize, n: usize, scale: f32) {
+    for i in 0..k {
+        let row = i * n;
+        for b in (0..n).step_by(HAD_DIM) {
+            let block = &mut out[row + b..row + b + HAD_DIM];
+            unsafe {
+                crate::exl3_neon::fwht128_block(block);
+                crate::exl3_neon::scale_round(block, scale);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn svh_scale_neon(out: &mut [f32], k: usize, n: usize, svh: &[u16]) {
+    for i in 0..k {
+        let row = i * n;
+        unsafe { crate::exl3_neon::mul_svh_round(&mut out[row..row + n], svh) };
+    }
 }
 
 #[cfg(test)]
@@ -362,6 +523,447 @@ mod tests {
         let expected = decode_codeword(0, Codebook::Mul1);
         for value in out {
             assert_eq!(value, expected);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // NEON parity
+    // -----------------------------------------------------------------------
+
+    fn lcg(state: &mut u64) -> u32 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (*state >> 33) as u32
+    }
+
+    /// Finite values spanning roughly 2^-27 to 2^33, so the fp16 rounding
+    /// points see both subnormals and overflow to infinity.
+    fn random_f32(state: &mut u64) -> f32 {
+        let bits = lcg(state);
+        let sign = bits & 1;
+        let exponent = 100 + ((bits >> 1) % 60);
+        let mantissa = (bits >> 8) & 0x007F_FFFF;
+        f32::from_bits((sign << 31) | (exponent << 23) | mantissa)
+    }
+
+    fn assert_bits_eq(expected: &[f32], actual: &[f32], what: &str) {
+        assert_eq!(expected.len(), actual.len());
+        for (i, (a, b)) in expected.iter().zip(actual).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{what}: mismatch at {i}: scalar {a:e} ({:08x}) neon {b:e} ({:08x})",
+                a.to_bits(),
+                b.to_bits()
+            );
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_mul1_matches_scalar_for_every_codeword() {
+        if !crate::exl3_neon::available() {
+            eprintln!("skipping: fp16 conversion instructions are not available");
+            return;
+        }
+        for base in (0..=u32::from(u16::MAX)).step_by(4) {
+            let codewords = [
+                base as u16,
+                (base + 1) as u16,
+                (base + 2) as u16,
+                (base + 3) as u16,
+            ];
+            let got = crate::exl3_neon::decode_mul1x4_for_test(codewords);
+            for (q, codeword) in codewords.iter().enumerate() {
+                let want = decode_codeword(*codeword, Codebook::Mul1);
+                assert_eq!(
+                    got[q].to_bits(),
+                    want.to_bits(),
+                    "codeword {codeword}: scalar {want:e} neon {:e}",
+                    got[q]
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_hadamard_rows_match_scalar() {
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let (k, n) = (256, 256);
+        let mut data = vec![0.0f32; k * n];
+        for value in &mut data {
+            *value = random_f32(&mut state);
+        }
+        let mut scalar = data.clone();
+        let mut neon = data;
+        for b in (0..k).step_by(HAD_DIM) {
+            fwht128(&mut scalar, b * n, n, n);
+            // SAFETY: aarch64 baseline includes NEON.
+            unsafe { crate::exl3_neon::fwht128(&mut neon, b * n, n, n) };
+        }
+        assert_bits_eq(&scalar, &neon, "row-block Hadamard");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_hadamard_block_matches_scalar() {
+        let mut state = 0x0BAD_F00D_DEAD_BEEFu64;
+        for _ in 0..16 {
+            let mut data = [0.0f32; HAD_DIM];
+            for value in &mut data {
+                *value = random_f32(&mut state);
+            }
+            let mut scalar = data;
+            let mut neon = data;
+            fwht128(&mut scalar, 0, 1, 1);
+            // SAFETY: aarch64 baseline includes NEON.
+            unsafe { crate::exl3_neon::fwht128_block(&mut neon) };
+            assert_bits_eq(&scalar, &neon, "column-block Hadamard");
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_scale_round_matches_scalar() {
+        if !crate::exl3_neon::available() {
+            eprintln!("skipping: fp16 conversion instructions are not available");
+            return;
+        }
+        let mut state = 0xFEED_FACE_CAFE_BEEFu64;
+        let scale = 1.0f32 / (HAD_DIM as f32).sqrt();
+        for _ in 0..64 {
+            let mut data = vec![0.0f32; 132];
+            for value in &mut data {
+                *value = random_f32(&mut state);
+            }
+            let expected: Vec<f32> = data.iter().map(|value| round_half(value * scale)).collect();
+            let mut actual = data;
+            // SAFETY: fp16 availability checked above.
+            unsafe { crate::exl3_neon::scale_round(&mut actual, scale) };
+            assert_bits_eq(&expected, &actual, "scale + round");
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_svh_round_matches_scalar() {
+        if !crate::exl3_neon::available() {
+            eprintln!("skipping: fp16 conversion instructions are not available");
+            return;
+        }
+        let mut state = 0xDEAD_10CC_5EED_1234u64;
+        let n = 260;
+        // Finite fp16 bit patterns, as a real svh vector would be.
+        let svh: Vec<u16> = (0..n)
+            .map(|_| {
+                loop {
+                    let bits = lcg(&mut state) as u16;
+                    if (bits >> 10) & 0x1f != 0x1f {
+                        break bits;
+                    }
+                }
+            })
+            .collect();
+        let mut data = vec![0.0f32; n];
+        for value in &mut data {
+            *value = random_f32(&mut state);
+        }
+        let expected: Vec<f32> = data
+            .iter()
+            .zip(&svh)
+            .map(|(value, bits)| round_half(value * f16::from_bits(*bits).to_f32()))
+            .collect();
+        let mut actual = data;
+        // SAFETY: fp16 availability checked above.
+        unsafe { crate::exl3_neon::mul_svh_round(&mut actual, &svh) };
+        assert_bits_eq(&expected, &actual, "svh multiply + round");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_reconstruct_matches_scalar_for_every_bit_width() {
+        if !crate::exl3_neon::available() {
+            eprintln!("skipping: fp16 conversion instructions are not available");
+            return;
+        }
+        let mut state = 0x5555_AAAA_3333_CCCCu64;
+        let (k, n) = (32, 32);
+        for bits in 1..=8 {
+            let mut trellis = vec![0u8; k / 16 * n / 16 * 16 * bits * 2];
+            for byte in &mut trellis {
+                *byte = lcg(&mut state) as u8;
+            }
+            let mut scalar = vec![0.0f32; k * n];
+            let mut neon = vec![0.0f32; k * n];
+            reconstruct_inner_impl(
+                trellis.as_slice(),
+                k,
+                n,
+                bits,
+                Codebook::Mul1,
+                &mut scalar,
+                false,
+            )
+            .unwrap();
+            reconstruct_inner(trellis.as_slice(), k, n, bits, Codebook::Mul1, &mut neon).unwrap();
+            assert_bits_eq(&scalar, &neon, &format!("reconstruct bits={bits}"));
+        }
+    }
+
+    /// Full-chain parity of the scalar oracle against the dispatched (NEON)
+    /// path, bit for bit.
+    #[allow(clippy::too_many_arguments)]
+    fn assert_parity_core(
+        label: &str,
+        trellis: &[u8],
+        suh: &[u16],
+        svh: &[u16],
+        k: usize,
+        n: usize,
+        bits: usize,
+        codebook: Codebook,
+    ) {
+        let len = k * n;
+        let mut scalar = vec![0.0f32; len];
+        let mut neon = vec![0.0f32; len];
+        dequantize_linear_scalar(trellis, suh, svh, k, n, bits, codebook, &mut scalar).unwrap();
+        dequantize_linear(trellis, suh, svh, k, n, bits, codebook, &mut neon).unwrap();
+        let mut mismatches = 0usize;
+        let mut max_diff = 0.0f32;
+        let mut first: Option<(usize, f32, f32)> = None;
+        for (i, (a, b)) in scalar.iter().zip(&neon).enumerate() {
+            if a.to_bits() != b.to_bits() {
+                mismatches += 1;
+                max_diff = max_diff.max((a - b).abs());
+                first.get_or_insert((i, *a, *b));
+            }
+        }
+        assert!(
+            mismatches == 0,
+            "{label}: {mismatches}/{len} mismatches, first at flat index {}: scalar {} neon {}, max |diff| {max_diff:e}",
+            first.unwrap().0,
+            first.unwrap().1,
+            first.unwrap().2
+        );
+        eprintln!("{label}: bits={bits} k={k} n={n} elements={len} bit-exact");
+    }
+
+    /// Runs `f` on a real checkpoint tensor, or returns quietly when the
+    /// checkpoint or the fp16 instructions are unavailable.
+    fn with_checkpoint_tensor(prefix: &str, f: impl FnOnce(&Exl3Tensor<'_>)) {
+        let Ok(directory) = std::env::var("EXL3_CHECKPOINT") else {
+            eprintln!("skipping {prefix}: EXL3_CHECKPOINT is not set");
+            return;
+        };
+        if !use_neon() {
+            eprintln!("skipping {prefix}: fp16 conversion instructions are not available");
+            return;
+        }
+        let checkpoint =
+            crate::safetensors::ShardedSafeTensors::open(std::path::Path::new(&directory)).unwrap();
+        let shard = checkpoint
+            .shards()
+            .iter()
+            .find(|shard| shard.tensor(&format!("{prefix}.trellis")).is_some())
+            .unwrap_or_else(|| panic!("no shard holds {prefix}.trellis"));
+        let tensor = Exl3Tensor::from_shard(shard, prefix).unwrap();
+        f(&tensor);
+    }
+
+    fn full_parity(prefix: &str) {
+        with_checkpoint_tensor(prefix, |tensor| {
+            assert_parity_core(
+                prefix,
+                tensor.trellis,
+                &tensor.suh,
+                &tensor.svh,
+                tensor.k,
+                tensor.n,
+                tensor.bits,
+                tensor.codebook,
+            );
+        });
+    }
+
+    /// Parity on the top-left `tile_rows x tile_cols` sub-block of a real
+    /// tensor. Tiles are independent (each is its own tail-biting stream), and
+    /// 16 divides both Hadamard block sizes, so whole 128-blocks of the real
+    /// tensor can be tested without dequantizing all of it.
+    fn sub_block_parity(prefix: &str, tile_rows: usize, tile_cols: usize) {
+        with_checkpoint_tensor(prefix, |tensor| {
+            let tile_bytes = 16 * tensor.bits * 2;
+            let tiles_n = tensor.n / 16;
+            let mut trellis = Vec::with_capacity(tile_rows * tile_cols * tile_bytes);
+            for i in 0..tile_rows {
+                for j in 0..tile_cols {
+                    let start = (i * tiles_n + j) * tile_bytes;
+                    trellis.extend_from_slice(&tensor.trellis[start..start + tile_bytes]);
+                }
+            }
+            let k = tile_rows * 16;
+            let n = tile_cols * 16;
+            assert_parity_core(
+                &format!("{prefix} [0..{k}, 0..{n}]"),
+                &trellis,
+                &tensor.suh[..k],
+                &tensor.svh[..n],
+                k,
+                n,
+                tensor.bits,
+                tensor.codebook,
+            );
+        });
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_checkpoint_parity_bits4() {
+        full_parity("model.language_model.layers.39.self_attn.k_proj");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_checkpoint_parity_bits3() {
+        full_parity("model.language_model.layers.9.mlp.gate_proj");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_checkpoint_parity_bits5() {
+        full_parity("model.language_model.layers.63.self_attn.o_proj");
+    }
+
+    /// lm_head is 5120x248320 at 6 bits: a 128x128 sub-block of real data
+    /// covers every stage without a 5 GiB allocation and a ~100 s scalar pass.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_checkpoint_parity_bits6() {
+        sub_block_parity("lm_head", 8, 8);
+    }
+
+    /// The whole 6-bit lm_head, for the record. Slow (about 100 s in the dev
+    /// profile), so it is opt-in: `--ignored`.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "decodes 1.27 Gi elements twice"]
+    fn neon_checkpoint_parity_bits6_full() {
+        full_parity("lm_head");
+    }
+
+    // -----------------------------------------------------------------------
+    // Benchmark
+    // -----------------------------------------------------------------------
+
+    fn time_best(reps: usize, mut f: impl FnMut()) -> std::time::Duration {
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..reps {
+            let start = std::time::Instant::now();
+            f();
+            best = best.min(start.elapsed());
+        }
+        best
+    }
+
+    fn per_element_ns(duration: std::time::Duration, elements: usize) -> f64 {
+        duration.as_nanos() as f64 / elements as f64
+    }
+
+    /// Scalar vs NEON dequantize on real tensors, warm-up then best of three,
+    /// with a per-stage breakdown. Run with:
+    /// `EXL3_CHECKPOINT=... cargo test -p model-loader --release --lib \
+    ///  bench_exl3_neon -- --ignored --nocapture`
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "benchmark; needs EXL3_CHECKPOINT"]
+    fn bench_exl3_neon() {
+        const REPS: usize = 3;
+        for prefix in [
+            "model.language_model.layers.39.self_attn.k_proj",
+            "model.language_model.layers.63.self_attn.o_proj",
+            "model.language_model.layers.9.mlp.gate_proj",
+        ] {
+            with_checkpoint_tensor(prefix, |tensor| {
+                let (k, n, bits, codebook) = (tensor.k, tensor.n, tensor.bits, tensor.codebook);
+                let elements = k * n;
+                let scale = 1.0f32 / (HAD_DIM as f32).sqrt();
+                let mut out = vec![0.0f32; elements];
+
+                // Warm-up.
+                dequantize_linear(
+                    tensor.trellis,
+                    &tensor.suh,
+                    &tensor.svh,
+                    k,
+                    n,
+                    bits,
+                    codebook,
+                    &mut out,
+                )
+                .unwrap();
+
+                let total_scalar = time_best(REPS, || {
+                    dequantize_linear_scalar(
+                        tensor.trellis,
+                        &tensor.suh,
+                        &tensor.svh,
+                        k,
+                        n,
+                        bits,
+                        codebook,
+                        &mut out,
+                    )
+                    .unwrap();
+                });
+                let total_neon = time_best(REPS, || {
+                    dequantize_linear(
+                        tensor.trellis,
+                        &tensor.suh,
+                        &tensor.svh,
+                        k,
+                        n,
+                        bits,
+                        codebook,
+                        &mut out,
+                    )
+                    .unwrap();
+                });
+
+                let reconstruct_scalar = time_best(REPS, || {
+                    reconstruct_inner_impl(tensor.trellis, k, n, bits, codebook, &mut out, false)
+                        .unwrap();
+                });
+                let reconstruct_neon = time_best(REPS, || {
+                    reconstruct_inner(tensor.trellis, k, n, bits, codebook, &mut out).unwrap();
+                });
+                let row_scalar = time_best(REPS, || hadamard_rows_scalar(&mut out, k, n, scale));
+                let row_neon = time_best(REPS, || hadamard_rows_neon(&mut out, k, n, scale));
+                let suh_scalar = time_best(REPS, || suh_scale_scalar(&mut out, n, &tensor.suh));
+                let suh_neon = time_best(REPS, || suh_scale_neon(&mut out, n, &tensor.suh));
+                let col_scalar = time_best(REPS, || hadamard_cols_scalar(&mut out, k, n, scale));
+                let col_neon = time_best(REPS, || hadamard_cols_neon(&mut out, k, n, scale));
+                let svh_scalar = time_best(REPS, || svh_scale_scalar(&mut out, k, n, &tensor.svh));
+                let svh_neon = time_best(REPS, || svh_scale_neon(&mut out, k, n, &tensor.svh));
+
+                eprintln!("\n=== {prefix}: bits={bits} k={k} n={n} elements={elements} ===");
+                let line = |stage: &str, scalar: std::time::Duration, neon: std::time::Duration| {
+                    eprintln!(
+                        "{stage:<14} scalar {:>10.3} ms ({:>5.2} ns/elem)   neon {:>10.3} ms ({:>5.2} ns/elem)   {:>5.2}x",
+                        scalar.as_secs_f64() * 1e3,
+                        per_element_ns(scalar, elements),
+                        neon.as_secs_f64() * 1e3,
+                        per_element_ns(neon, elements),
+                        scalar.as_secs_f64() / neon.as_secs_f64(),
+                    );
+                };
+                line("total", total_scalar, total_neon);
+                line("reconstruct", reconstruct_scalar, reconstruct_neon);
+                line("hadamard rows", row_scalar, row_neon);
+                line("suh scale", suh_scalar, suh_neon);
+                line("hadamard cols", col_scalar, col_neon);
+                line("svh scale", svh_scalar, svh_neon);
+            });
         }
     }
 }
