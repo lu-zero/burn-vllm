@@ -2166,7 +2166,11 @@ mod tests {
         // closely (a wiring error would be off by much more).
         let mut rng = Rng(0x0123_4567_89ab_cdef);
         for trial in 0..4 {
-            let (q4, q5, q6, q8w) = sample_repack_sources(&mut rng, trial);
+            let (q4s, q5s, q6s, q8ws) = sample_repack_sources(&mut rng, trial);
+            let q4 = repack_q4k_8(&q4s, 8, 4);
+            let q5 = repack_q5k_8(&q5s, 8, 4);
+            let q6 = repack_q6k_8(&q6s, 8, 4);
+            let q8w = repack_q8_0_4(&q8ws, 4, 32);
             let x: Vec<f32> = (0..1024).map(|_| rng.f32()).collect();
             let a_k = quantize_q8_k(&x);
             let a_0 = quantize_q8_0(&x);
@@ -2291,7 +2295,11 @@ mod tests {
         // Repacked GEMV kernels, on random blocks and on saturated/edge blocks.
         let mut gemv_checks = 0usize;
         for trial in 0..6 {
-            let (q4, q5, q6, q8w) = sample_repack_sources(&mut rng, trial);
+            let (q4s, q5s, q6s, q8ws) = sample_repack_sources(&mut rng, trial);
+            let q4 = repack_q4k_8(&q4s, 8, 4);
+            let q5 = repack_q5k_8(&q5s, 8, 4);
+            let q6 = repack_q6k_8(&q6s, 8, 4);
+            let q8w = repack_q8_0_4(&q8ws, 4, 32);
             let x: Vec<f32> = (0..1024)
                 .map(|k| match (trial, k % 7) {
                     (0, _) => 0.0,
@@ -2323,6 +2331,56 @@ mod tests {
             }
         }
         eprintln!("neon gemv bit-equality checks: {gemv_checks}");
+
+        // NEON GEMM rows (integer sums in NEON, f32 tail shared) vs the scalar mirrors.
+        let mut gemm_checks = 0usize;
+        for trial in 0..6 {
+            let (q4, q5, q6, q8w) = sample_repack_sources(&mut rng, trial);
+            let x: Vec<f32> = (0..1024).map(|_| rng.f32()).collect();
+            let a_k = quantize_q8_k(&x);
+            let a_0 = quantize_q8_0_gemm(&x);
+            for r in 0..8 {
+                let row4 = &q4[r * 4 * 144..(r + 1) * 4 * 144];
+                if let Some(v) = crate::cpu_moe::neon_gemm_row(GgmlType::Q4K, row4, &a_k) {
+                    assert_eq!(
+                        v.to_bits(),
+                        dot_q4k_gemm_row(row4, &a_k).to_bits(),
+                        "gemm_row_q4k"
+                    );
+                    gemm_checks += 1;
+                }
+                let row5 = &q5[r * 4 * 176..(r + 1) * 4 * 176];
+                if let Some(v) = crate::cpu_moe::neon_gemm_row(GgmlType::Q5K, row5, &a_k) {
+                    assert_eq!(
+                        v.to_bits(),
+                        dot_q5k_gemm_row(row5, &a_k).to_bits(),
+                        "gemm_row_q5k"
+                    );
+                    gemm_checks += 1;
+                }
+                let row6 = &q6[r * 4 * 210..(r + 1) * 4 * 210];
+                if let Some(v) = crate::cpu_moe::neon_gemm_row(GgmlType::Q6K, row6, &a_k) {
+                    assert_eq!(
+                        v.to_bits(),
+                        dot_q6k_gemm_row(row6, &a_k).to_bits(),
+                        "gemm_row_q6k"
+                    );
+                    gemm_checks += 1;
+                }
+            }
+            for r in 0..4 {
+                let row8 = &q8w[r * 32 * 34..(r + 1) * 32 * 34];
+                if let Some(v) = crate::cpu_moe::neon_gemm_row_q8_0(row8, &a_0) {
+                    assert_eq!(
+                        v.to_bits(),
+                        dot_q8_0_gemm_row(row8, &a_0).to_bits(),
+                        "gemm_row_q8_0"
+                    );
+                    gemm_checks += 1;
+                }
+            }
+        }
+        eprintln!("neon gemm-row bit-equality checks: {gemm_checks}");
     }
 
     /// Raw source blocks (8 or 4 rows) for the repack kernels: random in most
@@ -2379,12 +2437,7 @@ mod tests {
                 }
             }
         }
-        (
-            repack_q4k_8(&q4, 8, 4),
-            repack_q5k_8(&q5, 8, 4),
-            repack_q6k_8(&q6, 8, 4),
-            repack_q8_0_4(&q8w, 4, 32),
-        )
+        (q4, q5, q6, q8w)
     }
 
     #[test]
