@@ -18,7 +18,7 @@ lm-loader = { path = "crates/model-loader" }
 burn-cubecl = { version = "0.23.0-pre.3", default-features = false, features = ["std", "autotune", "persistence"] }
 burn-backend = { version = "0.23.0-pre.3", default-features = false }
 burn-std = { version = "0.23.0-pre.3", default-features = false }
-futures-lite = "2"
+futures-lite = "2.7.0"
 half = "2.7.1"
 bytemuck = "1"
 anyhow = "1.0.105"
