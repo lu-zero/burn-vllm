@@ -393,7 +393,33 @@ pub enum Error {
     Parse(ParseError),
     Layout(LayoutError),
     Validation(ValidationError),
+    Safetensors(SafetensorsError),
+    Exl3(Exl3Error),
 }
+
+/// Safetensors container errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetensorsError(pub String);
+
+impl fmt::Display for SafetensorsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "safetensors: {}", self.0)
+    }
+}
+
+impl std::error::Error for SafetensorsError {}
+
+/// EXL3 trellis errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exl3Error(pub String);
+
+impl fmt::Display for Exl3Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "exl3: {}", self.0)
+    }
+}
+
+impl std::error::Error for Exl3Error {}
 
 impl Error {
     pub(crate) fn io(path: impl Into<Option<PathBuf>>, source: std::io::Error) -> Self {
@@ -415,6 +441,8 @@ impl fmt::Display for Error {
             Self::Parse(err) => fmt::Display::fmt(err, f),
             Self::Layout(err) => fmt::Display::fmt(err, f),
             Self::Validation(err) => fmt::Display::fmt(err, f),
+            Self::Safetensors(err) => fmt::Display::fmt(err, f),
+            Self::Exl3(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -426,7 +454,15 @@ impl std::error::Error for Error {
             Self::Parse(err) => Some(err),
             Self::Layout(err) => Some(err),
             Self::Validation(err) => Some(err),
+            Self::Safetensors(err) => Some(err),
+            Self::Exl3(err) => Some(err),
         }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(source: std::io::Error) -> Self {
+        Self::io(None, source)
     }
 }
 
@@ -445,5 +481,17 @@ impl From<LayoutError> for Error {
 impl From<ValidationError> for Error {
     fn from(err: ValidationError) -> Self {
         Self::Validation(err)
+    }
+}
+
+impl From<SafetensorsError> for Error {
+    fn from(err: SafetensorsError) -> Self {
+        Self::Safetensors(err)
+    }
+}
+
+impl From<Exl3Error> for Error {
+    fn from(err: Exl3Error) -> Self {
+        Self::Exl3(err)
     }
 }
