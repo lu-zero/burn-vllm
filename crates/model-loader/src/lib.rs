@@ -3,6 +3,8 @@
 
 pub mod error;
 pub mod exl3;
+#[cfg(target_arch = "aarch64")]
+mod exl3_neon;
 pub mod ggml;
 pub mod gguf;
 pub mod iq_grids;
