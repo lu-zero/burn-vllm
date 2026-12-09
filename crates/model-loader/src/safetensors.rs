@@ -1,0 +1,398 @@
+//! Minimal mmap safetensors reader, including sharded indexes.
+
+use std::collections::HashMap;
+use std::fs;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use memmap2::Mmap;
+
+use crate::error::{Result, SafetensorsError};
+
+/// Safetensors element type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dtype {
+    Bool,
+    U8,
+    I8,
+    U16,
+    I16,
+    U32,
+    I32,
+    U64,
+    I64,
+    F16,
+    BF16,
+    F32,
+    F64,
+}
+
+impl Dtype {
+    fn parse(text: &str) -> Result<Self> {
+        Ok(match text {
+            "BOOL" => Self::Bool,
+            "U8" => Self::U8,
+            "I8" => Self::I8,
+            "U16" => Self::U16,
+            "I16" => Self::I16,
+            "U32" => Self::U32,
+            "I32" => Self::I32,
+            "U64" => Self::U64,
+            "I64" => Self::I64,
+            "F16" => Self::F16,
+            "BF16" => Self::BF16,
+            "F32" => Self::F32,
+            "F64" => Self::F64,
+            other => {
+                return Err(SafetensorsError(format!("unknown dtype {other:?}")).into());
+            }
+        })
+    }
+
+    /// Bytes per element.
+    pub fn size(self) -> usize {
+        match self {
+            Self::Bool | Self::U8 | Self::I8 => 1,
+            Self::U16 | Self::I16 | Self::F16 | Self::BF16 => 2,
+            Self::U32 | Self::I32 | Self::F32 => 4,
+            Self::U64 | Self::I64 | Self::F64 => 8,
+        }
+    }
+}
+
+/// One tensor's header entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorInfo {
+    pub name: String,
+    pub dtype: Dtype,
+    pub shape: Vec<usize>,
+    /// Byte offsets relative to the data section.
+    pub data_offsets: (usize, usize),
+}
+
+impl TensorInfo {
+    /// Number of elements.
+    pub fn numel(&self) -> usize {
+        self.shape.iter().product()
+    }
+
+    /// Byte length.
+    pub fn nbytes(&self) -> usize {
+        self.data_offsets.1 - self.data_offsets.0
+    }
+}
+
+/// A borrowed tensor view.
+#[derive(Debug, Clone, Copy)]
+pub struct TensorView<'a> {
+    pub name: &'a str,
+    pub dtype: Dtype,
+    pub shape: &'a [usize],
+    pub data: &'a [u8],
+}
+
+/// One mmap'd safetensors file.
+pub struct SafeTensors {
+    path: PathBuf,
+    mmap: Mmap,
+    data_start: usize,
+    tensors: Vec<TensorInfo>,
+    index: HashMap<String, usize>,
+    metadata: HashMap<String, String>,
+}
+
+impl SafeTensors {
+    /// Open and validate a safetensors file.
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        let mmap = unsafe { Mmap::map(&file)? };
+        if mmap.len() < 8 {
+            return Err(SafetensorsError(format!(
+                "{}: shorter than the 8-byte header length",
+                path.display()
+            ))
+            .into());
+        }
+        let header_len = u64::from_le_bytes(mmap[..8].try_into().unwrap()) as usize;
+        let data_start = 8usize.checked_add(header_len).ok_or_else(|| {
+            SafetensorsError(format!("{}: header length overflow", path.display()))
+        })?;
+        if data_start > mmap.len() {
+            return Err(SafetensorsError(format!(
+                "{}: header ends at {data_start}, file is {} bytes",
+                path.display(),
+                mmap.len()
+            ))
+            .into());
+        }
+        let header: serde_json::Value = serde_json::from_slice(&mmap[8..data_start])
+            .map_err(|err| SafetensorsError(format!("{}: header JSON: {err}", path.display())))?;
+        let object = header.as_object().ok_or_else(|| {
+            SafetensorsError(format!("{}: header is not a JSON object", path.display()))
+        })?;
+
+        let mut tensors = Vec::new();
+        let mut index = HashMap::new();
+        let mut metadata = HashMap::new();
+        for (name, value) in object {
+            if name == "__metadata__" {
+                if let Some(map) = value.as_object() {
+                    for (key, value) in map {
+                        if let Some(value) = value.as_str() {
+                            metadata.insert(key.clone(), value.to_string());
+                        }
+                    }
+                }
+                continue;
+            }
+            let dtype_text = value["dtype"]
+                .as_str()
+                .ok_or_else(|| SafetensorsError(format!("{name}: missing dtype")))?;
+            let dtype = Dtype::parse(dtype_text)?;
+            let shape = value["shape"]
+                .as_array()
+                .ok_or_else(|| SafetensorsError(format!("{name}: missing shape")))?
+                .iter()
+                .map(|dim| {
+                    dim.as_u64()
+                        .map(|dim| dim as usize)
+                        .ok_or_else(|| SafetensorsError(format!("{name}: invalid shape")))
+                })
+                .collect::<std::result::Result<Vec<_>, SafetensorsError>>()?;
+            let offsets = value["data_offsets"]
+                .as_array()
+                .ok_or_else(|| SafetensorsError(format!("{name}: missing data_offsets")))?;
+            if offsets.len() != 2 {
+                return Err(SafetensorsError(format!(
+                    "{name}: data_offsets must have two entries"
+                ))
+                .into());
+            }
+            let start = offsets[0].as_u64().unwrap_or(0) as usize;
+            let end = offsets[1].as_u64().unwrap_or(0) as usize;
+            if end < start || data_start + end > mmap.len() {
+                return Err(SafetensorsError(format!(
+                    "{name}: data [{start}, {end}) outside the file"
+                ))
+                .into());
+            }
+            index.insert(name.clone(), tensors.len());
+            tensors.push(TensorInfo {
+                name: name.clone(),
+                dtype,
+                shape,
+                data_offsets: (start, end),
+            });
+        }
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            mmap,
+            data_start,
+            tensors,
+            index,
+            metadata,
+        })
+    }
+
+    /// File path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Header metadata entries.
+    pub fn metadata(&self) -> &HashMap<String, String> {
+        &self.metadata
+    }
+
+    /// Tensor headers in file order.
+    pub fn tensors(&self) -> &[TensorInfo] {
+        &self.tensors
+    }
+
+    /// Look up one tensor by name.
+    pub fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        self.index
+            .get(name)
+            .and_then(|index| self.tensor_at(*index))
+    }
+
+    fn tensor_at(&self, index: usize) -> Option<TensorView<'_>> {
+        let info = self.tensors.get(index)?;
+        let start = self.data_start + info.data_offsets.0;
+        let end = self.data_start + info.data_offsets.1;
+        Some(TensorView {
+            name: &info.name,
+            dtype: info.dtype,
+            shape: &info.shape,
+            data: &self.mmap[start..end],
+        })
+    }
+}
+
+/// A single safetensors file or a sharded model directory.
+pub struct ShardedSafeTensors {
+    shards: Vec<SafeTensors>,
+    index: HashMap<String, (usize, usize)>,
+}
+
+impl ShardedSafeTensors {
+    /// Open a model directory (or one shard/index path).
+    pub fn open(path: &Path) -> Result<Self> {
+        let directory = if path.is_dir() {
+            path.to_path_buf()
+        } else {
+            path.parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+        };
+
+        let single = directory.join("model.safetensors");
+        if single.is_file() {
+            let shard = SafeTensors::open(&single)?;
+            let index = shard
+                .tensors
+                .iter()
+                .enumerate()
+                .map(|(i, info)| (info.name.clone(), (0, i)))
+                .collect();
+            return Ok(Self {
+                shards: vec![shard],
+                index,
+            });
+        }
+
+        let index_path = directory.join("model.safetensors.index.json");
+        let index: serde_json::Value = serde_json::from_slice(&fs::read(&index_path)?)
+            .map_err(|err| SafetensorsError(format!("{}: {err}", index_path.display())))?;
+        let weight_map = index["weight_map"].as_object().ok_or_else(|| {
+            SafetensorsError(format!("{}: missing weight_map", index_path.display()))
+        })?;
+
+        let mut files = Vec::<String>::new();
+        for file in weight_map.values() {
+            let file = file.as_str().ok_or_else(|| {
+                SafetensorsError(format!("{}: non-string shard name", index_path.display()))
+            })?;
+            if !files.iter().any(|known| known == file) {
+                files.push(file.to_string());
+            }
+        }
+        let shards = files
+            .iter()
+            .map(|file| SafeTensors::open(&directory.join(file)))
+            .collect::<Result<Vec<_>>>()?;
+        let file_index: HashMap<&str, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(i, file)| (file.as_str(), i))
+            .collect();
+
+        let mut tensors = HashMap::new();
+        for (name, file) in weight_map {
+            let file = file.as_str().unwrap();
+            let shard = file_index[file];
+            let tensor =
+                shards[shard].index.get(name).copied().ok_or_else(|| {
+                    SafetensorsError(format!("{name}: missing from shard {file}"))
+                })?;
+            tensors.insert(name.clone(), (shard, tensor));
+        }
+        Ok(Self {
+            shards,
+            index: tensors,
+        })
+    }
+
+    /// Shard files.
+    pub fn shards(&self) -> &[SafeTensors] {
+        &self.shards
+    }
+
+    /// All tensor names.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.index.keys().map(String::as_str)
+    }
+
+    /// Look up one tensor by name.
+    pub fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        let (shard, index) = *self.index.get(name)?;
+        self.shards[shard].tensor_at(index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, entries: &[(&str, &[usize], &[u8])]) {
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, shape, bytes) in entries {
+            let start = data.len();
+            data.extend_from_slice(bytes);
+            header.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "dtype": "F32",
+                    "shape": shape,
+                    "data_offsets": [start, data.len()],
+                }),
+            );
+        }
+        let mut head = serde_json::to_vec(&header).unwrap();
+        head.resize(head.len().div_ceil(8) * 8, b' ');
+        let mut out = Vec::new();
+        out.extend_from_slice(&(head.len() as u64).to_le_bytes());
+        out.extend_from_slice(&head);
+        out.extend_from_slice(&data);
+        fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn reads_a_single_shard() {
+        let dir = std::env::temp_dir().join(format!("model-loader-st-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.safetensors");
+        write(
+            &path,
+            &[
+                ("a", &[2], &1.0f32.to_le_bytes().repeat(2)),
+                (
+                    "b",
+                    &[1, 2],
+                    &[2.0f32, 3.0]
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                ),
+            ],
+        );
+        let shard = SafeTensors::open(&path).unwrap();
+        let a = shard.tensor("a").unwrap();
+        assert_eq!(a.dtype, Dtype::F32);
+        assert_eq!(a.shape, &[2]);
+        assert_eq!(a.data.len(), 8);
+        assert!(shard.tensor("missing").is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn follows_a_shard_index() {
+        let dir = std::env::temp_dir().join(format!("model-loader-st-idx-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let one = dir.join("model-00001-of-00002.safetensors");
+        let two = dir.join("model-00002-of-00002.safetensors");
+        write(&one, &[("a", &[1], &1.0f32.to_le_bytes())]);
+        write(&two, &[("b", &[1], &2.0f32.to_le_bytes())]);
+        let index = serde_json::json!({
+            "weight_map": {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}
+        });
+        fs::write(dir.join("model.safetensors.index.json"), index.to_string()).unwrap();
+        let sharded = ShardedSafeTensors::open(&dir).unwrap();
+        assert_eq!(sharded.tensor("a").unwrap().data.len(), 4);
+        assert_eq!(sharded.tensor("b").unwrap().data.len(), 4);
+        assert_eq!(sharded.names().count(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
