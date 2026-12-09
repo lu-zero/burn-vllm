@@ -11,6 +11,6 @@ pub use error::{Error, LayoutError, ParseError, Result, ValidationError, ValueKi
 pub use ggml::{BlockLayout, GgmlType, dequant, dequant_to_vec, ksign, q3k_scale};
 pub use gguf::{Gguf, SplitNotice, TensorInfo, TensorSession, Value};
 pub use models::{
-    ContrastiveConfig, Inkling2Config, LlamaConfig, Qwen35Config, validate_contrastive,
-    validate_inkling2, validate_llama, validate_qwen35,
+    ContrastiveConfig, Inkling2Config, LlamaConfig, Qwen4Config, Qwen35Config,
+    validate_contrastive, validate_inkling2, validate_llama, validate_qwen4, validate_qwen35,
 };
