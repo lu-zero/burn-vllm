@@ -109,10 +109,13 @@ impl QuantX {
     }
 }
 
-/// ggml's `nearest_int`: round to nearest, ties to even (the magic-number trick).
+/// ggml's `nearest_int`: round to nearest, ties to even via the magic-number trick.
+/// The oracle's -O3 build fuses the caller's `iscale * x` into the constant add,
+/// so the product is taken as one FMA here too.
 #[inline]
-fn nearest_int(v: f32) -> i32 {
-    v.round_ties_even() as i32
+fn nearest_int_fused(scale: f32, v: f32) -> i32 {
+    let val = scale.mul_add(v, 12582912.0);
+    ((val.to_bits() & 0x007f_ffff) as i32) - 0x0040_0000
 }
 
 /// Per-256 Q8_K activation: `d`, signed codes, and the per-16 sums.
@@ -146,7 +149,7 @@ pub(crate) fn quantize_q8_k(x: &[f32]) -> Q8K {
         let iscale = -127.0f32 / max;
         let q = &mut out.qs[i * 256..(i + 1) * 256];
         for (o, &v) in q.iter_mut().zip(xb) {
-            *o = nearest_int(iscale * v).min(127) as i8;
+            *o = nearest_int_fused(iscale, v).min(127) as i8;
         }
         for j in 0..16 {
             let mut sum = 0i32;
