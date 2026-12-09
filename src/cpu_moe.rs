@@ -314,6 +314,37 @@ pub(crate) fn neon_gemv_q8_0_4(rep: &[u8], nblocks: usize, a: &Q8_0A) -> Option<
     neon::dotprod_available().then(|| unsafe { neon::gemv_q8_0_4(rep, nblocks, a) })
 }
 
+/// NEON integer sums for the 4-row GEMM's per-row f32 tail: `None` without DotProd.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn neon_gemm_row(ty: GgmlType, w: &[u8], q8: &Q8K) -> Option<f32> {
+    if !neon::dotprod_available() {
+        return None;
+    }
+    Some(unsafe {
+        match ty {
+            GgmlType::Q4K => neon::gemm_row_q4k(w, q8),
+            GgmlType::Q5K => neon::gemm_row_q5k(w, q8),
+            GgmlType::Q6K => neon::gemm_row_q6k(w, q8),
+            _ => return None,
+        }
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn neon_gemm_row_q8_0(w: &[u8], a: &Q8_0A) -> Option<f32> {
+    neon::dotprod_available().then(|| unsafe { neon::gemm_row_q8_0(w, a) })
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) fn neon_gemm_row(_ty: GgmlType, _w: &[u8], _q8: &Q8K) -> Option<f32> {
+    None
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) fn neon_gemm_row_q8_0(_w: &[u8], _a: &Q8_0A) -> Option<f32> {
+    None
+}
+
 #[cfg(not(target_arch = "aarch64"))]
 pub(crate) fn neon_gemv_q4k_8(_rep: &[u8], _nblocks: usize, _q8: &Q8K) -> Option<Vec<f32>> {
     None
@@ -2145,6 +2176,235 @@ mod neon {
                 vreinterpretq_s16_u16(vmovl_u8(vld1_u8(mins.as_ptr()))),
                 vmovl_s8(vld1_s8(scales.as_ptr())),
             )
+        }
+    }
+
+    #[inline]
+    fn f16_at(b: &[u8], off: usize) -> f32 {
+        f16::from_le_bytes([b[off], b[off + 1]]).to_f32()
+    }
+
+    /// Exact 32-element dot of 4-bit codes (low or high nibbles) with signed
+    /// bytes, as the GEMM tiles' integer vdots reduce to per row.
+    #[inline]
+    unsafe fn vdot32_nib(a: *const u8, b: *const i8, high: bool) -> i32 {
+        unsafe {
+            let m4b = vdupq_n_u8(0x0f);
+            let a0 = vld1q_u8(a);
+            let a1 = vld1q_u8(a.add(16));
+            let (x0, x1) = if high {
+                (vshrq_n_u8::<4>(a0), vshrq_n_u8::<4>(a1))
+            } else {
+                (vandq_u8(a0, m4b), vandq_u8(a1, m4b))
+            };
+            let acc = vdotq_s32(
+                vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(x0), vld1q_s8(b)),
+                vreinterpretq_s8_u8(x1),
+                vld1q_s8(b.add(16)),
+            );
+            vaddvq_s32(acc)
+        }
+    }
+
+    /// Exact 16-element dot of unsigned bytes with signed bytes.
+    #[inline]
+    unsafe fn vdot16_u8(a: *const u8, b: *const i8) -> i32 {
+        unsafe {
+            vaddvq_s32(vdotq_s32(
+                vdupq_n_s32(0),
+                vreinterpretq_s8_u8(vld1q_u8(a)),
+                vld1q_s8(b),
+            ))
+        }
+    }
+
+    /// Exact 32-element dot of unsigned bytes with signed bytes.
+    #[inline]
+    unsafe fn vdot32_u8(a: *const u8, b: *const i8) -> i32 {
+        unsafe {
+            let acc = vdotq_s32(
+                vdotq_s32(
+                    vdupq_n_s32(0),
+                    vreinterpretq_s8_u8(vld1q_u8(a)),
+                    vld1q_s8(b),
+                ),
+                vreinterpretq_s8_u8(vld1q_u8(a.add(16))),
+                vld1q_s8(b.add(16)),
+            );
+            vaddvq_s32(acc)
+        }
+    }
+
+    /// Q4_K row through the 4-row GEMM's f32 tail with NEON integer sums.
+    #[target_feature(enable = "dotprod")]
+    pub(super) unsafe fn gemm_row_q4k(w: &[u8], y: &Q8K) -> f32 {
+        unsafe {
+            let mut acc = 0.0f32;
+            for i in 0..y.d.len() {
+                let b = &w[i * 144..];
+                let q8 = y.qs.as_ptr().add(i * 256) as *const i8;
+                let (ut0, ut1, ut2) = (
+                    u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                    u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                    u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+                );
+                let km1 = 0x3f3f3f3fu32;
+                let km2 = 0x0f0f0f0fu32;
+                let km3 = 0x03030303u32;
+                let mins = [ut1 & km1, ((ut2 >> 4) & km2) | (((ut1 >> 6) & km3) << 4)];
+                let sc = [ut0 & km1, (ut2 & km2) | (((ut0 >> 6) & km3) << 4)];
+                let mut ia = 0i32;
+                for j in 0..4 {
+                    let q4 = b.as_ptr().add(16 + 32 * j);
+                    let lo = vdot32_nib(q4, q8.add(64 * j), false);
+                    let hi = vdot32_nib(q4, q8.add(64 * j + 32), true);
+                    ia += lo * (((sc[j / 2] >> (16 * (j % 2))) & 0xff) as i32);
+                    ia += hi * (((sc[j / 2] >> (16 * (j % 2) + 8)) & 0xff) as i32);
+                }
+                let mut bias = 0i32;
+                for g in 0..8 {
+                    let m = ((mins[g / 4] >> (8 * (g % 4))) & 0xff) as i32;
+                    let pair = (y.bsums[i * 16 + 2 * g] as i32)
+                        .wrapping_add(y.bsums[i * 16 + 2 * g + 1] as i32);
+                    bias = bias.wrapping_add(pair.wrapping_mul(m));
+                }
+                let d = y.d[i] * f16_at(b, 0);
+                let dmin = y.d[i] * f16_at(b, 2);
+                acc -= (bias as f32) * dmin;
+                acc += (ia as f32) * d;
+            }
+            acc
+        }
+    }
+
+    /// Q5_K row through the 4-row GEMM's f32 tail with NEON integer sums.
+    #[target_feature(enable = "dotprod")]
+    pub(super) unsafe fn gemm_row_q5k(w: &[u8], y: &Q8K) -> f32 {
+        unsafe {
+            let mut acc = 0.0f32;
+            for i in 0..y.d.len() {
+                let b = &w[i * 176..];
+                let q8 = y.qs.as_ptr().add(i * 256) as *const i8;
+                let (ut0, ut1, ut2) = (
+                    u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                    u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                    u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+                );
+                let km1 = 0x3f3f3f3fu32;
+                let km2 = 0x0f0f0f0fu32;
+                let km3 = 0x03030303u32;
+                let mins = [ut1 & km1, ((ut2 >> 4) & km2) | (((ut1 >> 6) & km3) << 4)];
+                let sc = [ut0 & km1, (ut2 & km2) | (((ut0 >> 6) & km3) << 4)];
+                let qh = b.as_ptr().add(16);
+                let one = vdupq_n_u8(1);
+                let two = vdupq_n_u8(2);
+                let m4b = vdupq_n_u8(0x0f);
+                let mut ia = 0i32;
+                for j in 0..4 {
+                    let q5 = b.as_ptr().add(48 + 32 * j);
+                    // group 2j takes qh bit 2j, group 2j+1 takes bit 2j+1
+                    let sh_lo = vdupq_n_s8(-(2 * j as i8));
+                    let sh_hi = vdupq_n_s8(-(2 * j as i8 + 1));
+                    for k in 0..2 {
+                        let qhv = vld1q_u8(qh.add(16 * k));
+                        let qhb_lo = vshlq_u8(qhv, sh_lo);
+                        let qhb_hi = vshlq_u8(qhv, sh_hi);
+                        let qv = vld1q_u8(q5.add(16 * k));
+                        let lo =
+                            vorrq_u8(vandq_u8(qv, m4b), vshlq_n_u8::<4>(vandq_u8(qhb_lo, one)));
+                        let hi =
+                            vorrq_u8(vshrq_n_u8::<4>(qv), vshlq_n_u8::<4>(vandq_u8(qhb_hi, one)));
+                        let bl = q8.add(64 * j + 16 * k) as *const i8;
+                        let bh = q8.add(64 * j + 32 + 16 * k) as *const i8;
+                        let dl = vaddvq_s32(vdotq_s32(
+                            vdupq_n_s32(0),
+                            vreinterpretq_s8_u8(lo),
+                            vld1q_s8(bl),
+                        ));
+                        let dh = vaddvq_s32(vdotq_s32(
+                            vdupq_n_s32(0),
+                            vreinterpretq_s8_u8(hi),
+                            vld1q_s8(bh),
+                        ));
+                        ia += dl * (((sc[j / 2] >> (16 * (j % 2))) & 0xff) as i32);
+                        ia += dh * (((sc[j / 2] >> (16 * (j % 2) + 8)) & 0xff) as i32);
+                    }
+                }
+                let mut bias = 0i32;
+                for g in 0..8 {
+                    let m = ((mins[g / 4] >> (8 * (g % 4))) & 0xff) as i32;
+                    let pair = (y.bsums[i * 16 + 2 * g] as i32)
+                        .wrapping_add(y.bsums[i * 16 + 2 * g + 1] as i32);
+                    bias = bias.wrapping_add(pair.wrapping_mul(m));
+                }
+                let d = y.d[i] * f16_at(b, 0);
+                let dmin = y.d[i] * f16_at(b, 2);
+                acc -= (bias as f32) * dmin;
+                acc += (ia as f32) * d;
+            }
+            acc
+        }
+    }
+
+    /// Q6_K row through the 4-row GEMM's f32 tail with NEON integer sums.
+    #[target_feature(enable = "dotprod")]
+    pub(super) unsafe fn gemm_row_q6k(w: &[u8], y: &Q8K) -> f32 {
+        unsafe {
+            let mut sum = 0.0f32;
+            for i in 0..y.d.len() {
+                let b = &w[i * 210..];
+                let q8 = y.qs.as_ptr().add(i * 256) as *const i8;
+                let mut isum = 0i32;
+                let mut si = 0usize;
+                for j in 0..2 {
+                    let qh = b.as_ptr().add(128 + 32 * j);
+                    let q6 = b.as_ptr().add(64 * j);
+                    for half in 0..2 {
+                        // four 16-value groups per half
+                        for t in 0..4 {
+                            let mut bytes = [0u8; 16];
+                            for k in 0..16 {
+                                let qhb = *qh.add(k + 16 * (t % 2));
+                                let low = if half == 0 {
+                                    *q6.add(16 * t + k) & 0xf
+                                } else {
+                                    *q6.add(16 * t + k) >> 4
+                                };
+                                bytes[k] = low | (((qhb >> (2 * (t / 2) + 4 * half)) & 3) << 4);
+                            }
+                            let h = vdot16_u8(bytes.as_ptr(), q8.add(128 * j + 64 * half + 16 * t));
+                            isum +=
+                                h * (bytemuck::cast_slice::<u8, i8>(&b[192..208])[si + t] as i32);
+                        }
+                        si += 4;
+                    }
+                }
+                let mut isum_mins = 0i32;
+                for (j, sc) in bytemuck::cast_slice::<u8, i8>(&b[192..208])
+                    .iter()
+                    .enumerate()
+                {
+                    isum_mins += (y.bsums[i * 16 + j] as i32) * (*sc as i32);
+                }
+                let scale = f16_at(b, 208) * y.d[i];
+                sum += ((isum - 32 * isum_mins) as f32) * scale;
+            }
+            sum
+        }
+    }
+
+    /// Q8_0 row through the 4-row GEMM's f32 tail with NEON integer sums.
+    #[target_feature(enable = "dotprod")]
+    pub(super) unsafe fn gemm_row_q8_0(w: &[u8], a: &Q8_0A) -> f32 {
+        unsafe {
+            let mut acc = 0.0f32;
+            for b in 0..a.d.len() {
+                let wb = &w[b * 34..];
+                let ap = a.qs.as_ptr().add(b * 32) as *const i8;
+                let sumi = vdot32_u8(wb.as_ptr().add(2), ap);
+                acc = (sumi as f32).mul_add(f16_at(wb, 0) * a.d[b], acc);
+            }
+            acc
         }
     }
 
