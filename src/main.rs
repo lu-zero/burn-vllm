@@ -12,6 +12,7 @@ mod imageproc;
 mod inkling2;
 mod kernels;
 mod kolibri;
+mod kq_tile;
 mod model;
 mod q8k;
 mod quant;
