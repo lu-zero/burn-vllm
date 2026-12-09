@@ -190,7 +190,13 @@ fn run_qwen35_cpu(args: &Cli, gguf: &model_loader::Gguf) -> Result<()> {
         } else {
             generate::chat_prompt([("user", raw_prompt.as_str())], !args.no_think)
         };
-        let prompt = tok.encode(&text)?;
+        let prompt = match std::env::var("QWEN35_PROMPT_IDS") {
+            Ok(v) => v
+                .split(',')
+                .filter_map(|t| t.trim().parse::<u32>().ok())
+                .collect(),
+            Err(_) => tok.encode(&text)?,
+        };
         if args.prompts.len() > 1 {
             eprintln!(
                 "--- prompt {}: {} tokens {:?} ---",
@@ -446,7 +452,13 @@ fn main() -> Result<()> {
         } else {
             generate::chat_prompt([("user", raw_prompt.as_str())], !args.no_think)
         };
-        let prompt = tok.encode(&text)?;
+        let prompt = match std::env::var("QWEN35_PROMPT_IDS") {
+            Ok(v) => v
+                .split(',')
+                .filter_map(|t| t.trim().parse::<u32>().ok())
+                .collect(),
+            Err(_) => tok.encode(&text)?,
+        };
         if args.prompts.len() > 1 {
             eprintln!("--- prompt {}: {} tokens ---", pi + 1, prompt.len());
         } else {

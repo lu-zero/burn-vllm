@@ -1281,6 +1281,14 @@ enum DotMode {
 
 static DOT_MODE: AtomicU8 = AtomicU8::new(0);
 
+/// Whether the ubatch is long enough for llama.cpp's tiled flash attention
+/// (`neq1 >= Q_TILE_SZ`, 64): a different softmax / GEMM arithmetic.
+static ATTN_TILED: AtomicU8 = AtomicU8::new(0);
+
+fn attn_tiled() -> bool {
+    ATTN_TILED.load(Ordering::Relaxed) == 1
+}
+
 fn dot_mode() -> DotMode {
     if DOT_MODE.load(Ordering::Relaxed) == DotMode::Gemm as u8 {
         DotMode::Gemm
@@ -1720,6 +1728,11 @@ impl<'a> Model<'a> {
             let mut vkq = vec![0.0f32; hd];
             let mut m = f32::NEG_INFINITY;
             let mut s_sum = 0.0f32;
+            if attn_tiled() {
+                out[h * hd..(h + 1) * hd]
+                    .copy_from_slice(&self.attn_row_tiled(kc, vc, qh, kv_head, pos, nkv, hd));
+                continue;
+            }
             for ic in 0..n_kv {
                 let off = (ic * nkv + kv_head) * hd;
                 let mut s = dot_kv_f32_exact(&kc[off..off + hd], qh);
@@ -1752,6 +1765,80 @@ impl<'a> Model<'a> {
         let res = matvec(&w.out, &out);
         dump(&format!("attn_output-{li}"), &res);
         Ok(res)
+    }
+
+    /// One query row of llama.cpp's tiled flash attention
+    /// (`ggml_compute_forward_flash_attn_ext_tiled`): per 64-key tile, a
+    /// sequential-FMA Q·K dot, tile-wise online softmax with the polynomial
+    /// `expf`, and a sequential-FMA V accumulation. Each row's arithmetic is
+    /// independent, so it is reproduced here one row at a time.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_row_tiled(
+        &self,
+        kc: &[f32],
+        vc: &[f32],
+        qh: &[f32],
+        kv_head: usize,
+        pos: usize,
+        nkv: usize,
+        hd: usize,
+    ) -> Vec<f32> {
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let mut vkq = vec![0.0f32; hd];
+        let mut m = f32::NEG_INFINITY;
+        let mut s_sum = 0.0f32;
+        let mut ic = 0usize;
+        while ic <= pos {
+            let kv_tile = (pos + 1 - ic).min(64);
+            // KQ = Q·K over the tile, sequential FMA per (query, key).
+            let mut kq = [f32::NEG_INFINITY; 64];
+            for (tk, k) in kq.iter_mut().enumerate().take(kv_tile) {
+                let off = ((ic + tk) * nkv + kv_head) * hd;
+                let mut acc = 0.0f32;
+                for dk in 0..hd {
+                    acc = kc[off + dk].mul_add(qh[dk], acc);
+                }
+                *k = acc * scale;
+            }
+            let tile_max = kq.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+            if tile_max == f32::NEG_INFINITY {
+                ic += 64;
+                continue;
+            }
+            let mold = m;
+            let mnew = mold.max(tile_max);
+            if mnew > mold {
+                let ms = (mold - mnew).exp();
+                scale_f32_exact(&mut vkq, ms);
+                s_sum *= ms;
+            }
+            m = mnew;
+            // softmax tile: polynomial exp, 4-lane tree sums in a double.
+            let mut e = [0.0f32; 64];
+            let mut sum = 0.0f64;
+            for i in (0..64).step_by(4) {
+                let mut vals = [0.0f32; 4];
+                for (l, v) in vals.iter_mut().enumerate() {
+                    *v = expf_poly(kq[i + l] - m);
+                }
+                e[i..i + 4].copy_from_slice(&vals);
+                sum += hsum_f32x4(vals) as f64;
+            }
+            s_sum = ((s_sum as f64) + sum) as f32;
+            // V accumulation: per output lane, sequential FMA over the tile.
+            for (dv, o) in vkq.iter_mut().enumerate() {
+                let mut acc = *o;
+                for (tk, &ev) in e.iter().enumerate().take(kv_tile) {
+                    let off = ((ic + tk) * nkv + kv_head) * hd;
+                    acc = vc[off + dv].mul_add(ev, acc);
+                }
+                *o = acc;
+            }
+            ic += 64;
+        }
+        let s_inv = if s_sum == 0.0 { 0.0 } else { 1.0 / s_sum };
+        scale_f32_exact(&mut vkq, s_inv);
+        vkq
     }
 
     fn linear_attn(
@@ -1904,6 +1991,12 @@ impl<'a> Model<'a> {
             let ffn_res = cur.clone();
             let xn2 = phase::time(4, || rms_norm_w(&cur, layer.post_norm, cfg.eps));
             dump(&format!("attn_post_norm-{il}"), &xn2);
+            // The last layer is cropped to the output rows before its FFN, so for
+            // the last token the FFN matvecs are single-row GEMVs.
+            let saved_mode = dot_mode();
+            if want_logits && il + 1 == self.layers.len() {
+                set_dot_mode(DotMode::Gemv);
+            }
             let g = matvec(&layer.ffn_gate, &xn2);
             let u = matvec(&layer.ffn_up, &xn2);
             let act: Vec<f32> = g
@@ -1913,6 +2006,7 @@ impl<'a> Model<'a> {
                 .map(|(s, &uv)| s * uv)
                 .collect();
             let d = matvec(&layer.ffn_down, &act);
+            set_dot_mode(saved_mode);
             dump(&format!("ffn_out-{il}"), &d);
             cur = d.iter().zip(&ffn_res).map(|(a, b)| a + b).collect();
             dump(&format!("post_ffn-{il}"), &cur);
@@ -1941,6 +2035,9 @@ impl<'a> Model<'a> {
         ensure!(!tokens.is_empty(), "qwen35: empty batch");
         let n = tokens.len();
         let n_gemm = gemm_rows(n);
+        // llama.cpp tiles the flash attention at 64 query rows; the exact
+        // arithmetic switches there even though the result is row-separable.
+        ATTN_TILED.store(u8::from(n >= 64), Ordering::Relaxed);
         let mut logits = Vec::new();
         for (t, &tok) in tokens.iter().enumerate() {
             DUMP_TOKEN.store(t, Ordering::Relaxed);
@@ -2049,6 +2146,7 @@ mod tests {
 
     /// The NEON kernels must reproduce the scalar reference bit for bit, on random
     /// data and on the edge patterns (zeros, saturated codes, extreme scales).
+
     #[test]
     fn prefill_row_split_matches_llama_cpp() {
         // forward_mul_mat_one_chunk: gemm for `nrows - nrows % 4` when nrows > 3.
@@ -2105,7 +2203,7 @@ mod tests {
     }
 
     #[test]
-    fn batched_prefill_matches_sequential_predictions() {
+    fn batched_prefill_predicts_the_oracle_tokens() {
         let path = "/mnt/models/unsloth-qwen3.5-0.8B-gguf/Qwen3.5-0.8B-Q4_K_M.gguf";
         if !std::path::Path::new(path).exists() {
             eprintln!("skipping: Qwen3.5 GGUF not present");
@@ -2113,14 +2211,6 @@ mod tests {
         }
         let g = Gguf::open(path).unwrap();
         let model = Model::new(&g).unwrap();
-        let prompt = [760u32, 6511, 314, 9338, 369];
-        let mut st_seq = State::new(&model.cfg);
-        let mut seq = Vec::new();
-        for &t in &prompt {
-            seq = model.forward(&mut st_seq, t).unwrap();
-        }
-        let mut st_batch = State::new(&model.cfg);
-        let batched = model.forward_batch(&mut st_batch, &prompt).unwrap();
         let argmax = |v: &[f32]| {
             v.iter()
                 .enumerate()
@@ -2128,7 +2218,18 @@ mod tests {
                 .unwrap()
                 .0
         };
-        assert_eq!(argmax(&seq), argmax(&batched));
+        // "Hello": the oracle's greedy continuation is 11, 271.
+        let mut st = State::new(&model.cfg);
+        let l0 = model.forward_batch(&mut st, &[9419]).unwrap();
+        assert_eq!(argmax(&l0), 11);
+        let l1 = model.forward(&mut st, 11).unwrap();
+        assert_eq!(argmax(&l1), 271);
+        // "The capital of France is": the oracle's next token is 279.
+        let mut st = State::new(&model.cfg);
+        let l = model
+            .forward_batch(&mut st, &[760, 6511, 314, 9338, 369])
+            .unwrap();
+        assert_eq!(argmax(&l), 279);
         // A one-token batch is the plain decode path, bit for bit.
         let mut st_a = State::new(&model.cfg);
         let one_batch = model.forward_batch(&mut st_a, &[9419]).unwrap();
