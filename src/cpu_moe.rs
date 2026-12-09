@@ -1509,6 +1509,7 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 mod neon {
 
+
     /// Widening load of four F16 values as F32 (`vcvt_f32_f16(vld1_f16(..))`;
     /// the F16 load intrinsic is still unstable, the conversion is exact either way).
     #[inline]
