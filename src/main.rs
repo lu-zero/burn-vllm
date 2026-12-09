@@ -176,7 +176,7 @@ fn main() -> Result<()> {
     env_logger::init();
     enable_kernel_cache();
     let model_path = args.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into());
-    let gguf = model_loader::Gguf::open(&model_path)?;
+    let gguf = lm_loader::Gguf::open(&model_path)?;
     // Inkling-2 runs entirely on the CPU path with native quantized dots; creating a GPU
     // device here would fail on hosts without CUDA/wgpu before we ever reach the model.
     if gguf.architecture()? == "inkling2_loop" {

@@ -9,7 +9,7 @@ use crate::gpu::{Buf, Gpu, QWeight};
 use crate::imageproc::{self, PreparedImage};
 use crate::quant;
 use anyhow::{Context, Result, ensure};
-use model_loader::{ContrastiveConfig, Gguf, TensorInfo, TensorSession, validate_contrastive};
+use lm_loader::{ContrastiveConfig, Gguf, TensorInfo, TensorSession, validate_contrastive};
 use std::path::Path;
 
 /// Minimum rows before a linear switches from the streamed kernel to the GEMM path.

@@ -57,12 +57,12 @@ use crate::kernels::{MOE_DESC, MOE_MAXM};
 use crate::quant::{self, fmt};
 use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, RadixTree};
 use anyhow::{Context, Result, bail, ensure};
-use model_loader::{Gguf, TensorInfo, TensorSession, ValidationError};
+use lm_loader::{Gguf, TensorInfo, TensorSession, ValidationError};
 use rayon::prelude::*;
 use std::sync::Arc;
 use std::time::Instant;
 
-pub use model_loader::Qwen35Config as Config;
+pub use lm_loader::Qwen35Config as Config;
 
 /// Kolibri 1.1 GGUFs report `general.architecture=kolibri1` (the converter uses
 /// no distinct 1.1 arch string), but carry 1.1-only metadata. Refuse them by

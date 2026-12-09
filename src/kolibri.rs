@@ -8,7 +8,7 @@
 use crate::cpu_moe::{QuantX, dot_q8};
 use crate::quant::GgmlType;
 use anyhow::{Result, ensure};
-use model_loader::{Gguf, TensorInfo};
+use lm_loader::{Gguf, TensorInfo};
 use rayon::prelude::*;
 
 fn dims<'a>(g: &'a Gguf, name: &str, want: &[u64]) -> Result<&'a TensorInfo> {

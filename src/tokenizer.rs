@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
-use model_loader::Gguf;
+use lm_loader::Gguf;
 use std::collections::HashMap;
 
 const QWEN35_PRE: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";

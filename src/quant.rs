@@ -15,8 +15,8 @@
 //! - `NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ4_NL`: host-dequantized into F32 words like `Q5_1`.
 
 use half::f16;
-use model_loader::iq_grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID};
-pub use model_loader::{GgmlType, dequant, ksign, q3k_scale};
+use lm_loader::iq_grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID};
+pub use lm_loader::{GgmlType, dequant, ksign, q3k_scale};
 use rayon::prelude::*;
 
 /// The comptime format id the CubeCL kernels dispatch on.
