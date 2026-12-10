@@ -8,6 +8,7 @@ mod inkling2;
 mod kernels;
 mod kolibri;
 mod model;
+mod q8k;
 mod qwen4;
 mod quant;
 mod radix;
