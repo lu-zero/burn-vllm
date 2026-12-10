@@ -178,6 +178,327 @@ struct SpecMeta {
     act: Act,
 }
 
+/// Fixed worker pool for the row-parallel matvec batches.
+///
+/// rayon re-enters its scheduler (and crossbeam-epoch's reclamation domain) for
+/// every split and steal, and a batch dispatch happens hundreds of times per
+/// token, so that bookkeeping ends up a large fraction of the profile. Here the
+/// workers stay alive across dispatches: the caller publishes one job, bumps a
+/// generation counter, and everybody (caller included) pulls row batches from a
+/// shared atomic cursor until it is exhausted.
+mod rowpool {
+    use std::any::Any;
+    use std::cell::RefCell;
+    use std::panic::{self, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::thread::{self, JoinHandle};
+
+    use half::f16;
+
+    use super::{Act, MatSpec, SpecMeta, dot_kquant_row, row_dot_exact};
+
+    /// Never exceed this many threads, however many CPUs the host reports.
+    const MAX_THREADS: usize = 32;
+    /// Aim for this many row batches per thread: enough for balance without
+    /// making the shared cursor a contention point.
+    const BATCHES_PER_THREAD: usize = 4;
+
+    pub(super) struct RowJob<'a> {
+        pub specs: &'a [MatSpec<'a>],
+        pub meta: &'a [SpecMeta],
+        pub spec_of_row: &'a [usize],
+        pub flat: *mut f32,
+        pub n: usize,
+        pub rows: usize,
+        pub max_cols: usize,
+    }
+
+    // Each row writes only `flat[row*n..(row+1)*n]`, so no two workers ever
+    // touch the same element even though they share the base pointer.
+    unsafe impl Sync for RowJob<'_> {}
+    unsafe impl Send for RowJob<'_> {}
+
+    impl RowJob<'_> {
+        /// Rows `start..end` all belong to spec `si`: the activation match and
+        /// the per-spec constants are hoisted out of the row loop.
+        #[inline]
+        fn segment(&self, si: usize, start: usize, end: usize, w: &mut [f32]) {
+            let s = &self.specs[si];
+            let m = &self.meta[si];
+            match &m.act {
+                Act::Exact(xa) => {
+                    for row in start..end {
+                        let r = row - m.start;
+                        crate::quant::dequant(
+                            s.ty,
+                            &s.raw[r * m.rb..(r + 1) * m.rb],
+                            &mut w[..s.cols],
+                        )
+                        .expect("validated matrix row");
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(self.flat.add(row * self.n), self.n)
+                        };
+                        for (ti, d) in dst.iter_mut().enumerate() {
+                            *d = row_dot_exact(&w[..s.cols], &xa[ti * s.cols..(ti + 1) * s.cols]);
+                        }
+                    }
+                }
+                Act::K(blocks) => {
+                    let nb = s.cols / 256;
+                    for row in start..end {
+                        let r = row - m.start;
+                        let row_raw = &s.raw[r * m.rb..(r + 1) * m.rb];
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(self.flat.add(row * self.n), self.n)
+                        };
+                        for (ti, d) in dst.iter_mut().enumerate() {
+                            *d = dot_kquant_row(s.ty, row_raw, &blocks[ti * nb..(ti + 1) * nb]);
+                        }
+                    }
+                }
+                Act::Q8_0(blocks) => {
+                    let nb = s.cols / 32;
+                    for row in start..end {
+                        let r = row - m.start;
+                        let row_raw = &s.raw[r * m.rb..(r + 1) * m.rb];
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(self.flat.add(row * self.n), self.n)
+                        };
+                        for (ti, d) in dst.iter_mut().enumerate() {
+                            let mut acc = 0.0f32;
+                            for j in 0..nb {
+                                let wb = &row_raw[j * 34..];
+                                let dw = f16::from_le_bytes([wb[0], wb[1]]).to_f32();
+                                let (dx, qx) = &blocks[ti * nb + j];
+                                let mut sumi = 0i32;
+                                for l in 0..32 {
+                                    sumi += wb[2 + l] as i8 as i32 * qx[l] as i32;
+                                }
+                                acc += dw * dx * sumi as f32;
+                            }
+                            *d = acc;
+                        }
+                    }
+                }
+                Act::DotQ8(qx, xa) => {
+                    for row in start..end {
+                        let r = row - m.start;
+                        let row_raw = &s.raw[r * m.rb..(r + 1) * m.rb];
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(self.flat.add(row * self.n), self.n)
+                        };
+                        for (ti, d) in dst.iter_mut().enumerate() {
+                            *d = crate::cpu_moe::dot_q8(
+                                s.ty,
+                                row_raw,
+                                &qx[ti],
+                                &xa[ti * s.cols..(ti + 1) * s.cols],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        fn run(&self, w: &mut Vec<f32>, next: &AtomicUsize, threads: usize) {
+            if w.len() < self.max_cols {
+                w.resize(self.max_cols, 0.0);
+            }
+            let batch = (self.rows / (threads * BATCHES_PER_THREAD)).clamp(1, 64);
+            loop {
+                let start = next.fetch_add(batch, Ordering::Relaxed);
+                if start >= self.rows {
+                    break;
+                }
+                let end = (start + batch).min(self.rows);
+                let mut row = start;
+                while row < end {
+                    let si = self.spec_of_row[row];
+                    let seg_end = end.min(self.meta[si].start + self.specs[si].rows);
+                    self.segment(si, row, seg_end, w);
+                    row = seg_end;
+                }
+            }
+        }
+    }
+
+    struct Inner {
+        generation: Padded<AtomicU64>,
+        next_row: Padded<AtomicUsize>,
+        done: Padded<AtomicUsize>,
+        /// `*const RowJob` as a usize; valid until `done` reaches `workers`.
+        job: Padded<AtomicUsize>,
+        /// Thread waiting for the current dispatch, tagged with its generation
+        /// so a straggler from the previous dispatch cannot consume it.
+        caller: Mutex<Option<(u64, thread::Thread)>>,
+        panic: Mutex<Option<Box<dyn Any + Send>>>,
+        workers: usize,
+    }
+
+    /// Keep each hot atomic on its own cache line: the caller polls `done`
+    /// while every worker hammers `next_row`, and sharing a line turns those
+    /// loads into a coherence storm.
+    #[repr(align(64))]
+    struct Padded<T>(T);
+
+    impl<T> std::ops::Deref for Padded<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.0
+        }
+    }
+
+    struct Pool {
+        inner: Arc<Inner>,
+        handles: Vec<JoinHandle<()>>,
+    }
+
+    fn thread_count() -> usize {
+        std::env::var("BURN_CPU_THREADS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .or_else(|| std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse().ok()))
+            .or_else(|| thread::available_parallelism().ok().map(|n| n.get()))
+            .unwrap_or(8)
+            .clamp(1, MAX_THREADS)
+    }
+
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    /// Serializes dispatches: there is one published job at a time.
+    static GATE: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        static CALLER_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct DoneGuard<'a> {
+        inner: &'a Inner,
+        generation: u64,
+    }
+    impl Drop for DoneGuard<'_> {
+        fn drop(&mut self) {
+            if self.inner.done.fetch_add(1, Ordering::Release) + 1 != self.inner.workers {
+                return;
+            }
+            let mut slot = self.inner.caller.lock().unwrap();
+            if slot.as_ref().is_some_and(|(g, _)| *g == self.generation) {
+                let (_, t) = slot.take().unwrap();
+                drop(slot);
+                t.unpark();
+            }
+        }
+    }
+
+    impl Pool {
+        fn new(threads: usize) -> Self {
+            // The caller participates, so only `threads - 1` extra threads.
+            let workers = threads - 1;
+            let inner = Arc::new(Inner {
+                generation: Padded(AtomicU64::new(0)),
+                next_row: Padded(AtomicUsize::new(0)),
+                done: Padded(AtomicUsize::new(0)),
+                job: Padded(AtomicUsize::new(0)),
+                caller: Mutex::new(None),
+                panic: Mutex::new(None),
+                workers,
+            });
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let inner = Arc::clone(&inner);
+                handles.push(
+                    thread::Builder::new()
+                        .name("qwen4-row".into())
+                        .spawn(move || worker(inner))
+                        .expect("spawn row worker"),
+                );
+            }
+            Pool { inner, handles }
+        }
+
+        fn run(&self, job: &RowJob<'_>) {
+            let _gate = GATE.lock().unwrap();
+            let inner = &*self.inner;
+            inner.next_row.store(0, Ordering::Relaxed);
+            inner.done.store(0, Ordering::Relaxed);
+            inner
+                .job
+                .store(std::ptr::from_ref(job) as usize, Ordering::Release);
+            let generation = inner.generation.load(Ordering::Relaxed) + 1;
+            *inner.caller.lock().unwrap() = Some((generation, thread::current()));
+            inner.generation.fetch_add(1, Ordering::Release);
+            for h in &self.handles {
+                h.thread().unpark();
+            }
+            let result = CALLER_SCRATCH.with(|s| {
+                let mut w = s.borrow_mut();
+                panic::catch_unwind(AssertUnwindSafe(|| {
+                    job.run(&mut w, &inner.next_row, inner.workers + 1)
+                }))
+            });
+            let mut spins = 0u32;
+            while inner.done.load(Ordering::Acquire) < inner.workers {
+                if spins < 1024 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    thread::park();
+                    spins = 0;
+                }
+            }
+            // Every worker has stopped touching `job`, so it may be dropped.
+            std::hint::black_box(job);
+            let worker_panic = inner.panic.lock().unwrap().take();
+            if let Some(p) = worker_panic {
+                panic::resume_unwind(p);
+            }
+            if let Err(p) = result {
+                panic::resume_unwind(p);
+            }
+        }
+    }
+
+    fn worker(inner: Arc<Inner>) {
+        let mut w: Vec<f32> = Vec::new();
+        let mut seen = 0u64;
+        loop {
+            let mut spins = 0u32;
+            loop {
+                let g = inner.generation.load(Ordering::Acquire);
+                if g != seen {
+                    seen = g;
+                    break;
+                }
+                if spins < 64 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    thread::park();
+                    spins = 0;
+                }
+            }
+            let job = unsafe { &*(inner.job.load(Ordering::Acquire) as *const RowJob<'_>) };
+            let guard = DoneGuard {
+                inner: &inner,
+                generation: seen,
+            };
+            let res = panic::catch_unwind(AssertUnwindSafe(|| {
+                job.run(&mut w, &inner.next_row, inner.workers + 1)
+            }));
+            if let Err(p) = res
+                && let Ok(mut slot) = inner.panic.lock()
+            {
+                slot.get_or_insert(p);
+            }
+            drop(guard);
+        }
+    }
+
+    pub(super) fn run(job: &RowJob<'_>) {
+        POOL.get_or_init(|| Pool::new(thread_count())).run(job);
+    }
+}
+
 /// Run a batch of matrix-vector products in one rayon dispatch.
 ///
 /// Every row of every spec is an independent dot product, so batching changes
@@ -188,7 +509,6 @@ struct SpecMeta {
 /// (integer dot, block scale, f32 accumulation); everything else dequantizes
 /// and reduces in f64. `QWEN4_F64=1` restores the f64 path for all types.
 fn dispatch_specs(specs: &[MatSpec<'_>]) -> Result<Vec<Vec<f32>>> {
-    use rayon::prelude::*;
     ensure!(!specs.is_empty(), "empty matvec batch");
     let mut meta = Vec::with_capacity(specs.len());
     let mut total_rows = 0usize;
@@ -229,59 +549,16 @@ fn dispatch_specs(specs: &[MatSpec<'_>]) -> Result<Vec<Vec<f32>>> {
         spec_of_row.extend(std::iter::repeat_n(si, s.rows));
     }
     let mut flat = vec![0.0f32; total_rows * n];
-    flat.par_chunks_mut(n)
-        .enumerate()
-        .for_each_init(|| vec![0.0f32; max_cols], |w, (row, dst)| {
-            let si = spec_of_row[row];
-            let s = &specs[si];
-            let m = &meta[si];
-            let r = row - m.start;
-            match &m.act {
-                Act::Exact(xa) => {
-                    crate::quant::dequant(s.ty, &s.raw[r * m.rb..(r + 1) * m.rb], &mut w[..s.cols])
-                        .expect("validated matrix row");
-                    for (ti, d) in dst.iter_mut().enumerate() {
-                        *d = row_dot_exact(&w[..s.cols], &xa[ti * s.cols..(ti + 1) * s.cols]);
-                    }
-                }
-                Act::K(blocks) => {
-                    let nb = s.cols / 256;
-                    let row_raw = &s.raw[r * m.rb..(r + 1) * m.rb];
-                    for (ti, d) in dst.iter_mut().enumerate() {
-                        *d = dot_kquant_row(s.ty, row_raw, &blocks[ti * nb..(ti + 1) * nb]);
-                    }
-                }
-                Act::Q8_0(blocks) => {
-                    let nb = s.cols / 32;
-                    let row_raw = &s.raw[r * m.rb..(r + 1) * m.rb];
-                    for (ti, d) in dst.iter_mut().enumerate() {
-                        let mut acc = 0.0f32;
-                        for j in 0..nb {
-                            let wb = &row_raw[j * 34..];
-                            let dw = f16::from_le_bytes([wb[0], wb[1]]).to_f32();
-                            let (dx, qx) = &blocks[ti * nb + j];
-                            let mut sumi = 0i32;
-                            for l in 0..32 {
-                                sumi += wb[2 + l] as i8 as i32 * qx[l] as i32;
-                            }
-                            acc += dw * dx * sumi as f32;
-                        }
-                        *d = acc;
-                    }
-                }
-                Act::DotQ8(qx, xa) => {
-                    let row_raw = &s.raw[r * m.rb..(r + 1) * m.rb];
-                    for (ti, d) in dst.iter_mut().enumerate() {
-                        *d = crate::cpu_moe::dot_q8(
-                            s.ty,
-                            row_raw,
-                            &qx[ti],
-                            &xa[ti * s.cols..(ti + 1) * s.cols],
-                        );
-                    }
-                }
-            }
-        });
+    let job = rowpool::RowJob {
+        specs,
+        meta: &meta,
+        spec_of_row: &spec_of_row,
+        flat: flat.as_mut_ptr(),
+        n,
+        rows: total_rows,
+        max_cols,
+    };
+    rowpool::run(&job);
     let mut outs = Vec::with_capacity(specs.len());
     let mut off = 0usize;
     for s in specs {
