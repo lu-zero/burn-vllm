@@ -79,57 +79,97 @@ fn softplus(x: f32) -> f32 {
     if x > 20.0 { x } else { x.exp().ln_1p() }
 }
 
-/// Matrix-vector product over a flat F32 weight matrix (row-major, `rows` rows).
-fn matvec_f32(w: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
-    assert_eq!(w.len(), rows * cols);
-    use rayon::prelude::*;
-    (0..rows)
-        .into_par_iter()
-        .map(|r| {
-            w[r * cols..(r + 1) * cols]
-                .iter()
-                .zip(x)
-                .map(|(a, b)| (*a as f64) * (*b as f64))
-                .sum::<f64>() as f32
-        })
-        .collect()
+/// One matrix-vector product in a batched dispatch: `rows` output rows of
+/// `cols` weights each, dotted against `x` (`[cols, n]`, token-major).
+struct MatSpec<'a> {
+    ty: GgmlType,
+    raw: &'a [u8],
+    rows: usize,
+    cols: usize,
+    x: &'a [f32],
 }
 
-/// Matrix-vector product over a GGUF weight row slice.
+/// The exact per-row dot: dequantized weights times activations, summed in f64.
+#[inline]
+fn row_dot_exact(w: &[f32], x: &[f32]) -> f32 {
+    w.iter()
+        .zip(x)
+        .map(|(a, b)| (*a as f64) * (*b as f64))
+        .sum::<f64>() as f32
+}
+
+/// Run a batch of matrix-vector products in one rayon dispatch.
 ///
-/// By default every row is dequantized exactly and dotted in f32, matching
-/// llama.cpp's math as closely as a scalar port can. `QWEN4_Q8_DOT` switches to
-/// the faster (but lossy) per-32 Q8 activation path.
-fn matvec_gguf(ty: GgmlType, raw: &[u8], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
-    let xa = quantize_act(ty, x);
-    let x = &xa[..];
-    if ty == GgmlType::F32 {
-        let w: &[f32] = bytemuck::cast_slice(&raw[..rows * cols * 4]);
-        return matvec_f32(w, rows, cols, x);
-    }
-    let rb = ty.row_bytes(cols).expect("validated matrix row width");
-    if std::env::var_os("QWEN4_Q8_DOT").is_some() {
-        let qx = crate::cpu_moe::QuantX::from_f32(x);
-        return (0..rows)
-            .into_par_iter()
-            .map(|r| crate::cpu_moe::dot_q8(ty, &raw[r * rb..(r + 1) * rb], &qx, x))
-            .collect();
-    }
+/// Every row of every spec is an independent dot product, so batching changes
+/// only who computes a row, never how: each row is still dequantized and
+/// reduced exactly as a single-spec dispatch did.
+fn dispatch_specs(specs: &[MatSpec<'_>]) -> Result<Vec<Vec<f32>>> {
     use rayon::prelude::*;
-    (0..rows)
-        .into_par_iter()
-        .map_init(
-            || vec![0.0f32; cols],
-            |w, r| {
-                crate::quant::dequant(ty, &raw[r * rb..(r + 1) * rb], w)
-                    .expect("validated matrix row");
-                w.iter()
-                    .zip(x)
-                    .map(|(a, b)| (*a as f64) * (*b as f64))
-                    .sum::<f64>() as f32
-            },
-        )
-        .collect()
+    ensure!(!specs.is_empty(), "empty matvec batch");
+    let mut meta = Vec::with_capacity(specs.len());
+    let mut total_rows = 0usize;
+    let mut max_cols = 0usize;
+    for s in specs {
+        ensure!(
+            s.cols > 0 && s.x.len().is_multiple_of(s.cols),
+            "input {} is not a multiple of {}",
+            s.x.len(),
+            s.cols
+        );
+        let n = s.x.len() / s.cols;
+        let rb = s.ty.row_bytes(s.cols)?;
+        ensure!(
+            s.raw.len() >= s.rows * rb,
+            "{} bytes for {} rows of {} bytes ({:?})",
+            s.raw.len(),
+            s.rows,
+            rb,
+            s.ty
+        );
+        meta.push((rb, n, total_rows, quantize_act(s.ty, s.x)));
+        total_rows += s.rows;
+        max_cols = max_cols.max(s.cols);
+    }
+    let n = meta[0].1;
+    ensure!(meta.iter().all(|m| m.1 == n), "matvec batch mixes token counts");
+    let mut spec_of_row = Vec::with_capacity(total_rows);
+    for (si, s) in specs.iter().enumerate() {
+        spec_of_row.extend(std::iter::repeat_n(si, s.rows));
+    }
+    let mut flat = vec![0.0f32; total_rows * n];
+    flat.par_chunks_mut(n)
+        .enumerate()
+        .for_each_init(|| vec![0.0f32; max_cols], |w, (row, dst)| {
+            let si = spec_of_row[row];
+            let s = &specs[si];
+            let (rb, _, start, xa) = &meta[si];
+            let r = row - *start;
+            crate::quant::dequant(s.ty, &s.raw[r * *rb..(r + 1) * *rb], &mut w[..s.cols])
+                .expect("validated matrix row");
+            for (ti, d) in dst.iter_mut().enumerate() {
+                *d = row_dot_exact(&w[..s.cols], &xa[ti * s.cols..(ti + 1) * s.cols]);
+            }
+        });
+    let mut outs = Vec::with_capacity(specs.len());
+    let mut off = 0usize;
+    for s in specs {
+        let len = s.rows * n;
+        let mut o = flat[off..off + len].to_vec();
+        if n > 1 {
+            // ggml's [rows, n] layout is rows-fastest, i.e. token-major after
+            // the transpose; every caller indexes a token's rows contiguously.
+            let mut tm = vec![0.0f32; len];
+            for r in 0..s.rows {
+                for ti in 0..n {
+                    tm[ti * s.rows + r] = o[r * n + ti];
+                }
+            }
+            o = tm;
+        }
+        outs.push(o);
+        off += len;
+    }
+    Ok(outs)
 }
 
 /// One row of a GGUF tensor, dequantized into `out`.
@@ -379,71 +419,38 @@ impl<'a> Model<'a> {
         Ok((t, self.g.bytes(t)))
     }
 
-    /// Batched matvec over a 2-D weight tensor: `x` is `[cols, n]` token-major
-    /// and the result is `[rows, n]` token-major. ggml stores weights
-    /// [input, output], so each output row is an independent dot product.
+    /// Matvec over a 2-D weight tensor: `x` is `[cols, n]` token-major and the
+    /// result is `[rows, n]` token-major. ggml stores weights [input, output],
+    /// so each output row is an independent dot product.
     fn mat(&self, name: &str, x: &[f32]) -> Result<Vec<f32>> {
         let (t, raw) = self.tensor(name)?;
         ensure!(t.dims.len() == 2, "{name}: expected a 2-D weight");
-        let cols = t.dims[0] as usize;
-        let rows = t.dims[1] as usize;
-        ensure!(
-            cols > 0 && x.len().is_multiple_of(cols),
-            "{name}: input {} is not a multiple of {cols}",
-            x.len()
-        );
-        let n = x.len() / cols;
-        let xa: Vec<f32> = (0..n)
-            .flat_map(|ti| quantize_act(t.ty, &x[ti * cols..(ti + 1) * cols]))
-            .collect();
-        let x = &xa[..];
-        let rb = t.ty.row_bytes(cols)?;
-        ensure!(
-            raw.len() >= rows * rb,
-            "{name}: {} bytes for {rows} rows of {rb} bytes ({:?})",
-            raw.len(),
-            t.ty
-        );
-        use rayon::prelude::*;
-        let mut out = vec![0.0f32; rows * n];
-        if t.ty == GgmlType::F32 {
-            let w: &[f32] = bytemuck::cast_slice(&raw[..rows * cols * 4]);
-            out.par_chunks_mut(n).enumerate().for_each(|(r, dst)| {
-                let wr = &w[r * cols..(r + 1) * cols];
-                for (ti, d) in dst.iter_mut().enumerate() {
-                    *d = wr.iter()
-                        .zip(&x[ti * cols..(ti + 1) * cols])
-                        .map(|(a, b)| (*a as f64) * (*b as f64))
-                        .sum::<f64>() as f32;
-                }
+        let spec = MatSpec {
+            ty: t.ty,
+            raw,
+            rows: t.dims[1] as usize,
+            cols: t.dims[0] as usize,
+            x,
+        };
+        Ok(dispatch_specs(&[spec])?.pop().expect("one output"))
+    }
+
+    /// Several 2-D matvecs over one rayon dispatch. Each entry is a tensor name
+    /// and its own input; the outputs come back in the same order.
+    fn mat_many(&self, items: &[(&str, &[f32])]) -> Result<Vec<Vec<f32>>> {
+        let mut specs = Vec::with_capacity(items.len());
+        for &(name, x) in items {
+            let (t, raw) = self.tensor(name)?;
+            ensure!(t.dims.len() == 2, "{name}: expected a 2-D weight");
+            specs.push(MatSpec {
+                ty: t.ty,
+                raw,
+                rows: t.dims[1] as usize,
+                cols: t.dims[0] as usize,
+                x,
             });
-            return Ok(out);
         }
-        out.par_chunks_mut(n).enumerate().for_each_init(
-            || vec![0.0f32; cols],
-            |w, (r, dst)| {
-                crate::quant::dequant(t.ty, &raw[r * rb..(r + 1) * rb], w)
-                    .expect("validated matrix row");
-                for (ti, d) in dst.iter_mut().enumerate() {
-                    *d = w.iter()
-                        .zip(&x[ti * cols..(ti + 1) * cols])
-                        .map(|(a, b)| (*a as f64) * (*b as f64))
-                        .sum::<f64>() as f32;
-                }
-            },
-        );
-        // ggml's [rows, n] layout is rows-fastest, i.e. token-major after the
-        // transpose; every caller indexes a token's rows contiguously.
-        if n > 1 {
-            let mut tm = vec![0.0f32; rows * n];
-            for r in 0..rows {
-                for ti in 0..n {
-                    tm[ti * rows + r] = out[r * n + ti];
-                }
-            }
-            out = tm;
-        }
-        Ok(out)
+        dispatch_specs(&specs)
     }
 
     /// A 1-D tensor as f32 values (F32/F16/quantized).
@@ -665,8 +672,12 @@ impl<'a> Model<'a> {
         let b = format!("blk.{li}.");
         let eps = cfg.eps;
 
-        let key = self.mat(&format!("{b}ple_key.weight"), emb)?; // [hc_dim, n]
-        let value = self.mat(&format!("{b}ple_value.weight"), emb)?; // [hidden, n]
+        let key_name = format!("{b}ple_key.weight");
+        let value_name = format!("{b}ple_value.weight");
+        // both read the PLE embedding: one dispatch
+        let kv = self.mat_many(&[(&key_name, emb), (&value_name, emb)])?;
+        let key = &kv[0]; // [hc_dim, n]
+        let value = &kv[1]; // [hidden, n]
         let w_key = self.f32_vec(&format!("{b}ple_norm_key.weight"))?;
         let w_query = self.f32_vec(&format!("{b}ple_norm_query.weight"))?;
         let w_conv = self.f32_vec(&format!("{b}ple_norm_conv.weight"))?;
@@ -695,7 +706,7 @@ impl<'a> Model<'a> {
                 }
             }
         }
-        trace_push(trace, format!("ple_value-{li}"), &value);
+        trace_push(trace, format!("ple_value-{li}"), value);
         trace_push(trace, format!("ple_s-{li}"), &sall);
         trace_push(trace, format!("ple_gate-{li}"), &gsum);
         trace_push(trace, format!("ple_gated_value-{li}"), &gated);
@@ -766,10 +777,14 @@ impl<'a> Model<'a> {
         let conv_dim = cfg.ssm_conv_dim();
         let eps = cfg.eps;
 
-        let qkvz = self.mat(&format!("{b}attn_qkv_gate.weight"), x)?; // [2k+v+z, n]
+        let qkv_name = format!("{b}attn_qkv_gate.weight");
+        let ba_name = format!("{b}ssm_beta_alpha.weight");
+        // both projections read the same input: one dispatch
+        let proj = self.mat_many(&[(&qkv_name, x), (&ba_name, x)])?;
+        let qkvz = &proj[0]; // [2k+v+z, n]
         let qkv_width = 2 * key_dim + value_dim;
         let qkvz_width = qkv_width + value_dim;
-        let ba = self.mat(&format!("{b}ssm_beta_alpha.weight"), x)?; // [2*n_v, n]
+        let ba = &proj[1]; // [2*n_v, n]
         let conv_w = self.f32_vec(&format!("{b}ssm_conv1d.weight"))?; // [conv, conv_dim]
         let dt = self.f32_vec(&format!("{b}ssm_dt.bias"))?;
         let ssm_a = self.f32_vec(&format!("{b}ssm_a"))?;
@@ -782,10 +797,10 @@ impl<'a> Model<'a> {
             z[t * value_dim..(t + 1) * value_dim]
                 .copy_from_slice(&qkvz[t * qkvz_width + qkv_width..(t + 1) * qkvz_width]);
         }
-        trace_push(trace, format!("linear_attn_qkvz-{li}"), &qkvz);
+        trace_push(trace, format!("linear_attn_qkvz-{li}"), qkvz);
         trace_push(trace, format!("linear_attn_qkv_mixed-{li}"), &qkv_mixed);
         trace_push(trace, format!("z-{li}"), &z);
-        trace_push(trace, format!("beta_alpha-{li}"), &ba);
+        trace_push(trace, format!("beta_alpha-{li}"), ba);
 
         let mut q_conv = vec![0.0f32; key_dim * n];
         let mut k_conv = vec![0.0f32; key_dim * n];
@@ -941,13 +956,31 @@ impl<'a> Model<'a> {
         let eps = cfg.eps;
         let pos0 = st.pos;
 
-        let qf = self.mat(&format!("{b}attn_q.weight"), x)?; // [(q|gate)*nh, n]
-        let kp = self.mat(&format!("{b}attn_k.weight"), x)?; // [kv_dim, n]
-        let vp = self.mat(&format!("{b}attn_v.weight"), x)?;
-        trace_push(trace, format!("Qcur_full-{li}"), &qf);
-        trace_push(trace, format!("Kcur-{li}"), &kp);
-        trace_push(trace, format!("Vcur-{li}"), &vp);
-        trace_push(trace, format!("Vcur-{li}@2"), &vp);
+        // q/k/v (and the indexer projections when QSA runs) all read `x`
+        let q_name = format!("{b}attn_q.weight");
+        let k_name = format!("{b}attn_k.weight");
+        let v_name = format!("{b}attn_v.weight");
+        let iq_name = format!("{b}indexer.q_proj.weight");
+        let ik_name = format!("{b}indexer.k_proj.weight");
+        let ratio = cfg.compress_ratio(li);
+        let use_qsa = cfg.indexer_kpool > 0 && ratio > 0;
+        let mut items: Vec<(&str, &[f32])> = vec![
+            (&q_name, x),
+            (&k_name, x),
+            (&v_name, x),
+        ];
+        if use_qsa {
+            items.push((&iq_name, x));
+            items.push((&ik_name, x));
+        }
+        let proj = self.mat_many(&items)?;
+        let qf = &proj[0]; // [(q|gate)*nh, n]
+        let kp = &proj[1]; // [kv_dim, n]
+        let vp = &proj[2];
+        trace_push(trace, format!("Qcur_full-{li}"), qf);
+        trace_push(trace, format!("Kcur-{li}"), kp);
+        trace_push(trace, format!("Vcur-{li}"), vp);
+        trace_push(trace, format!("Vcur-{li}@2"), vp);
         let q_norm = self.f32_vec(&format!("{b}attn_q_norm.weight"))?;
         let k_norm = self.f32_vec(&format!("{b}attn_k_norm.weight"))?;
 
@@ -1002,10 +1035,9 @@ impl<'a> Model<'a> {
         trace_push(trace, format!("Kcur-{li}@2"), &k);
 
         // QSA indexer: raw keys, pooled keys and the per-token selection mask
-        let ratio = cfg.compress_ratio(li);
         let mut sel = vec![0.0f32; 0];
-        if cfg.indexer_kpool > 0 && ratio > 0 {
-            sel = self.qsa_mask(st, li, x, n, &b)?;
+        if use_qsa {
+            sel = self.qsa_mask(st, li, &proj[3], &proj[4], n, &b)?;
         }
 
         // store K/V (rounded through the f16 cache) and run the attention
@@ -1068,7 +1100,8 @@ impl<'a> Model<'a> {
         &self,
         st: &mut State,
         li: usize,
-        x: &[f32],
+        iq: &[f32],
+        ik: &[f32],
         n: usize,
         b: &str,
     ) -> Result<Vec<f32>> {
@@ -1078,8 +1111,6 @@ impl<'a> Model<'a> {
         let ratio = cfg.indexer_kpool;
         let pos0 = st.pos;
 
-        let iq = self.mat(&format!("{b}indexer.q_proj.weight"), x)?; // [n_idx*idx_dim, n]
-        let ik = self.mat(&format!("{b}indexer.k_proj.weight"), x)?; // [idx_dim, n]
         let q_norm = self.f32_vec(&format!("{b}indexer.q_norm.weight"))?;
         let k_norm = self.f32_vec(&format!("{b}indexer.k_norm.weight"))?;
 
@@ -1208,30 +1239,91 @@ impl<'a> Model<'a> {
                 topk[t * n_used + r] = e as f32;
                 topw[t * n_used + r] = probs[e] / wsum;
             }
-            let mut acc = vec![0.0f32; hidden];
+            let weights: Vec<f32> = order.iter().map(|&e| probs[e] / wsum).collect();
+            // gate/up of every selected expert and of the shared expert share
+            // the same input, so they run as one dispatch
+            let mut gu = Vec::with_capacity(2 * order.len() + 2);
             for &e in &order {
-                let w = probs[e] / wsum;
                 let (g_ty, g_raw, g_rows, g_cols) =
                     self.expert(&format!("{b}ffn_gate_exps.weight"), e)?;
                 let (u_ty, u_raw, u_rows, u_cols) =
                     self.expert(&format!("{b}ffn_up_exps.weight"), e)?;
                 ensure!(g_rows == u_rows && g_cols == u_cols && g_rows == inter);
-                let gate = matvec_gguf(g_ty, g_raw, g_rows, g_cols, xt);
-                let up = matvec_gguf(u_ty, u_raw, u_rows, u_cols, xt);
-                let act: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| silu(g) * u).collect();
+                gu.push(MatSpec {
+                    ty: g_ty,
+                    raw: g_raw,
+                    rows: g_rows,
+                    cols: g_cols,
+                    x: xt,
+                });
+                gu.push(MatSpec {
+                    ty: u_ty,
+                    raw: u_raw,
+                    rows: u_rows,
+                    cols: u_cols,
+                    x: xt,
+                });
+            }
+            for name in [
+                format!("{b}ffn_gate_shexp.weight"),
+                format!("{b}ffn_up_shexp.weight"),
+            ] {
+                let (t, raw) = self.tensor(&name)?;
+                ensure!(t.dims.len() == 2, "{name}: expected a 2-D weight");
+                gu.push(MatSpec {
+                    ty: t.ty,
+                    raw,
+                    rows: t.dims[1] as usize,
+                    cols: t.dims[0] as usize,
+                    x: xt,
+                });
+            }
+            let gu = dispatch_specs(&gu)?;
+            let acts: Vec<Vec<f32>> = (0..order.len())
+                .map(|i| {
+                    gu[2 * i]
+                        .iter()
+                        .zip(&gu[2 * i + 1])
+                        .map(|(&g, &u)| silu(g) * u)
+                        .collect()
+                })
+                .collect();
+            let sact: Vec<f32> = gu[2 * order.len()]
+                .iter()
+                .zip(&gu[2 * order.len() + 1])
+                .map(|(&g, &u)| silu(g) * u)
+                .collect();
+            // every expert down projection plus the shared one: one dispatch
+            let mut down = Vec::with_capacity(order.len() + 1);
+            for (i, act) in acts.iter().enumerate() {
                 let (d_ty, d_raw, d_rows, d_cols) =
-                    self.expert(&format!("{b}ffn_down_exps.weight"), e)?;
+                    self.expert(&format!("{b}ffn_down_exps.weight"), order[i])?;
                 ensure!(d_rows == hidden && d_cols == inter);
-                let down = matvec_gguf(d_ty, d_raw, d_rows, d_cols, &act);
-                for (a, &d) in acc.iter_mut().zip(&down) {
+                down.push(MatSpec {
+                    ty: d_ty,
+                    raw: d_raw,
+                    rows: d_rows,
+                    cols: d_cols,
+                    x: act,
+                });
+            }
+            let (dt, draw) = self.tensor(&format!("{b}ffn_down_shexp.weight"))?;
+            ensure!(dt.dims.len() == 2, "ffn_down_shexp: expected a 2-D weight");
+            down.push(MatSpec {
+                ty: dt.ty,
+                raw: draw,
+                rows: dt.dims[1] as usize,
+                cols: dt.dims[0] as usize,
+                x: &sact,
+            });
+            let down = dispatch_specs(&down)?;
+            let mut acc = vec![0.0f32; hidden];
+            for (i, &w) in weights.iter().enumerate() {
+                for (a, &d) in acc.iter_mut().zip(&down[i]) {
                     *a += w * d;
                 }
             }
-            // shared expert, sigmoid-gated
-            let sg = self.mat(&format!("{b}ffn_gate_shexp.weight"), xt)?;
-            let su = self.mat(&format!("{b}ffn_up_shexp.weight"), xt)?;
-            let sact: Vec<f32> = sg.iter().zip(&su).map(|(&g, &u)| silu(g) * u).collect();
-            let sdown = self.mat(&format!("{b}ffn_down_shexp.weight"), &sact)?;
+            let sdown = &down[order.len()];
             let sgate = sigmoid(
                 gate_shexp_inp
                     .iter()
