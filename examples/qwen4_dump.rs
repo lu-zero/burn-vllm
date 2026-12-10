@@ -16,6 +16,8 @@
 #[path = "../src/cpu_moe.rs"]
 #[allow(dead_code, clippy::all)]
 mod cpu_moe;
+#[path = "../src/q8k.rs"]
+mod q8k;
 #[path = "../src/qwen4.rs"]
 mod qwen4;
 #[path = "../src/quant.rs"]

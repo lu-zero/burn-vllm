@@ -98,11 +98,95 @@ fn row_dot_exact(w: &[f32], x: &[f32]) -> f32 {
         .sum::<f64>() as f32
 }
 
+/// `QWEN4_F64=1` forces the old whole-row f64 accumulation for an A/B check.
+fn use_f64_path() -> bool {
+    static F64: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F64.get_or_init(|| std::env::var_os("QWEN4_F64").is_some())
+}
+
+/// How one spec's activations are prepared for its row dots.
+enum Act {
+    /// Dequantized activations; rows are dequantized and reduced in f64.
+    Exact(Vec<f32>),
+    /// Q8_K blocks for ggml's K-quant integer dots.
+    K(Vec<crate::q8k::Q8K>),
+    /// Per-32 Q8 blocks (f16 scale, i8 quants) for Q8_0.
+    Q8_0(Vec<(f32, [i8; 32])>),
+    /// cpu_moe's quantized-activation kernel (host SIMD when available).
+    DotQ8(Vec<crate::cpu_moe::QuantX>, Vec<f32>),
+}
+
+/// Quantize activations to Q8_0 blocks the way `quantize_row_q8_0_ref` does:
+/// quants from the unrounded scale, the stored scale rounded through f16.
+fn quantize_q8_0_blocks(x: &[f32]) -> Vec<(f32, [i8; 32])> {
+    x.as_chunks::<32>()
+        .0
+        .iter()
+        .map(|src| {
+            let amax = src.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let mut q = [0i8; 32];
+            for (o, &v) in q.iter_mut().zip(src) {
+                *o = (v * id).round() as i8;
+            }
+            (f16::from_f32(d).to_f32(), q)
+        })
+        .collect()
+}
+
+fn prepare_act(ty: GgmlType, x: &[f32], cols: usize) -> Act {
+    if !use_f64_path() {
+        match ty {
+            GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => {
+                return Act::K(
+                    crate::q8k::quantize_q8_k_blocks(x).expect("K-quant row width"),
+                );
+            }
+            GgmlType::Q8_0 => return Act::Q8_0(quantize_q8_0_blocks(x)),
+            // IQ4_XS keeps the existing fast kernel (host SIMD when available).
+            GgmlType::Iq4Xs => {
+                return Act::DotQ8(
+                    x.chunks_exact(cols)
+                        .map(crate::cpu_moe::QuantX::from_f32)
+                        .collect(),
+                    x.to_vec(),
+                );
+            }
+            _ => {}
+        }
+    }
+    Act::Exact(quantize_act(ty, x))
+}
+
+/// ggml's block-wise K-quant row dot: integer dot per 256-weight block, scaled
+/// by the block scale, with the eight f32 lane accumulators kept across blocks.
+#[inline]
+fn dot_kquant_row(ty: GgmlType, w: &[u8], q: &[crate::q8k::Q8K]) -> f32 {
+    match ty {
+        GgmlType::Q4K => crate::q8k::dot_q4_k_q8_k_row(w, q).expect("Q4_K row"),
+        GgmlType::Q5K => crate::q8k::dot_q5_k_q8_k_row(w, q).expect("Q5_K row"),
+        GgmlType::Q6K => crate::q8k::dot_q6_k_q8_k_row(w, q).expect("Q6_K row"),
+        _ => unreachable!("not a K-quant"),
+    }
+}
+
+struct SpecMeta {
+    rb: usize,
+    n: usize,
+    start: usize,
+    act: Act,
+}
+
 /// Run a batch of matrix-vector products in one rayon dispatch.
 ///
 /// Every row of every spec is an independent dot product, so batching changes
-/// only who computes a row, never how: each row is still dequantized and
-/// reduced exactly as a single-spec dispatch did.
+/// only who computes a row, never how: each row is still dotted exactly as a
+/// single-spec dispatch did.
+///
+/// K-quant rows (Q4_K/Q5_K/Q6_K) and Q8_0 rows use ggml's own block-wise form
+/// (integer dot, block scale, f32 accumulation); everything else dequantizes
+/// and reduces in f64. `QWEN4_F64=1` restores the f64 path for all types.
 fn dispatch_specs(specs: &[MatSpec<'_>]) -> Result<Vec<Vec<f32>>> {
     use rayon::prelude::*;
     ensure!(!specs.is_empty(), "empty matvec batch");
@@ -126,12 +210,20 @@ fn dispatch_specs(specs: &[MatSpec<'_>]) -> Result<Vec<Vec<f32>>> {
             rb,
             s.ty
         );
-        meta.push((rb, n, total_rows, quantize_act(s.ty, s.x)));
+        meta.push(SpecMeta {
+            rb,
+            n,
+            start: total_rows,
+            act: prepare_act(s.ty, s.x, s.cols),
+        });
         total_rows += s.rows;
         max_cols = max_cols.max(s.cols);
     }
-    let n = meta[0].1;
-    ensure!(meta.iter().all(|m| m.1 == n), "matvec batch mixes token counts");
+    let n = meta[0].n;
+    ensure!(
+        meta.iter().all(|m| m.n == n),
+        "matvec batch mixes token counts"
+    );
     let mut spec_of_row = Vec::with_capacity(total_rows);
     for (si, s) in specs.iter().enumerate() {
         spec_of_row.extend(std::iter::repeat_n(si, s.rows));
@@ -142,12 +234,52 @@ fn dispatch_specs(specs: &[MatSpec<'_>]) -> Result<Vec<Vec<f32>>> {
         .for_each_init(|| vec![0.0f32; max_cols], |w, (row, dst)| {
             let si = spec_of_row[row];
             let s = &specs[si];
-            let (rb, _, start, xa) = &meta[si];
-            let r = row - *start;
-            crate::quant::dequant(s.ty, &s.raw[r * *rb..(r + 1) * *rb], &mut w[..s.cols])
-                .expect("validated matrix row");
-            for (ti, d) in dst.iter_mut().enumerate() {
-                *d = row_dot_exact(&w[..s.cols], &xa[ti * s.cols..(ti + 1) * s.cols]);
+            let m = &meta[si];
+            let r = row - m.start;
+            match &m.act {
+                Act::Exact(xa) => {
+                    crate::quant::dequant(s.ty, &s.raw[r * m.rb..(r + 1) * m.rb], &mut w[..s.cols])
+                        .expect("validated matrix row");
+                    for (ti, d) in dst.iter_mut().enumerate() {
+                        *d = row_dot_exact(&w[..s.cols], &xa[ti * s.cols..(ti + 1) * s.cols]);
+                    }
+                }
+                Act::K(blocks) => {
+                    let nb = s.cols / 256;
+                    let row_raw = &s.raw[r * m.rb..(r + 1) * m.rb];
+                    for (ti, d) in dst.iter_mut().enumerate() {
+                        *d = dot_kquant_row(s.ty, row_raw, &blocks[ti * nb..(ti + 1) * nb]);
+                    }
+                }
+                Act::Q8_0(blocks) => {
+                    let nb = s.cols / 32;
+                    let row_raw = &s.raw[r * m.rb..(r + 1) * m.rb];
+                    for (ti, d) in dst.iter_mut().enumerate() {
+                        let mut acc = 0.0f32;
+                        for j in 0..nb {
+                            let wb = &row_raw[j * 34..];
+                            let dw = f16::from_le_bytes([wb[0], wb[1]]).to_f32();
+                            let (dx, qx) = &blocks[ti * nb + j];
+                            let mut sumi = 0i32;
+                            for l in 0..32 {
+                                sumi += wb[2 + l] as i8 as i32 * qx[l] as i32;
+                            }
+                            acc += dw * dx * sumi as f32;
+                        }
+                        *d = acc;
+                    }
+                }
+                Act::DotQ8(qx, xa) => {
+                    let row_raw = &s.raw[r * m.rb..(r + 1) * m.rb];
+                    for (ti, d) in dst.iter_mut().enumerate() {
+                        *d = crate::cpu_moe::dot_q8(
+                            s.ty,
+                            row_raw,
+                            &qx[ti],
+                            &xa[ti * s.cols..(ti + 1) * s.cols],
+                        );
+                    }
+                }
             }
         });
     let mut outs = Vec::with_capacity(specs.len());
