@@ -366,8 +366,7 @@ pub(crate) fn dot_scalar(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
         | GgmlType::Nvfp4
         | GgmlType::Iq2Xxs
         | GgmlType::Iq2Xs
-        | GgmlType::Iq4Nl
-        | GgmlType::Iq4Xs => {
+        | GgmlType::Iq4Nl => {
             let mut tmp = vec![0.0f32; x.len()];
             crate::quant::dequant(ty, src, &mut tmp).expect("validated row buffer");
             sum = tmp.iter().zip(x).map(|(a, b)| a * b).sum();

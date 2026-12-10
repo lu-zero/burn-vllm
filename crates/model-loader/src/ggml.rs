@@ -402,11 +402,6 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), LayoutEr
                 iq2xs_block(b, y);
             }
         }
-        GgmlType::Iq4Xs => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                iq4xs_block(b, y);
-            }
-        }
         GgmlType::Q5K => {
             for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
                 let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
@@ -630,23 +625,6 @@ fn iq2xs_block(b: &[u8], y: &mut [f32]) {
 
 /// IQ4_XS: f16 `d`, u16 high scale bits, 4 low-scale bytes, then 128 nibble bytes
 /// (256 values over eight 32-value sub-blocks, each with a 6-bit biased scale).
-fn iq4xs_block(b: &[u8], y: &mut [f32]) {
-    let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
-    let scales_h = u16::from_le_bytes([b[2], b[3]]);
-    let scales_l = &b[4..8];
-    let qs = &b[8..136];
-    for ib in 0..8 {
-        let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) as i32
-            | (((scales_h >> (2 * ib)) & 3) as i32) << 4;
-        let dl = d * (ls - 32) as f32;
-        for j in 0..16 {
-            let q = qs[16 * ib + j];
-            y[ib * 32 + j] = dl * KVALUES_IQ4NL[(q & 0xF) as usize] as f32;
-            y[ib * 32 + 16 + j] = dl * KVALUES_IQ4NL[(q >> 4) as usize] as f32;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
