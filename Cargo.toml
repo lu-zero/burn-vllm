@@ -27,7 +27,7 @@ rayon = "1.12.0"
 env_logger = "0.11.13"
 winnow-args = "0.6.4"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 axum = "0.8.9"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
