@@ -17,8 +17,8 @@ use crate::hy4::Config;
 use crate::hy4_model::{dump, dump_layer, expf, q8dot_enabled, rms_scale};
 use crate::quant::{GgmlType, dequant};
 use anyhow::{Context, Result, bail, ensure};
-use memmap2::Mmap;
 use lm_loader::Gguf;
+use memmap2::Mmap;
 use rayon::prelude::*;
 use std::{fs::File, path::Path};
 
