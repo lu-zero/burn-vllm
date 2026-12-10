@@ -21,6 +21,9 @@ mod qwen4;
 #[path = "../src/quant.rs"]
 #[allow(dead_code, unused_imports, clippy::all)]
 mod quant;
+#[path = "../src/tokenizer.rs"]
+#[allow(dead_code, clippy::all)]
+mod tokenizer;
 #[path = "../src/vec.rs"]
 #[allow(dead_code, clippy::all)]
 mod vec;
@@ -39,6 +42,7 @@ struct Opts {
     only: Option<PathBuf>,
     top: usize,
     split: Option<usize>,
+    n_gen: usize,
 }
 
 impl Opts {
@@ -49,6 +53,7 @@ impl Opts {
             only: None,
             top: 8,
             split: None,
+            n_gen: 0,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -59,6 +64,7 @@ impl Opts {
                 "--only" => o.only = Some(PathBuf::from(val())),
                 "--top" => o.top = val().parse().unwrap(),
                 "--split" => o.split = Some(val().parse().unwrap()),
+                "--gen" => o.n_gen = val().parse().unwrap(),
                 other => panic!("unknown argument {other}"),
             }
         }
@@ -72,9 +78,11 @@ fn main() {
     let model = Model::new(&g).expect("load Qwen4 model");
     let mut st = State::new(model.config());
     let mut trace = qwen4::Trace::default();
+    let t0 = std::time::Instant::now();
     let logits = model
         .forward_traced(&mut st, &PROMPT_IDS, &mut trace)
         .expect("forward");
+    let prefill_s = t0.elapsed().as_secs_f64();
 
     // chunked prefill must match the single-shot run: KV, delta-net state, conv
     // and PLE histories all live in `State` across calls
@@ -131,6 +139,39 @@ fn main() {
             .collect::<Vec<_>>()
             .join(" ")
     );
+
+    // greedy continuation: the end-to-end check against the oracle's llama-simple text
+    if opts.n_gen > 0 {
+        let tok = tokenizer::Tokenizer::from_gguf(&g).expect("tokenizer");
+        let mut next = top[0].1 as u32;
+        let mut ids = Vec::new();
+        let mut text = Vec::new();
+        let t1 = std::time::Instant::now();
+        for _ in 0..opts.n_gen {
+            ids.push(next);
+            text.extend_from_slice(&tok.token_bytes(next));
+            let l = model.forward(&mut st, &[next]).expect("decode");
+            let mut t5: Vec<(f32, usize)> = l.iter().copied().enumerate().map(|(i, v)| (v, i)).collect();
+            t5.sort_by(|a, b| b.0.total_cmp(&a.0));
+            println!("  step {} top5: {}", ids.len(), t5[..5].iter().map(|(v, i)| format!("{i}:{v:.3}")).collect::<Vec<_>>().join(" "));
+            next = l
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32;
+        }
+        let decode_s = t1.elapsed().as_secs_f64();
+        println!(
+            "prefill: {} tokens in {prefill_s:.2}s ({:.2} tok/s); decode: {} tokens in {decode_s:.2}s ({:.2} tok/s)",
+            PROMPT_IDS.len(),
+            PROMPT_IDS.len() as f64 / prefill_s.max(1e-9),
+            ids.len(),
+            ids.len() as f64 / decode_s.max(1e-9)
+        );
+        println!("continuation ids: {ids:?}");
+        println!("continuation text: {:?}", String::from_utf8_lossy(&text));
+    }
 
     // optional filter: only dump the names of an oracle JSON
     let keep: Option<std::collections::HashSet<String>> = opts.only.map(|p| {
