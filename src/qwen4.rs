@@ -89,8 +89,8 @@ fn matvec_f32(w: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
             w[r * cols..(r + 1) * cols]
                 .iter()
                 .zip(x)
-                .map(|(a, b)| a * b)
-                .sum()
+                .map(|(a, b)| (*a as f64) * (*b as f64))
+                .sum::<f64>() as f32
         })
         .collect()
 }
@@ -123,7 +123,10 @@ fn matvec_gguf(ty: GgmlType, raw: &[u8], rows: usize, cols: usize, x: &[f32]) ->
             |w, r| {
                 crate::quant::dequant(ty, &raw[r * rb..(r + 1) * rb], w)
                     .expect("validated matrix row");
-                w.iter().zip(x).map(|(a, b)| a * b).sum()
+                w.iter()
+                    .zip(x)
+                    .map(|(a, b)| (*a as f64) * (*b as f64))
+                    .sum::<f64>() as f32
             },
         )
         .collect()
@@ -408,7 +411,10 @@ impl<'a> Model<'a> {
             out.par_chunks_mut(n).enumerate().for_each(|(r, dst)| {
                 let wr = &w[r * cols..(r + 1) * cols];
                 for (ti, d) in dst.iter_mut().enumerate() {
-                    *d = wr.iter().zip(&x[ti * cols..(ti + 1) * cols]).map(|(a, b)| a * b).sum();
+                    *d = wr.iter()
+                        .zip(&x[ti * cols..(ti + 1) * cols])
+                        .map(|(a, b)| (*a as f64) * (*b as f64))
+                        .sum::<f64>() as f32;
                 }
             });
             return Ok(out);
@@ -419,7 +425,10 @@ impl<'a> Model<'a> {
                 crate::quant::dequant(t.ty, &raw[r * rb..(r + 1) * rb], w)
                     .expect("validated matrix row");
                 for (ti, d) in dst.iter_mut().enumerate() {
-                    *d = w.iter().zip(&x[ti * cols..(ti + 1) * cols]).map(|(a, b)| a * b).sum();
+                    *d = w.iter()
+                        .zip(&x[ti * cols..(ti + 1) * cols])
+                        .map(|(a, b)| (*a as f64) * (*b as f64))
+                        .sum::<f64>() as f32;
                 }
             },
         );
@@ -672,7 +681,11 @@ impl<'a> Model<'a> {
             for s in 0..hc {
                 let k = &key_n[s * hidden..(s + 1) * hidden];
                 let q = &query_n[s * hidden..(s + 1) * hidden];
-                let dot: f32 = k.iter().zip(q).map(|(a, b)| a * b).sum::<f32>() * inv;
+                let dot: f32 = (k.iter()
+                    .zip(q)
+                    .map(|(a, b)| (*a as f64) * (*b as f64))
+                    .sum::<f64>() as f32)
+                    * inv;
                 sall[t * hc + s] = dot;
                 let mag = dot.abs().max(1e-6).sqrt();
                 let g = sigmoid(dot.signum() * mag);
@@ -1223,8 +1236,8 @@ impl<'a> Model<'a> {
                 gate_shexp_inp
                     .iter()
                     .zip(xt)
-                    .map(|(a, b)| a * b)
-                    .sum::<f32>(),
+                    .map(|(a, b)| (*a as f64) * (*b as f64))
+                    .sum::<f64>() as f32,
             );
             for i in 0..hidden {
                 out[t * hidden + i] = acc[i] + sdown[i] * sgate;
