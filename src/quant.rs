@@ -50,6 +50,8 @@ pub fn gpu_fmt(ty: GgmlType) -> u32 {
         | GgmlType::Iq2Xs
         | GgmlType::Iq4Nl
         | GgmlType::Iq4Xs => fmt::F32,
+        | GgmlType::Iq1S
+        | GgmlType::Iq1M => fmt::F32,
         GgmlType::Q8_0 => fmt::Q8_0,
         GgmlType::Mxfp4 => fmt::MXFP4,
         GgmlType::Q5K => fmt::Q5K,
@@ -151,7 +153,9 @@ pub fn repack(ty: GgmlType, src: &[u8]) -> Packed {
         | GgmlType::Iq2Xxs
         | GgmlType::Iq2Xs
         | GgmlType::Iq4Nl
-        | GgmlType::Iq4Xs => {
+        | GgmlType::Iq4Xs
+        | GgmlType::Iq1S
+        | GgmlType::Iq1M => {
             // Rare in practice (14 tensors in Inkling-2 APEX Balanced): dequantize on the
             // host and reuse the F32 GPU path instead of adding a dedicated kernel.
             let mut f = vec![0f32; numel];

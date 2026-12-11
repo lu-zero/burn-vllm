@@ -376,6 +376,8 @@ pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX, x: &[f32]) -> O
         GgmlType::Q5_1 => neon::dot_q5_1_q8(src, qx),
         GgmlType::Iq4Xs => neon::dot_iq4xs_q8(src, qx),
         GgmlType::Iq4Nl => neon::dot_iq4nl_q8(src, qx),
+        GgmlType::Iq1S => neon::dot_iq1s_q8(src, qx),
+        GgmlType::Iq1M => neon::dot_iq1m_q8(src, qx),
         GgmlType::Iq3S => neon::dot_iq3s_q8(src, qx),
         GgmlType::Iq2S => neon::dot_iq2s_q8(src, qx),
         GgmlType::Iq2Xxs => neon::dot_iq2xxs_q8(src, qx),
@@ -394,6 +396,13 @@ pub(crate) fn dot_scalar(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     debug_assert_eq!(x.len() % be, 0);
     let mut sum = 0.0f32;
     match ty {
+        GgmlType::Iq1S | GgmlType::Iq1M => {
+            let mut w = vec![0.0f32; be];
+            for (xc, b) in x.chunks_exact(be).zip(src.chunks_exact(_bb)) {
+                crate::quant::dequant(ty, b, &mut w).expect("validated row");
+                sum += w.iter().zip(xc).map(|(a, b)| a * b).sum::<f32>();
+            }
+        }
         GgmlType::Mxfp4 => {
             for (xc, b) in x.chunks_exact(32).zip(src.chunks_exact(17)) {
                 let d = E8M0_LUT[b[0] as usize];
@@ -1630,6 +1639,177 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 /// The accumulation order mirrors `dot_scalar` so results are bit-identical.
 #[cfg(target_arch = "aarch64")]
 mod neon {
+
+    pub fn dot_iq1s_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_iq1s_q8_dotprod(src, qx) })
+    }
+
+    /// IQ1_M superblocks (56 bytes): IQ1_S grids with two 3-bit scales per 32 values.
+    pub fn dot_iq1m_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_iq1m_q8_dotprod(src, qx) })
+    }
+
+    unsafe fn dot_iq1s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        use lm_loader::iq_grids::IQ1S_GRID;
+        unsafe {
+            let nsb = qx.d.len() / 8;
+            debug_assert!(src.len() >= nsb * 50);
+            let zero = vdup_n_s32(0);
+            let mut sum = 0.0f32;
+            let mut qp = qx.qs.as_ptr();
+            let dp = qx.d.as_ptr();
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 50);
+                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+                for ib in 0..8usize {
+                    let h = u16::from_le_bytes([*b.add(34 + 2 * ib), *b.add(35 + 2 * ib)]);
+                    let scale =
+                        d * (2 * ((h >> 12) & 7) as u32 + 1) as f32 * 0.125 * *dp.add(sb * 8 + ib);
+                    let delta = if h & 0x8000 != 0 { -1i8 } else { 1i8 };
+                    for l in 0..4usize {
+                        let idx =
+                            *b.add(2 + 4 * ib + l) as usize | (((h >> (3 * l)) & 7) as usize) << 8;
+                        let grid = IQ1S_GRID[idx].to_le_bytes();
+                        let mut w = [0i8; 8];
+                        for j in 0..8 {
+                            w[j] = (grid[j] as i8).wrapping_mul(8).wrapping_add(delta);
+                        }
+                        sum += scale * dot_grid8(&w, qp.add(8 * l), zero);
+                    }
+                    qp = qp.add(32);
+                }
+            }
+            sum
+        }
+    }
+
+    /// IQ1_M superblocks: IQ1_S grids with two 3-bit scales per 32 values and per-group
+    /// sign offsets.
+    unsafe fn dot_iq1m_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        use lm_loader::iq_grids::IQ1S_GRID;
+        unsafe {
+            let nsb = qx.d.len() / 8;
+            debug_assert!(src.len() >= nsb * 56);
+            let zero = vdup_n_s32(0);
+            let mut sum = 0.0f32;
+            let mut qp = qx.qs.as_ptr();
+            let dp = qx.d.as_ptr();
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 56);
+                let sc = [
+                    u16::from_le_bytes([*b.add(48), *b.add(49)]),
+                    u16::from_le_bytes([*b.add(50), *b.add(51)]),
+                    u16::from_le_bytes([*b.add(52), *b.add(53)]),
+                    u16::from_le_bytes([*b.add(54), *b.add(55)]),
+                ];
+                let d_bits = (sc[0] >> 12)
+                    | ((sc[1] >> 8) & 0x00f0)
+                    | ((sc[2] >> 4) & 0x0f00)
+                    | (sc[3] & 0xf000);
+                let d = f16::from_bits(d_bits).to_f32();
+                for ib in 0..8usize {
+                    let dx = *dp.add(sb * 8 + ib);
+                    let dl1 = d
+                        * (2 * ((sc[ib / 2] >> (6 * (ib % 2))) & 7) as u32 + 1) as f32
+                        * 0.125
+                        * dx;
+                    let dl2 = d
+                        * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7) as u32 + 1) as f32
+                        * 0.125
+                        * dx;
+                    let h0 = *b.add(32 + 2 * ib) as u32;
+                    let h1 = *b.add(33 + 2 * ib) as u32;
+                    let idx = [
+                        *b.add(4 * ib) as usize | ((h0 << 8) & 0x700) as usize,
+                        *b.add(4 * ib + 1) as usize | ((h0 << 4) & 0x700) as usize,
+                        *b.add(4 * ib + 2) as usize | ((h1 << 8) & 0x700) as usize,
+                        *b.add(4 * ib + 3) as usize | ((h1 << 4) & 0x700) as usize,
+                    ];
+                    let delta = [
+                        if h0 & 0x08 != 0 { -1i8 } else { 1i8 },
+                        if h0 & 0x80 != 0 { -1i8 } else { 1i8 },
+                        if h1 & 0x08 != 0 { -1i8 } else { 1i8 },
+                        if h1 & 0x80 != 0 { -1i8 } else { 1i8 },
+                    ];
+                    for l in 0..4usize {
+                        let grid = IQ1S_GRID[idx[l]].to_le_bytes();
+                        let mut w = [0i8; 8];
+                        for j in 0..8 {
+                            w[j] = (grid[j] as i8).wrapping_mul(8).wrapping_add(delta[l]);
+                        }
+                        let dl = if l < 2 { dl1 } else { dl2 };
+                        sum += dl * dot_grid8(&w, qp.add(8 * l), zero);
+                    }
+                    qp = qp.add(32);
+                }
+            }
+            sum
+        }
+    }
+
+    pub fn quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32], bsum: &mut [f32]) {
+        // SAFETY: NEON is baseline on aarch64 and every access stays inside the slices.
+        unsafe {
+            let nb = x.len() / 32;
+            debug_assert!(qs.len() >= nb * 32 && d.len() >= nb && bsum.len() >= nb);
+            let xp = x.as_ptr();
+            let qp = qs.as_mut_ptr();
+            let dp = d.as_mut_ptr();
+            let bp = bsum.as_mut_ptr();
+            let lo = vdupq_n_s32(-127);
+            let hi = vdupq_n_s32(127);
+            for bi in 0..nb {
+                let p = xp.add(bi * 32);
+                let mut vs = [vdupq_n_f32(0.0); 8];
+                for (k, v) in vs.iter_mut().enumerate() {
+                    *v = vld1q_f32(p.add(k * 4));
+                }
+                // A max tree is exact, so `amax` matches the scalar loop bit-for-bit.
+                let mx = vmaxq_f32(
+                    vmaxq_f32(
+                        vmaxq_f32(vabsq_f32(vs[0]), vabsq_f32(vs[1])),
+                        vmaxq_f32(vabsq_f32(vs[2]), vabsq_f32(vs[3])),
+                    ),
+                    vmaxq_f32(
+                        vmaxq_f32(vabsq_f32(vs[4]), vabsq_f32(vs[5])),
+                        vmaxq_f32(vabsq_f32(vs[6]), vabsq_f32(vs[7])),
+                    ),
+                );
+                let acc = vaddq_f32(
+                    vaddq_f32(vaddq_f32(vs[0], vs[1]), vaddq_f32(vs[2], vs[3])),
+                    vaddq_f32(vaddq_f32(vs[4], vs[5]), vaddq_f32(vs[6], vs[7])),
+                );
+                *bp.add(bi) = vaddvq_f32(acc);
+                let amax = vmaxvq_f32(mx);
+                let scale = amax / 127.0;
+                *dp.add(bi) = scale;
+                let vinv = vdupq_n_f32(if scale > 0.0 { 1.0 / scale } else { 0.0 });
+                let mut codes: [int8x8_t; 4] = [vdup_n_s8(0); 4];
+                for (k, code) in codes.iter_mut().enumerate() {
+                    // FCVTAS rounds to nearest with ties away from zero, i.e. exactly
+                    // `f32::round`, in one baseline instruction.
+                    let r0 = vcvtaq_s32_f32(vmulq_f32(vs[2 * k], vinv));
+                    let r1 = vcvtaq_s32_f32(vmulq_f32(vs[2 * k + 1], vinv));
+                    let c0 = vqmovn_s32(vminq_s32(vmaxq_s32(r0, lo), hi));
+                    let c1 = vqmovn_s32(vminq_s32(vmaxq_s32(r1, lo), hi));
+                    *code = vqmovn_s16(vcombine_s16(c0, c1));
+                }
+                vst1_s8(qp.add(bi * 32), codes[0]);
+                vst1_s8(qp.add(bi * 32 + 8), codes[1]);
+                vst1_s8(qp.add(bi * 32 + 16), codes[2]);
+                vst1_s8(qp.add(bi * 32 + 24), codes[3]);
+            }
+        }
+    }
+
 
     pub fn dot_mxfp4_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
         if !dotprod_available() {
@@ -3641,6 +3821,28 @@ pub(crate) unsafe fn neon_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
             let dst = qs.as_mut_ptr().add(bi * 32);
             vst1q_s8(dst, bytes0);
             vst1q_s8(dst.add(16), bytes1);
+        }
+    }
+}
+
+/// Portable per-32-block activation quantization: the reference the SIMD paths match.
+pub(crate) fn quantize_scalar(x: &[f32], qs: &mut [i8], d: &mut [f32], bsum: &mut [f32]) {
+    for (bi, xc) in x.chunks_exact(32).enumerate() {
+        let mut amax = 0.0f32;
+        let mut sum = 0.0f32;
+        for &v in xc {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+            sum += v;
+        }
+        let scale = amax / 127.0;
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        d[bi] = scale;
+        bsum[bi] = sum;
+        for (o, &v) in qs[bi * 32..(bi + 1) * 32].iter_mut().zip(xc.iter()) {
+            *o = (v * inv).round().clamp(-127.0, 127.0) as i8;
         }
     }
 }
