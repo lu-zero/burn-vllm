@@ -10,6 +10,7 @@ mod hy4_model;
 mod hy4_tensors;
 mod imageproc;
 mod inkling2;
+mod inkling2_lora;
 mod kernels;
 mod kolibri;
 mod mc_eval;

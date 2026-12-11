@@ -39,7 +39,7 @@ use cpu_moe::{QuantX, dot_scalar};
 fn neon_dot_q8(_ty: GgmlType, _src: &[u8], _qx: &QuantX, _x: &[f32]) -> Option<f32> {
     None
 }
-use model_loader::Gguf;
+use lm_loader::Gguf;
 use quant::GgmlType;
 use std::hint::black_box;
 use std::time::Instant;
