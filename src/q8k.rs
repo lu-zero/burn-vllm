@@ -449,6 +449,24 @@ mod neon {
         out
     }
 
+    /// `sc[0..8] += dq * aux[0..8]` as two f32 vectors: exactly the scalar
+    /// per-lane multiply-add, just without eight separate converts.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn accum8(sc: *mut f32, aux_lo: int32x4_t, aux_hi: int32x4_t, dq: f32) {
+        unsafe {
+            let dqv = vdupq_n_f32(dq);
+            vst1q_f32(
+                sc,
+                vaddq_f32(vld1q_f32(sc), vmulq_f32(dqv, vcvtq_f32_s32(aux_lo))),
+            );
+            vst1q_f32(
+                sc.add(4),
+                vaddq_f32(vld1q_f32(sc.add(4)), vmulq_f32(dqv, vcvtq_f32_s32(aux_hi))),
+            );
+        }
+    }
+
     /// Q6_K block: unpack the 6-bit weights into 16 groups of 16 and dot each
     /// group with the matching Q8_K quants, scaled by Q6_K's signed i8 scales.
     #[target_feature(enable = "neon")]
@@ -459,10 +477,30 @@ mod neon {
             let lo4 = vdupq_n_u8(0x0f);
             let hi2 = vdupq_n_u8(0x03);
             let bias = vdupq_n_s8(32);
+            let mut aux_lo = vdupq_n_s32(0);
+            let mut aux_hi = vdupq_n_s32(0);
+            let mut aux_lo1 = vdupq_n_s32(0);
+            let mut aux_hi1 = vdupq_n_s32(0);
+            let mut aux_lo2 = vdupq_n_s32(0);
+            let mut aux_hi2 = vdupq_n_s32(0);
+            let mut aux_lo3 = vdupq_n_s32(0);
+            let mut aux_hi3 = vdupq_n_s32(0);
             // Four accumulator sets break the serial vmlaq chain; integer adds
             // are exact, so folding them at the end gives the same lanes.
-            let mut aux_lo = [vdupq_n_s32(0); 4];
-            let mut aux_hi = [vdupq_n_s32(0); 4];
+            macro_rules! group {
+                ($j:expr, $lo:ident, $hi:ident, $av:expr) => {{
+                    let j = $j;
+                    let scale = *wp.add(192 + j) as i8 as i32;
+                    let qv = vld1q_s8(qp.add(16 * j));
+                    // lane l = a[l]*qs[l] + a[8+l]*qs[8+l]
+                    let p16 = vmlal_s8(
+                        vmull_s8(vget_low_s8($av), vget_low_s8(qv)),
+                        vget_high_s8($av),
+                        vget_high_s8(qv),
+                    );
+                    acc_scale(&mut $lo, &mut $hi, p16, scale);
+                }};
+            }
             // n selects the 128-value half, h the 16-byte chunk inside it.
             for n in 0..2usize {
                 for h in 0..2usize {
@@ -499,24 +537,16 @@ mod neon {
                             bias,
                         ),
                     ];
-                    for (p, &a) in av.iter().enumerate() {
-                        let j = 8 * n + 2 * p + h;
-                        let scale = *wp.add(192 + j) as i8 as i32;
-                        let qv = vld1q_s8(qp.add(16 * j));
-                        // lane l = a[l]*qs[l] + a[8+l]*qs[8+l]
-                        let p16 = vmlal_s8(
-                            vmull_s8(vget_low_s8(a), vget_low_s8(qv)),
-                            vget_high_s8(a),
-                            vget_high_s8(qv),
-                        );
-                        acc_scale(&mut aux_lo[p], &mut aux_hi[p], p16, scale);
-                    }
+                    group!(8 * n + h, aux_lo, aux_hi, av[0]);
+                    group!(8 * n + 2 + h, aux_lo1, aux_hi1, av[1]);
+                    group!(8 * n + 4 + h, aux_lo2, aux_hi2, av[2]);
+                    group!(8 * n + 6 + h, aux_lo3, aux_hi3, av[3]);
                 }
             }
             (
                 store(
-                    vaddq_s32(vaddq_s32(aux_lo[0], aux_lo[1]), vaddq_s32(aux_lo[2], aux_lo[3])),
-                    vaddq_s32(vaddq_s32(aux_hi[0], aux_hi[1]), vaddq_s32(aux_hi[2], aux_hi[3])),
+                    vaddq_s32(vaddq_s32(aux_lo, aux_lo1), vaddq_s32(aux_lo2, aux_lo3)),
+                    vaddq_s32(vaddq_s32(aux_hi, aux_hi1), vaddq_s32(aux_hi2, aux_hi3)),
                 ),
                 f16_at(w, 208) * q.d,
             )
@@ -791,38 +821,53 @@ mod neon {
                 let d = f16_at(w, i * Q6_K_SIZE + 208);
                 for ti in 0..n {
                     let qb = &q[ti * nb + i];
-                    let mut aux_lo = [vdupq_n_s32(0); 4];
-                    let mut aux_hi = [vdupq_n_s32(0); 4];
-                    for j in 0..16usize {
-                        let a16 = vld1q_s8(a.as_ptr().add(16 * j));
-                        let qv = vld1q_s8(qb.qs.as_ptr().add(16 * j));
-                        let p16 = vmlal_s8(
-                            vmull_s8(vget_low_s8(a16), vget_low_s8(qv)),
-                            vget_high_s8(a16),
-                            vget_high_s8(qv),
-                        );
-                        let p = (j / 2) % 4;
-                        acc_scale(
-                            &mut aux_lo[p],
-                            &mut aux_hi[p],
-                            p16,
-                            *wp.add(192 + j) as i8 as i32,
-                        );
+                    // Four independent accumulator sets, named so the j order is
+                    // static: integer adds are exact, so any j-to-set assignment
+                    // gives the same eight lanes.
+                    let mut lo0 = vdupq_n_s32(0);
+                    let mut hi0 = vdupq_n_s32(0);
+                    let mut lo1 = vdupq_n_s32(0);
+                    let mut hi1 = vdupq_n_s32(0);
+                    let mut lo2 = vdupq_n_s32(0);
+                    let mut hi2 = vdupq_n_s32(0);
+                    let mut lo3 = vdupq_n_s32(0);
+                    let mut hi3 = vdupq_n_s32(0);
+                    macro_rules! dot {
+                        ($j:expr, $lo:ident, $hi:ident) => {{
+                            let a16 = vld1q_s8(a.as_ptr().add(16 * $j));
+                            let qv = vld1q_s8(qb.qs.as_ptr().add(16 * $j));
+                            let p16 = vmlal_s8(
+                                vmull_s8(vget_low_s8(a16), vget_low_s8(qv)),
+                                vget_high_s8(a16),
+                                vget_high_s8(qv),
+                            );
+                            acc_scale(
+                                &mut $lo,
+                                &mut $hi,
+                                p16,
+                                *wp.add(192 + $j) as i8 as i32,
+                            );
+                        }};
                     }
-                    let aux = store(
-                        vaddq_s32(
-                            vaddq_s32(aux_lo[0], aux_lo[1]),
-                            vaddq_s32(aux_lo[2], aux_lo[3]),
-                        ),
-                        vaddq_s32(
-                            vaddq_s32(aux_hi[0], aux_hi[1]),
-                            vaddq_s32(aux_hi[2], aux_hi[3]),
-                        ),
-                    );
-                    let dq = d * qb.d;
-                    for l in 0..8 {
-                        scratch[ti * 8 + l] += dq * aux[l] as f32;
-                    }
+                    dot!(0, lo0, hi0);
+                    dot!(1, lo0, hi0);
+                    dot!(2, lo1, hi1);
+                    dot!(3, lo1, hi1);
+                    dot!(4, lo2, hi2);
+                    dot!(5, lo2, hi2);
+                    dot!(6, lo3, hi3);
+                    dot!(7, lo3, hi3);
+                    dot!(8, lo0, hi0);
+                    dot!(9, lo0, hi0);
+                    dot!(10, lo1, hi1);
+                    dot!(11, lo1, hi1);
+                    dot!(12, lo2, hi2);
+                    dot!(13, lo2, hi2);
+                    dot!(14, lo3, hi3);
+                    dot!(15, lo3, hi3);
+                    let alo = vaddq_s32(vaddq_s32(lo0, lo1), vaddq_s32(lo2, lo3));
+                    let ahi = vaddq_s32(vaddq_s32(hi0, hi1), vaddq_s32(hi2, hi3));
+                    accum8(scratch.as_mut_ptr().add(ti * 8), alo, ahi, d * qb.d);
                 }
             }
             for ti in 0..n {
@@ -885,23 +930,37 @@ mod neon {
                     let sumi = bsum_min_term(qb, &mins);
                     let mut aux_lo = vdupq_n_s32(0);
                     let mut aux_hi = vdupq_n_s32(0);
-                    for (g, &sc) in scales.iter().take(8).enumerate() {
-                        let off = 64 * (g / 2) + 32 * (g % 2);
+                    let mut aux_lo1 = vdupq_n_s32(0);
+                    let mut aux_hi1 = vdupq_n_s32(0);
+                    // Two chains over the eight groups halve the dependency
+                    // depth; integer adds are exact, so the lanes are unchanged.
+                    for t in 0..4usize {
+                        let off = 64 * t;
                         acc_group(
                             &mut aux_lo,
                             &mut aux_hi,
-                            vld1q_u8(a.as_ptr().add(g * 32)),
-                            vld1q_u8(a.as_ptr().add(g * 32 + 16)),
+                            vld1q_u8(a.as_ptr().add(off)),
+                            vld1q_u8(a.as_ptr().add(off + 16)),
                             vld1q_s8(qb.qs.as_ptr().add(off)),
                             vld1q_s8(qb.qs.as_ptr().add(off + 16)),
-                            sc as i32,
+                            scales[2 * t] as i32,
+                        );
+                        acc_group(
+                            &mut aux_lo1,
+                            &mut aux_hi1,
+                            vld1q_u8(a.as_ptr().add(off + 32)),
+                            vld1q_u8(a.as_ptr().add(off + 48)),
+                            vld1q_s8(qb.qs.as_ptr().add(off + 32)),
+                            vld1q_s8(qb.qs.as_ptr().add(off + 48)),
+                            scales[2 * t + 1] as i32,
                         );
                     }
-                    let aux = store(aux_lo, aux_hi);
-                    let dq = d * qb.d;
-                    for l in 0..8 {
-                        scratch[ti * 8 + l] += dq * aux[l] as f32;
-                    }
+                    accum8(
+                        scratch.as_mut_ptr().add(ti * 8),
+                        vaddq_s32(aux_lo, aux_lo1),
+                        vaddq_s32(aux_hi, aux_hi1),
+                        d * qb.d,
+                    );
                     out[ti] -= dmin * qb.d * sumi as f32;
                 }
             }
@@ -955,23 +1014,37 @@ mod neon {
                     let sumi = bsum_min_term(qb, &mins);
                     let mut aux_lo = vdupq_n_s32(0);
                     let mut aux_hi = vdupq_n_s32(0);
-                    for (g, &sc) in scales.iter().take(8).enumerate() {
-                        let off = 64 * (g / 2) + 32 * (g % 2);
+                    let mut aux_lo1 = vdupq_n_s32(0);
+                    let mut aux_hi1 = vdupq_n_s32(0);
+                    // Two chains over the eight groups halve the dependency
+                    // depth; integer adds are exact, so the lanes are unchanged.
+                    for t in 0..4usize {
+                        let off = 64 * t;
                         acc_group(
                             &mut aux_lo,
                             &mut aux_hi,
-                            vld1q_u8(a.as_ptr().add(g * 32)),
-                            vld1q_u8(a.as_ptr().add(g * 32 + 16)),
+                            vld1q_u8(a.as_ptr().add(off)),
+                            vld1q_u8(a.as_ptr().add(off + 16)),
                             vld1q_s8(qb.qs.as_ptr().add(off)),
                             vld1q_s8(qb.qs.as_ptr().add(off + 16)),
-                            sc as i32,
+                            scales[2 * t] as i32,
+                        );
+                        acc_group(
+                            &mut aux_lo1,
+                            &mut aux_hi1,
+                            vld1q_u8(a.as_ptr().add(off + 32)),
+                            vld1q_u8(a.as_ptr().add(off + 48)),
+                            vld1q_s8(qb.qs.as_ptr().add(off + 32)),
+                            vld1q_s8(qb.qs.as_ptr().add(off + 48)),
+                            scales[2 * t + 1] as i32,
                         );
                     }
-                    let aux = store(aux_lo, aux_hi);
-                    let dq = d * qb.d;
-                    for l in 0..8 {
-                        scratch[ti * 8 + l] += dq * aux[l] as f32;
-                    }
+                    accum8(
+                        scratch.as_mut_ptr().add(ti * 8),
+                        vaddq_s32(aux_lo, aux_lo1),
+                        vaddq_s32(aux_hi, aux_hi1),
+                        d * qb.d,
+                    );
                     out[ti] -= dmin * qb.d * sumi as f32;
                 }
             }
