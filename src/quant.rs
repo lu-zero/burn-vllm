@@ -303,8 +303,10 @@ mod tests {
         let p = repack(GgmlType::Q5_1, &block);
         assert_eq!(p.fmt, fmt::F32);
         assert_eq!(p.w0.len(), 32);
+        // ggml: y[j] = d * x + m, value j+16 from the high nibble of qs[j].
         assert_eq!(f32::from_bits(p.w0[0]), 1.0);
         assert_eq!(f32::from_bits(p.w0[1]), 1.0);
+        assert_eq!(f32::from_bits(p.w0[16]), 1.5);
     }
 
     #[test]

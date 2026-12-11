@@ -5,6 +5,7 @@ mod generate;
 mod gpu;
 mod imageproc;
 mod inkling2;
+mod inkling2_lora;
 mod kernels;
 mod kolibri;
 mod model;

@@ -5,6 +5,7 @@
 //! NEON on aarch64), so decode measurements are meaningful without the CubeCL CPU backend.
 
 use crate::cpu_moe::{QuantX, dot_q8};
+use crate::inkling2_lora::{Lora, Target};
 use anyhow::{Result, ensure};
 use lm_loader::{GgmlType, Gguf, TensorInfo};
 
@@ -36,23 +37,33 @@ fn clip(x: &[f32], width: usize, scale: Option<&[f32]>, threshold: f32) -> Vec<f
     out
 }
 
+/// Print `name`'s element sum when `INKLING2_DUMP` is set: a checkpoint comparable with
+/// llama.cpp's `cb()` tensor trace (`llama-eval-callback`).
+fn dump(name: &str, v: &[f32]) {
+    if std::env::var_os("INKLING2_DUMP").is_some() {
+        eprintln!("DUMP {} {:.6}", name, v.iter().sum::<f32>());
+    }
+}
+
 /// Causal short convolution with residual, from llama.cpp `graph::convolve`.
-/// `history` has `conv - 1` rows of `channels` values (oldest first); updated in place.
+/// `history` holds the `conv - 1` most recent inputs, oldest first; one row is appended
+/// and the oldest dropped, so a caller can truncate it back to an earlier length.
 fn convolve(
     cur: &[f32],
     weight: &[f32],
     dynamic: Option<&[f32]>,
-    history: &mut [f32],
-    channels: usize,
+    history: &mut ConvPath,
     heads: usize,
     conv: usize,
+    keep_undo: bool,
 ) -> Vec<f32> {
+    let channels = cur.len();
     let mut out = vec![0.0f32; channels];
     for lag in 0..conv {
         // ggml stores conv weights and dynamic taps as [lag, channel/head] with lag
         // contiguous: element (lag, c) lives at `c * conv + lag`.
-        let window = if lag + 1 < conv {
-            &history[lag * channels..(lag + 1) * channels]
+        let window: &[f32] = if lag + 1 < conv {
+            &history.rows[lag]
         } else {
             cur
         };
@@ -60,16 +71,14 @@ fn convolve(
             out[i] += x * weight[i * conv + lag];
         }
         if let Some(d) = dynamic {
-            // llama.cpp indexes the dynamic tap by lag but takes its window from the
-            // OPPOSITE end of the concatenation: tap 0 multiplies `cur`, tap conv-1 the
-            // oldest history row (inkling2.cpp:224-226).
-            let dyn_window = if lag == 0 {
+            let per_head = channels / heads;
+            // llama.cpp pairs tap `lag` with window row `n_conv-1-lag`: tap 0 is the
+            // current input, tap n_conv-1 the oldest history row.
+            let dyn_window: &[f32] = if lag == 0 {
                 cur
             } else {
-                let row = conv - 1 - lag;
-                &history[row * channels..(row + 1) * channels]
+                &history.rows[conv - 1 - lag]
             };
-            let per_head = channels / heads;
             for h in 0..heads {
                 let t = d[h * conv + lag];
                 for i in 0..per_head {
@@ -79,11 +88,7 @@ fn convolve(
         }
     }
     // Shift history left by one row and append the current input.
-    for lag in 0..conv - 2 {
-        let (dst, src) = history.split_at_mut((lag + 1) * channels);
-        dst[lag * channels..(lag + 1) * channels].copy_from_slice(&src[..channels]);
-    }
-    history[(conv - 2) * channels..(conv - 1) * channels].copy_from_slice(cur);
+    history.append(cur.to_vec(), conv - 1, keep_undo);
     let scale = 1.0 / (((if dynamic.is_some() { 2 } else { 1 }) * conv + 1) as f32).sqrt();
     out.iter()
         .zip(cur)
@@ -215,25 +220,106 @@ fn matvec_gguf(ty: GgmlType, raw: &[u8], rows: usize, cols: usize, x: &[f32]) ->
         .collect()
 }
 
+/// Batched quantized matvec: every weight row is dequantized once and dotted with every
+/// token. Layout of the result is `[row][token]`, flattened row-major.
+fn matvec_gguf_multi(
+    ty: GgmlType,
+    raw: &[u8],
+    rows: usize,
+    cols: usize,
+    xs: &[&[f32]],
+) -> Vec<f32> {
+    use rayon::prelude::*;
+    let t = xs.len();
+    let mut out = vec![0.0f32; rows * t];
+    if ty == GgmlType::F32 {
+        let w: &[f32] = bytemuck::cast_slice(&raw[..rows * cols * 4]);
+        out.par_chunks_exact_mut(t).enumerate().for_each(|(r, o)| {
+            let wr = &w[r * cols..(r + 1) * cols];
+            for (j, x) in xs.iter().enumerate() {
+                o[j] = wr.iter().zip(*x).map(|(a, b)| a * b).sum();
+            }
+        });
+        return out;
+    }
+    let rb = ty.row_bytes(cols).expect("validated matrix row width");
+    out.par_chunks_exact_mut(t).enumerate().for_each_init(
+        || vec![0.0f32; cols], // one scratch buffer per worker, not per row
+        |w, (r, o)| {
+            crate::quant::dequant(ty, &raw[r * rb..(r + 1) * rb], w).expect("validated matrix row");
+            for (j, x) in xs.iter().enumerate() {
+                o[j] = w.iter().zip(*x).map(|(a, b)| a * b).sum();
+            }
+        },
+    );
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Model, state and forward pass
 // ---------------------------------------------------------------------------
+
+/// Independent short-conv histories kept per KV slot: k, v, post-attention, post-FFN.
+const CONV_PATHS: usize = 4;
 
 struct KvSlot {
     keys: Vec<Vec<f32>>,
     values: Vec<Vec<f32>>,
 }
 
+/// One short-conv history: a FIFO of the most recent inputs plus an undo log of the rows
+/// evicted since a mark was taken, so a partial rollback can restore an earlier window.
+struct ConvPath {
+    rows: Vec<Vec<f32>>,
+    undo: Vec<Vec<f32>>,
+    appends: u64,
+}
+
+impl ConvPath {
+    fn new(channels: usize, cap: usize) -> Self {
+        Self {
+            rows: vec![vec![0.0f32; channels]; cap],
+            undo: Vec::new(),
+            appends: 0,
+        }
+    }
+
+    fn append(&mut self, row: Vec<f32>, cap: usize, keep_undo: bool) {
+        if self.rows.len() == cap {
+            let front = self.rows.remove(0);
+            if keep_undo {
+                self.undo.push(front);
+            }
+        }
+        self.rows.push(row);
+        self.appends += 1;
+    }
+
+    fn rewind(&mut self, to: u64, keep: u64) {
+        let keep = keep.min(self.appends - to);
+        for _ in keep..self.appends - to {
+            self.rows.pop();
+            if let Some(front) = self.undo.pop() {
+                self.rows.insert(0, front);
+            }
+        }
+        self.appends = to + keep;
+    }
+}
+
 pub struct State {
     kv: Vec<KvSlot>,
-    conv: Vec<Vec<f32>>,
+    conv: Vec<[ConvPath; CONV_PATHS]>,
     pos: usize,
+    /// Outstanding marks; the undo log is only recorded while this is positive.
+    marks: usize,
 }
 
 impl State {
     pub fn new(cfg: &Config) -> Self {
         let slots = cfg.n_layers + (cfg.loop_passes - 1) * (cfg.loop_end - cfg.loop_start);
-        let channels = 2 * cfg.n_head_kv * cfg.head_dim + 2 * cfg.hidden;
+        let kv_dim = cfg.n_head_kv * cfg.head_dim;
+        let cap = cfg.conv - 1;
         Self {
             kv: (0..slots)
                 .map(|_| KvSlot {
@@ -241,15 +327,80 @@ impl State {
                     values: Vec::new(),
                 })
                 .collect(),
-            conv: vec![vec![0.0f32; (cfg.conv - 1) * channels]; slots],
+            conv: (0..slots)
+                .map(|_| {
+                    [
+                        ConvPath::new(kv_dim, cap),
+                        ConvPath::new(kv_dim, cap),
+                        ConvPath::new(cfg.hidden, cap),
+                        ConvPath::new(cfg.hidden, cap),
+                    ]
+                })
+                .collect(),
             pos: 0,
+            marks: 0,
         }
     }
+
+    /// Record the state length so a speculative draft can be discarded with [`Self::rewind`].
+    pub fn mark(&mut self) -> Mark {
+        self.marks += 1;
+        Mark {
+            pos: self.pos,
+            kv: self.kv.iter().map(|s| s.keys.len()).collect(),
+            conv: self
+                .conv
+                .iter()
+                .map(|paths| paths.each_ref().map(|c| c.appends))
+                .collect(),
+        }
+    }
+
+    /// Discard everything appended since `mark`.
+    pub fn rewind(&mut self, mark: Mark) {
+        self.rewind_to(mark, 0);
+    }
+
+    /// Keep only the first `keep` tokens appended since `mark`: the partial rollback a
+    /// batched verify needs when only part of its block is accepted.
+    pub fn rewind_to(&mut self, mark: Mark, keep: usize) {
+        self.pos = mark.pos + keep;
+        for (slot, len) in self.kv.iter_mut().zip(mark.kv) {
+            let k = keep.min(slot.keys.len() - len);
+            slot.keys.truncate(len + k);
+            slot.values.truncate(len + k);
+        }
+        for (paths, appends) in self.conv.iter_mut().zip(mark.conv) {
+            for (path, to) in paths.iter_mut().zip(appends) {
+                path.rewind(to, keep as u64);
+            }
+        }
+        self.marks -= 1;
+    }
+
+    /// Drop the undo log of marks that will never be rewound (call once per round).
+    pub fn forget_marks(&mut self) {
+        for paths in &mut self.conv {
+            for path in paths {
+                path.undo.clear();
+            }
+        }
+        self.marks = 0;
+    }
+}
+
+/// A saved state length, from [`State::mark`].
+#[derive(Clone)]
+pub struct Mark {
+    pos: usize,
+    kv: Vec<usize>,
+    conv: Vec<[u64; CONV_PATHS]>,
 }
 
 pub struct Model<'a> {
     g: &'a Gguf,
     cfg: Config,
+    lora: Option<Lora>,
 }
 
 impl<'a> Model<'a> {
@@ -258,7 +409,14 @@ impl<'a> Model<'a> {
         Ok(Self {
             g,
             cfg: Config::from_gguf(g)?,
+            lora: None,
         })
+    }
+
+    /// Attach a draft LoRA adapter; it is only applied when [`Self::forward_opts`] asks for it.
+    pub fn with_lora(mut self, lora: Lora) -> Self {
+        self.lora = Some(lora);
+        self
     }
 
     pub fn config(&self) -> &Config {
@@ -288,6 +446,13 @@ impl<'a> Model<'a> {
             t.ty
         );
         Ok(matvec_gguf(t.ty, raw, rows, cols, x))
+    }
+
+    /// Add the draft adapter's delta for `target` to a projection output, if one is loaded.
+    fn lora_apply(&self, layer: usize, target: Target, x: &[f32], y: &mut [f32]) {
+        if let Some(lora) = &self.lora {
+            lora.apply(layer, target, x, y);
+        }
     }
 
     /// Read an F32 residual-query weight matrix as raw values (not a projection).
@@ -334,22 +499,21 @@ impl<'a> Model<'a> {
         cur: &[f32],
         weight_name: &str,
         dynamic: Option<&[f32]>,
-        offset: usize,
+        path: usize,
         heads: usize,
     ) -> Result<Vec<f32>> {
         let (_, raw) = self.tensor(weight_name)?;
         let channels = cur.len();
         let w: &[f32] = bytemuck::cast_slice(&raw[..self.cfg.conv * channels * 4]);
-        let start = offset * (self.cfg.conv - 1);
-        let hist = &mut st.conv[slot][start..start + (self.cfg.conv - 1) * channels];
+        let keep_undo = st.marks > 0;
         Ok(convolve(
             cur,
             w,
             dynamic,
-            hist,
-            channels,
+            &mut st.conv[slot][path],
             heads,
             self.cfg.conv,
+            keep_undo,
         ))
     }
 
@@ -399,13 +563,13 @@ impl<'a> Model<'a> {
         blocks: &mut Vec<Vec<f32>>,
         message: Option<(&[f32], usize)>,
         tau: f32,
+        lora: bool,
     ) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
         let b = format!("blk.{li}.");
         let hidden = cfg.hidden;
         let is_swa = cfg.is_swa(ip);
         let n_kv_heads = cfg.n_head_kv;
-        let kv_dim = n_kv_heads * cfg.head_dim;
         let inp_sa = x.to_vec();
         if st.pos == 5 && (slot == 5 || slot == 6) {
             Self::dump_layer_tensor(&format!("layerin_{slot}"), x);
@@ -477,6 +641,12 @@ impl<'a> Model<'a> {
         let mut k = self.mat(&format!("{b}attn_k.weight"), &inputs[1])?;
         let mut v = self.mat(&format!("{b}attn_v.weight"), &inputs[2])?;
         let mut r = self.mat(&format!("{b}attn_rel.weight"), &inputs[0])?;
+        if lora {
+            self.lora_apply(li, Target::Q, &inputs[0], &mut q);
+            self.lora_apply(li, Target::K, &inputs[1], &mut k);
+            self.lora_apply(li, Target::V, &inputs[2], &mut v);
+            self.lora_apply(li, Target::Rel, &inputs[0], &mut r);
+        }
 
         let dynamic_k = if is_swa {
             None
@@ -503,7 +673,7 @@ impl<'a> Model<'a> {
             &v,
             &format!("{b}attn_v_conv.weight"),
             dynamic_v.as_deref(),
-            kv_dim,
+            1,
             n_kv_heads,
         )?;
 
@@ -527,12 +697,10 @@ impl<'a> Model<'a> {
                 *x *= tau;
             }
         }
-        if st.pos == 5 {
-            let tag = format!("pos{}", st.pos);
-            Self::dump_layer_tensor(&format!("Qcur_{slot}_{tag}"), &q);
-            Self::dump_layer_tensor(&format!("Kcur_{slot}_{tag}"), &k);
-            Self::dump_layer_tensor(&format!("Vcur_{slot}_{tag}"), &v);
-        }
+        dump(&format!("Qcur-{slot}"), &q);
+        dump(&format!("Kcur-{slot}"), &k);
+        dump(&format!("Vcur-{slot}"), &v);
+        dump(&format!("Rcur-{slot}"), &r);
 
         let sinks = self.mat(&format!("{b}attn_sink_proj.weight"), &inputs[0])?;
         let bias = self.rel_bias(&b, &r, &sinks)?;
@@ -582,16 +750,20 @@ impl<'a> Model<'a> {
         for (a, g) in attn.iter_mut().zip(gate) {
             *a *= 1.0 / (1.0 + (-g).exp());
         }
-        let wo = self.mat(&format!("{b}attn_output.weight"), &attn)?;
+        let mut wo = self.mat(&format!("{b}attn_output.weight"), &attn)?;
+        if lora {
+            self.lora_apply(li, Target::O, &attn, &mut wo);
+        }
         let mut cur = self.convolve(
             st,
             slot,
             &wo,
             &format!("{b}attn_post_conv.weight"),
             None,
-            2 * kv_dim,
+            2,
             cfg.hidden,
         )?;
+        dump(&format!("attn_out-{slot}"), &cur);
 
         if st.pos == 5 {
             Self::dump_layer_tensor(&format!("attn_out_{slot}"), &cur);
@@ -603,6 +775,7 @@ impl<'a> Model<'a> {
                 *c += s;
             }
         }
+        dump(&format!("ffn_inp-{slot}"), &cur);
 
         // MoE.
         let mut ffn_inp = cur.clone();
@@ -685,15 +858,14 @@ impl<'a> Model<'a> {
             &cur,
             &format!("{b}ffn_post_conv.weight"),
             None,
-            2 * kv_dim + hidden,
+            3,
             hidden,
         )?;
-        if st.pos == 5 {
-            Self::dump_layer_tensor(&format!("ffn_out_{slot}"), &ffn_out);
-        }
+        dump(&format!("ffn_out-{slot}"), &ffn_out);
         for (c, f) in ffn_inp.iter_mut().zip(&ffn_out) {
             *c += f;
         }
+        dump(&format!("l_out-{slot}"), &ffn_inp);
         Ok(ffn_inp)
     }
 
@@ -712,7 +884,25 @@ impl<'a> Model<'a> {
 
     /// Run one token through the whole network, returning unpadded logits.
     pub fn forward(&self, st: &mut State, token: u32) -> Result<Vec<f32>> {
+        self.forward_opts(st, token, self.cfg.loop_passes, false)
+    }
+
+    /// One token through the network with `loops` loop passes and, when `lora` is set, the
+    /// draft adapter applied to the attention projections. The self-speculative draft runs
+    /// `loops = 1` with the adapter; the verifier runs the checkpoint's loop count without it.
+    pub fn forward_opts(
+        &self,
+        st: &mut State,
+        token: u32,
+        loops: usize,
+        lora: bool,
+    ) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
+        ensure!(
+            (1..=cfg.loop_passes).contains(&loops),
+            "loops {loops} must be in 1..={}",
+            cfg.loop_passes
+        );
         let pos = st.pos;
         let emb = self.embedding(token)?;
         let ln: &[f32] = bytemuck::cast_slice(self.tensor("token_embd_norm.weight")?.1);
@@ -725,11 +915,11 @@ impl<'a> Model<'a> {
         let tau = 1.0 + cfg.log_alpha * (((pos + 1) / cfg.log_floor).max(1) as f32).ln();
         let mut blocks: Vec<Vec<f32>> = Vec::new();
         for il in 0..cfg.loop_start {
-            cur = self.layer(st, il, il, il, &cur, &mut blocks, None, tau)?;
+            cur = self.layer(st, il, il, il, &cur, &mut blocks, None, tau, lora)?;
         }
         let prelude = cur.clone();
         let prelude_blocks = blocks.clone();
-        for pass in 0..cfg.loop_passes {
+        for pass in 0..loops {
             let (bank, bank_out) = if pass > 0 {
                 (
                     blocks[prelude_blocks.len() + 1..].to_vec(),
@@ -766,19 +956,21 @@ impl<'a> Model<'a> {
                     &mut blocks,
                     msg.as_ref().map(|(m, p)| (m.as_slice(), *p)),
                     tau,
+                    lora,
                 )?;
             }
         }
         for il in cfg.loop_end..cfg.n_layers {
-            cur = self.layer(st, il, il, il, &cur, &mut blocks, None, tau)?;
+            cur = self.layer(st, il, il, il, &cur, &mut blocks, None, tau, lora)?;
         }
         let oq: &[f32] = bytemuck::cast_slice(self.tensor("output_res_query.weight")?.1);
         cur = mix(&blocks, &cur, oq, cfg.hidden, cfg.eps);
         let on: &[f32] = bytemuck::cast_slice(self.tensor("output_norm.weight")?.1);
         cur = rms_norm(&cur, on, cfg.eps);
+        dump("result_norm", &cur);
         let logits = self.mat("output.weight", &cur)?;
         st.pos += 1;
-        Ok(logits
+        let out: Vec<f32> = logits
             .into_iter()
             .take(cfg.vocab_unpadded)
             .map(|v| {
@@ -788,7 +980,516 @@ impl<'a> Model<'a> {
                     v
                 }
             })
-            .collect())
+            .collect();
+        dump("result_output", &out);
+        Ok(out)
+    }
+
+    /// Batched projection: one weight read, one dot per token. Returns one `rows` vector per
+    /// token, with each dot summed in the same order as [`Self::mat`].
+    fn mat_t(&self, name: &str, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        let (t, raw) = self.tensor(name)?;
+        ensure!(!xs.is_empty(), "mat_t: empty block");
+        if t.dims.len() == 1 {
+            // A 1-D query vector (residual query): no projection, just its weights.
+            let w: Vec<f32> = bytemuck::cast_slice::<u8, f32>(raw).to_vec();
+            return Ok(vec![w; xs.len()]);
+        }
+        ensure!(t.dims.len() == 2, "{name}: expected a matrix");
+        let cols = t.dims[0] as usize;
+        let rows = t.dims[1] as usize;
+        ensure!(
+            xs.iter().all(|x| x.len() == cols),
+            "{name}: token width {} != {cols}",
+            xs[0].len()
+        );
+        let views: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+        let flat = matvec_gguf_multi(t.ty, raw, rows, cols, &views);
+        let n = xs.len();
+        let mut out = vec![vec![0.0f32; rows]; n];
+        for (t, row) in out.iter_mut().enumerate() {
+            for (r, o) in row.iter_mut().enumerate() {
+                *o = flat[r * n + t];
+            }
+        }
+        Ok(out)
+    }
+
+    /// Run a block of tokens through the network in order, returning one logits vector per
+    /// token. Dense projections are shared across the block (each weight row is read once and
+    /// dotted with every token); attention, MoE, short conv and residual gating stay per token
+    /// with the same arithmetic as [`Self::forward`], so row `t` equals `forward` run on the
+    /// same prefix.
+    pub fn forward_batch(&self, st: &mut State, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        self.forward_batch_opts(st, tokens, self.cfg.loop_passes, false)
+    }
+
+    /// [`Self::forward_batch`] with a loop-count override and optional draft adapter, the
+    /// same knobs as [`Self::forward_opts`].
+    pub fn forward_batch_opts(
+        &self,
+        st: &mut State,
+        tokens: &[u32],
+        loops: usize,
+        lora: bool,
+    ) -> Result<Vec<Vec<f32>>> {
+        let cfg = &self.cfg;
+        ensure!(
+            (1..=cfg.loop_passes).contains(&loops),
+            "loops {loops} must be in 1..={}",
+            cfg.loop_passes
+        );
+        let t_count = tokens.len();
+        ensure!(t_count > 0, "forward_batch: empty block");
+        let pos = st.pos;
+        let ln: &[f32] = bytemuck::cast_slice(self.tensor("token_embd_norm.weight")?.1);
+        let mut cur = Vec::with_capacity(t_count);
+        for &token in tokens {
+            let emb = self.embedding(token)?;
+            cur.push(rms_norm(&emb, ln, cfg.eps));
+        }
+        let taus: Vec<f32> = (0..t_count)
+            .map(|t| {
+                let p = pos + t;
+                1.0 + cfg.log_alpha * (((p + 1) / cfg.log_floor).max(1) as f32).ln()
+            })
+            .collect();
+        let mut blocks: Vec<Vec<Vec<f32>>> = vec![Vec::new(); t_count];
+        let none: Vec<Option<Vec<f32>>> = vec![None; t_count];
+
+        for il in 0..cfg.loop_start {
+            cur = self.layer_multi(st, il, il, il, &cur, &mut blocks, &none, &taus, lora)?;
+        }
+        let prelude = cur.clone();
+        let prelude_blocks = blocks.clone();
+        for pass in 0..loops {
+            let mut bank: Vec<Vec<Vec<f32>>> = vec![Vec::new(); t_count];
+            let mut bank_out: Vec<Vec<f32>> = vec![Vec::new(); t_count];
+            if pass > 0 {
+                for t in 0..t_count {
+                    bank[t] = blocks[t][prelude_blocks[t].len() + 1..].to_vec();
+                    bank_out[t] = cur[t].clone();
+                    cur[t] = prelude[t].clone();
+                    blocks[t] = prelude_blocks[t].clone();
+                }
+            }
+            for ip in cfg.loop_start..cfg.loop_end {
+                let phys = if pass == 0 {
+                    ip
+                } else {
+                    cfg.n_layers
+                        + (pass - 1) * (cfg.loop_end - cfg.loop_start)
+                        + (ip - cfg.loop_start)
+                };
+                let mut msgs: Vec<Option<Vec<f32>>> = vec![None; t_count];
+                if pass > 0 {
+                    let mq = self.query(&format!("blk.{ip}.loop_msg_query.weight"))?;
+                    for t in 0..t_count {
+                        msgs[t] = Some(mix(&bank[t], &bank_out[t], &mq, cfg.hidden, cfg.eps));
+                    }
+                }
+                cur = self.layer_multi(st, ip, ip, phys, &cur, &mut blocks, &msgs, &taus, lora)?;
+            }
+        }
+        for il in cfg.loop_end..cfg.n_layers {
+            cur = self.layer_multi(st, il, il, il, &cur, &mut blocks, &none, &taus, lora)?;
+        }
+        let oq: &[f32] = bytemuck::cast_slice(self.tensor("output_res_query.weight")?.1);
+        let on: &[f32] = bytemuck::cast_slice(self.tensor("output_norm.weight")?.1);
+        let mut out = Vec::with_capacity(t_count);
+        for t in 0..t_count {
+            let mixed = mix(&blocks[t], &cur[t], oq, cfg.hidden, cfg.eps);
+            let normed = rms_norm(&mixed, on, cfg.eps);
+            let logits = self.mat("output.weight", &normed)?;
+            out.push(
+                logits
+                    .into_iter()
+                    .take(cfg.vocab_unpadded)
+                    .map(|v| {
+                        if cfg.softcap != 0.0 {
+                            cfg.softcap * (v / cfg.softcap).tanh()
+                        } else {
+                            v
+                        }
+                    })
+                    .collect(),
+            );
+        }
+        st.pos += t_count;
+        Ok(out)
+    }
+
+    /// One layer application for a block of `t_count` tokens, causal within the block. The
+    /// per-token arithmetic is the same as [`Self::layer`]; only the projections are shared.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_multi(
+        &self,
+        st: &mut State,
+        li: usize,
+        ip: usize,
+        slot: usize,
+        xs: &[Vec<f32>],
+        blocks: &mut [Vec<Vec<f32>>],
+        msgs: &[Option<Vec<f32>>],
+        taus: &[f32],
+        lora: bool,
+    ) -> Result<Vec<Vec<f32>>> {
+        let cfg = &self.cfg;
+        let b = format!("blk.{li}.");
+        let hidden = cfg.hidden;
+        let n = xs.len();
+        let is_swa = cfg.is_swa(ip);
+        let n_kv_heads = cfg.n_head_kv;
+        let inp_sa: Vec<Vec<f32>> = xs.to_vec();
+
+        // Attention inputs per token: residual stream mixed with earlier blocks, merged with
+        // the previous pass's gated message, then normalized.
+        let mut inputs: Vec<[Vec<f32>; 3]> = Vec::with_capacity(n);
+        let res_name = format!("{b}attn_res_query.weight");
+        let has_res = self.g.tensors.contains_key(&res_name);
+        let res_q = if has_res {
+            Some(self.query(&res_name)?)
+        } else {
+            None
+        };
+        for (t, x) in xs.iter().enumerate() {
+            let mut inp = [x.clone(), x.clone(), x.clone()];
+            if let Some(q) = &res_q {
+                let nq = q.len() / hidden;
+                let mixed = mix(&blocks[t], x, q, hidden, cfg.eps);
+                for (j, input) in inp.iter_mut().enumerate() {
+                    let off = if is_swa {
+                        0
+                    } else {
+                        j.min(nq.saturating_sub(1))
+                    } * hidden;
+                    *input = mixed[off..off + hidden].to_vec();
+                }
+            }
+            if let Some(msg) = &msgs[t] {
+                for j in 0..3 {
+                    let base = format!("blk.{ip}.loop_{}_ctrl", ["q", "k", "v"][j]);
+                    let down: &[f32] =
+                        bytemuck::cast_slice(self.tensor(&format!("{base}_down.weight"))?.1);
+                    let gain: &[f32] =
+                        bytemuck::cast_slice(self.tensor(&format!("{base}_gain.weight"))?.1);
+                    let forget: &[f32] =
+                        bytemuck::cast_slice(self.tensor(&format!("{base}_forget.weight"))?.1);
+                    let one = &msg[j * hidden..(j + 1) * hidden];
+                    inp[j] = control(&inp[j], one, down, gain, forget, cfg);
+                }
+            }
+            let norm_name = if is_swa {
+                format!("{b}attn_norm.weight")
+            } else {
+                format!("{b}attn_q_inp_norm.weight")
+            };
+            if is_swa && msgs[t].is_some() {
+                let w = self.f32_vec(&norm_name)?;
+                for input in &mut inp {
+                    *input = rms_norm(input, &w, cfg.eps);
+                }
+            } else if is_swa {
+                let w = self.f32_vec(&norm_name)?;
+                let normed = rms_norm(&inp[0], &w, cfg.eps);
+                inp = [normed.clone(), normed.clone(), normed];
+            } else {
+                for (j, stream) in ["q", "k", "v"].iter().enumerate() {
+                    let w = self.f32_vec(&format!("{b}attn_{stream}_inp_norm.weight"))?;
+                    inp[j] = rms_norm(&inp[j], &w, cfg.eps);
+                }
+            }
+            inputs.push(inp);
+        }
+
+        let mut qs = self.mat_t(
+            &format!("{b}attn_q.weight"),
+            &inputs.iter().map(|i| i[0].clone()).collect::<Vec<_>>(),
+        )?;
+        let mut ks = self.mat_t(
+            &format!("{b}attn_k.weight"),
+            &inputs.iter().map(|i| i[1].clone()).collect::<Vec<_>>(),
+        )?;
+        let mut vs = self.mat_t(
+            &format!("{b}attn_v.weight"),
+            &inputs.iter().map(|i| i[2].clone()).collect::<Vec<_>>(),
+        )?;
+        let mut rs = self.mat_t(
+            &format!("{b}attn_rel.weight"),
+            &inputs.iter().map(|i| i[0].clone()).collect::<Vec<_>>(),
+        )?;
+        if lora {
+            for t in 0..n {
+                self.lora_apply(li, Target::Q, &inputs[t][0], &mut qs[t]);
+                self.lora_apply(li, Target::K, &inputs[t][1], &mut ks[t]);
+                self.lora_apply(li, Target::V, &inputs[t][2], &mut vs[t]);
+                self.lora_apply(li, Target::Rel, &inputs[t][0], &mut rs[t]);
+            }
+        }
+
+        let dyn_k: Vec<Option<Vec<f32>>> = if is_swa {
+            vec![None; n]
+        } else {
+            let out = self.mat_t(
+                &format!("{b}attn_k_conv_proj.weight"),
+                &inputs.iter().map(|i| i[1].clone()).collect::<Vec<_>>(),
+            )?;
+            out.into_iter().map(Some).collect()
+        };
+        let dyn_v: Vec<Option<Vec<f32>>> = if is_swa {
+            vec![None; n]
+        } else {
+            let out = self.mat_t(
+                &format!("{b}attn_v_conv_proj.weight"),
+                &inputs.iter().map(|i| i[2].clone()).collect::<Vec<_>>(),
+            )?;
+            out.into_iter().map(Some).collect()
+        };
+        let mut ks = ks;
+        let mut vs = vs;
+        for t in 0..n {
+            ks[t] = self.convolve(
+                st,
+                slot,
+                &ks[t],
+                &format!("{b}attn_k_conv.weight"),
+                dyn_k[t].as_deref(),
+                0,
+                n_kv_heads,
+            )?;
+            vs[t] = self.convolve(
+                st,
+                slot,
+                &vs[t],
+                &format!("{b}attn_v_conv.weight"),
+                dyn_v[t].as_deref(),
+                1,
+                n_kv_heads,
+            )?;
+        }
+
+        let q_clip: &[f32] =
+            bytemuck::cast_slice(self.tensor(&format!("{b}attn_q_clip.weight"))?.1);
+        let r_clip: &[f32] =
+            bytemuck::cast_slice(self.tensor(&format!("{b}attn_rel_clip.weight"))?.1);
+        let mut qs = qs;
+        let mut rs = rs;
+        for t in 0..n {
+            qs[t] = clip(&qs[t], cfg.head_dim, Some(q_clip), cfg.qk_clip);
+            ks[t] = clip(&ks[t], cfg.head_dim, None, cfg.qk_clip);
+            for head in vs[t].chunks_exact_mut(cfg.head_dim) {
+                let s: f32 = head.iter().map(|x| x * x).sum::<f32>() / cfg.head_dim as f32;
+                let scale = 1.0 / (s + cfg.eps).sqrt();
+                for x in head {
+                    *x *= scale;
+                }
+            }
+            rs[t] = clip(&rs[t], cfg.rel_len, Some(r_clip), cfg.rel_clip);
+            if !is_swa {
+                let tau = taus[t];
+                for x in qs[t].iter_mut().chain(rs[t].iter_mut()) {
+                    *x *= tau;
+                }
+            }
+        }
+
+        let sinks = self.mat_t(
+            &format!("{b}attn_sink_proj.weight"),
+            &inputs.iter().map(|i| i[0].clone()).collect::<Vec<_>>(),
+        )?;
+        let biases: Vec<Vec<f32>> = (0..n)
+            .map(|t| self.rel_bias(&b, &rs[t], &sinks[t]))
+            .collect::<Result<_>>()?;
+
+        // Append the whole block, then attend causally within it.
+        let base = st.kv[slot].keys.len();
+        for (k, v) in ks.iter().zip(vs.iter()) {
+            st.kv[slot].keys.push(k.clone());
+            st.kv[slot].values.push(v.clone());
+        }
+        let scale = 1.0 / (cfg.head_dim as f32).sqrt();
+        let mut attn = vec![vec![0.0f32; cfg.n_head * cfg.head_dim]; n];
+        for t in 0..n {
+            let pos_t = st.pos + t;
+            let start = (base + t + 1).saturating_sub(cfg.swa);
+            let kv = &st.kv[slot];
+            for h in 0..cfg.n_head {
+                let kh = h / (cfg.n_head / n_kv_heads);
+                let qh = &qs[t][h * cfg.head_dim..(h + 1) * cfg.head_dim];
+                let mut scores = Vec::with_capacity(base + t + 2 - start);
+                let mut vids = Vec::with_capacity(base + t + 1 - start);
+                for j in start..=base + t {
+                    let kk = &kv.keys[j][kh * cfg.head_dim..(kh + 1) * cfg.head_dim];
+                    let dot: f32 = qh.iter().zip(kk).map(|(a, b)| a * b).sum();
+                    let d = pos_t.saturating_sub(j);
+                    scores.push(dot * scale + biases[t][d.min(cfg.rel_extent) * cfg.n_head + h]);
+                    vids.push(&kv.values[j]);
+                }
+                scores.push(0.0); // zero sink
+                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                let out = &mut attn[t][h * cfg.head_dim..(h + 1) * cfg.head_dim];
+                for (e, val) in exps.iter().zip(vids) {
+                    let w = e / sum;
+                    let vv = &val[kh * cfg.head_dim..(kh + 1) * cfg.head_dim];
+                    for (o, &x) in out.iter_mut().zip(vv) {
+                        *o += w * x;
+                    }
+                }
+            }
+        }
+
+        let gates = self.mat_t(
+            &format!("{b}attn_gate.weight"),
+            &inputs.iter().map(|i| i[0].clone()).collect::<Vec<_>>(),
+        )?;
+        for t in 0..n {
+            for (a, g) in attn[t].iter_mut().zip(&gates[t]) {
+                *a *= 1.0 / (1.0 + (-g).exp());
+            }
+        }
+        let mut wos = self.mat_t(&format!("{b}attn_output.weight"), &attn)?;
+        if lora {
+            for t in 0..n {
+                self.lora_apply(li, Target::O, &attn[t], &mut wos[t]);
+            }
+        }
+        let mut curs = Vec::with_capacity(n);
+        for t in 0..n {
+            let mut cur = self.convolve(
+                st,
+                slot,
+                &wos[t],
+                &format!("{b}attn_post_conv.weight"),
+                None,
+                2,
+                hidden,
+            )?;
+            if ip % cfg.block == 0 {
+                blocks[t].push(inp_sa[t].clone());
+            } else {
+                for (c, &s) in cur.iter_mut().zip(&inp_sa[t]) {
+                    *c += s;
+                }
+            }
+            curs.push(cur);
+        }
+
+        // MoE: route every token first, then run each selected expert once for all of its
+        // tokens (one weight read per expert instead of one per token-expert pair). Each
+        // token still accumulates its experts in rank order, so the result matches the
+        // per-token path exactly.
+        let fqs = self.mat_t(
+            &format!("{b}ffn_res_query.weight"),
+            &curs.iter().cloned().collect::<Vec<_>>(),
+        )?;
+        let mut normed = Vec::with_capacity(n);
+        for t in 0..n {
+            let mut cur = mix(&blocks[t], &curs[t], &fqs[t], hidden, cfg.eps);
+            if let Some(msg) = &msgs[t] {
+                let base = format!("blk.{ip}.loop_ffn_ctrl");
+                let down: &[f32] =
+                    bytemuck::cast_slice(self.tensor(&format!("{base}_down.weight"))?.1);
+                let gain: &[f32] =
+                    bytemuck::cast_slice(self.tensor(&format!("{base}_gain.weight"))?.1);
+                let forget: &[f32] =
+                    bytemuck::cast_slice(self.tensor(&format!("{base}_forget.weight"))?.1);
+                cur = control(&cur, &msg[3 * hidden..4 * hidden], down, gain, forget, cfg);
+            }
+            let norm: &[f32] = bytemuck::cast_slice(self.tensor(&format!("{b}ffn_norm.weight"))?.1);
+            normed.push(rms_norm(&cur, norm, cfg.eps));
+        }
+        let router = self.mat_t(&format!("{b}ffn_gate_inp.weight"), &normed)?;
+        let bias: &[f32] = bytemuck::cast_slice(self.tensor(&format!("{b}exp_probs_b.bias"))?.1);
+        let gu_scale = self.expert_scale(&format!("{b}ffn_gate_up_exps.weight"))?;
+        let dn_scale = self.expert_scale(&format!("{b}ffn_down_exps.weight"))?;
+        let mut weights: Vec<Vec<f32>> = Vec::with_capacity(n);
+        let mut picks: Vec<Vec<(usize, usize)>> = vec![Vec::new(); cfg.n_experts]; // expert -> (token, rank)
+        for (t, logits) in router.iter().enumerate() {
+            let probs: Vec<f32> = logits.iter().map(|l| 1.0 / (1.0 + (-l).exp())).collect();
+            let mut selected: Vec<(f32, usize)> = probs
+                .iter()
+                .zip(bias)
+                .enumerate()
+                .map(|(e, (&p, &b))| (p + b, e))
+                .collect();
+            selected.sort_by(|a, b| b.0.total_cmp(&a.0));
+            selected.truncate(cfg.n_expert_used);
+            let wsum: f32 = selected.iter().map(|&(_, e)| probs[e]).sum::<f32>() + 1e-20;
+            for (rank, &(_, e)) in selected.iter().enumerate() {
+                picks[e].push((t, rank));
+            }
+            weights.push(
+                selected
+                    .iter()
+                    .map(|&(_, e)| probs[e] / wsum * cfg.expert_scale)
+                    .collect(),
+            );
+        }
+        let mut downs: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); cfg.n_expert_used]; n];
+        for (e, group) in picks.iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            let nt = group.len();
+            let xs: Vec<&[f32]> = group.iter().map(|&(t, _)| normed[t].as_slice()).collect();
+            let (gu_ty, gu, gu_rows, gu_cols) =
+                self.expert(&format!("{b}ffn_gate_up_exps.weight"), e)?;
+            let guf = matvec_gguf_multi(gu_ty, gu, gu_rows, gu_cols, &xs);
+            let ff = gu_rows / 2;
+            let acts: Vec<Vec<f32>> = (0..nt)
+                .map(|j| {
+                    (0..ff)
+                        .map(|i| {
+                            let mut gate = guf[i * nt + j];
+                            let mut up = guf[(ff + i) * nt + j];
+                            if !gu_scale.is_empty() {
+                                gate *= gu_scale[e];
+                                up *= gu_scale[e];
+                            }
+                            cfg.situ_beta * (gate / cfg.situ_beta).tanh() / (1.0 + (-gate).exp())
+                                * cfg.situ_lb
+                                * (up / cfg.situ_lb).tanh()
+                        })
+                        .collect()
+                })
+                .collect();
+            let act_refs: Vec<&[f32]> = acts.iter().map(Vec::as_slice).collect();
+            let (dn_ty, dn, dn_rows, dn_cols) =
+                self.expert(&format!("{b}ffn_down_exps.weight"), e)?;
+            let df = matvec_gguf_multi(dn_ty, dn, dn_rows, dn_cols, &act_refs);
+            for (j, &(t, rank)) in group.iter().enumerate() {
+                let mut down: Vec<f32> = (0..dn_rows).map(|r| df[r * nt + j]).collect();
+                if !dn_scale.is_empty() {
+                    down.iter_mut().for_each(|v| *v *= dn_scale[e]);
+                }
+                downs[t][rank] = down;
+            }
+        }
+        for t in 0..n {
+            let mut cur = vec![0.0f32; hidden];
+            for (rank, w) in weights[t].iter().enumerate() {
+                for (c, d) in cur.iter_mut().zip(&downs[t][rank]) {
+                    *c += w * d;
+                }
+            }
+            let ffn_out = self.convolve(
+                st,
+                slot,
+                &cur,
+                &format!("{b}ffn_post_conv.weight"),
+                None,
+                3,
+                hidden,
+            )?;
+            let mut ffn_inp = curs[t].clone();
+            for (c, f) in ffn_inp.iter_mut().zip(&ffn_out) {
+                *c += f;
+            }
+            curs[t] = ffn_inp;
+        }
+        Ok(curs)
     }
 }
 
@@ -809,8 +1510,8 @@ pub fn generate(
         seed: 0x5eed,
     });
     let mut logits = Vec::new();
-    for &t in prompt {
-        logits = model.forward(st, t)?;
+    if !prompt.is_empty() {
+        logits = model.forward_batch(st, prompt)?.pop().unwrap();
     }
     let debug = std::env::var_os("INKLING2_DEBUG").is_some();
     let dump = std::env::var("INKLING2_DUMP_LOGITS").ok();

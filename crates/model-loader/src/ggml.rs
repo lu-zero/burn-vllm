@@ -319,6 +319,8 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), LayoutEr
             }
         }
         GgmlType::Q5_1 => {
+            // ggml dequantize_row_q5_1: y[j] and y[j+16] come from the low and high
+            // nibbles of qs[j], with the fifth bit j and j+16 of qh, then `d*x + m`.
             for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
                 let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
                 let m = f16::from_le_bytes([b[2], b[3]]).to_f32();
@@ -755,19 +757,23 @@ mod tests {
     }
 
     /// Q5_1 block = f16 d, f16 m, 4 high-bit bytes, 16 low-nibble bytes (24 bytes / 32 values).
+    /// Values j and j+16 share qs[j]; the fifth bit is qh bit j and j+16; y = d*x + m.
     #[test]
     fn q5_1_dequant() {
         let mut block = [0u8; 24];
         block[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
         block[2..4].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
-        block[4] = 0b1010_0100; // qh bit 2 set: value 2 has high bit 16
-        block[8] = 0x10; // value 0 low nibble 0, value 16 low nibble 1 (not value 1!)
+        block[4] = 0b1010_0100; // qh bits 2, 5 and 7 set
+        block[8] = 0x10; // value 0 low nibble 0, value 16 high nibble 1
         let mut out = [0f32; 32];
         dequant(GgmlType::Q5_1, &block, &mut out).unwrap();
         assert_eq!(out[0], 1.0); // low nibble 0, high bit 0, m added
-        assert_eq!(out[1], 1.0); // low nibble 0 (value1 uses block[9]), m added
+        assert_eq!(out[1], 1.0); // low nibble 0 (value 1 uses block[9]), m added
         assert_eq!(out[2], 9.0); // low nibble 0, high bit 2 set -> 16
-        assert_eq!(out[16], 1.5); // value16 low nibble 1, m added
+        assert_eq!(out[3], 1.0);
+        assert_eq!(out[5], 9.0);
+        assert_eq!(out[7], 9.0);
+        assert_eq!(out[16], 1.5); // value 16 low nibble 1, m added
         assert_eq!(GgmlType::from_u32(7).unwrap(), GgmlType::Q5_1);
         assert_eq!(GgmlType::Q5_1.block(), (32, 24));
     }
