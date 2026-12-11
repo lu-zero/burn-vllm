@@ -247,7 +247,8 @@ pub(crate) unsafe fn neon_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 }
 
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX) -> Option<f32> {
+pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX, x: &[f32]) -> Option<f32> {
+    let _ = x;
     match ty {
         GgmlType::Mxfp4 => neon::dot_mxfp4_q8(src, qx),
         GgmlType::Q5K => neon::dot_q5k_q8(src, qx),
@@ -272,6 +273,13 @@ pub(crate) fn dot_scalar(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     debug_assert_eq!(x.len() % be, 0);
     let mut sum = 0.0f32;
     match ty {
+        GgmlType::Iq4Xs => {
+            let mut w = vec![0.0f32; be];
+            for (xc, b) in x.chunks_exact(be).zip(src.chunks_exact(_bb)) {
+                crate::quant::dequant(ty, b, &mut w).expect("validated row");
+                sum += w.iter().zip(xc).map(|(a, b)| a * b).sum::<f32>();
+            }
+        }
         GgmlType::Mxfp4 => {
             for (xc, b) in x.chunks_exact(32).zip(src.chunks_exact(17)) {
                 let d = E8M0_LUT[b[0] as usize];
@@ -1509,6 +1517,7 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 mod neon {
 
+
     #[inline]
     fn f16_at(b: &[u8], off: usize) -> f32 {
         f16::from_le_bytes([b[off], b[off + 1]]).to_f32()
@@ -2325,7 +2334,8 @@ mod neon {
     }
 
     /// `kvalues_iq4nl` from ggml (also `KVALUES_IQ4NL` in the model-loader crate).
-    const IQ4NL_VALUES: [i8; 16] = [
+    const IQ4NL_VALUES: [i8; 16] =
+        [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq4xs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
@@ -3822,3 +3832,148 @@ mod neon {
         }
     }
 }
+
+// Restored from the pre-rebase branch: used by the Qwen3.5 dense path.
+/// Per-256 Q8_K activation: `d`, signed codes, and the per-16 sums.
+pub(crate) struct Q8K {
+    pub(crate) d: Vec<f32>,
+    pub(crate) qs: Vec<i8>,
+    pub(crate) bsums: Vec<i16>,
+}
+
+
+pub(crate) fn quantize_q8_k(x: &[f32]) -> Q8K {
+    let nb = x.len() / 256;
+    let mut out = Q8K {
+        d: vec![0.0; nb],
+        qs: vec![0; nb * 256],
+        bsums: vec![0; nb * 16],
+    };
+    for i in 0..nb {
+        let xb = &x[i * 256..(i + 1) * 256];
+        let mut max = 0.0f32;
+        let mut amax = 0.0f32;
+        for &v in xb {
+            let ax = v.abs();
+            if ax > amax {
+                amax = ax;
+                max = v;
+            }
+        }
+        if amax == 0.0 {
+            continue;
+        }
+        let iscale = -127.0f32 / max;
+        let q = &mut out.qs[i * 256..(i + 1) * 256];
+        for (o, &v) in q.iter_mut().zip(xb) {
+            *o = nearest_int_fused(iscale, v).min(127) as i8;
+        }
+        for j in 0..16 {
+            let mut sum = 0i32;
+            for ii in 0..16 {
+                sum += q[j * 16 + ii] as i32;
+            }
+            out.bsums[i * 16 + j] = sum as i16;
+        }
+        out.d[i] = 1.0 / iscale;
+    }
+    out
+}
+
+
+/// Per-32 Q8_0 activation (ggml `quantize_row_q8_0_ref`), with `d` kept as the f16
+/// value the block actually stores.
+pub(crate) struct Q8_0A {
+    pub(crate) d: Vec<f32>,
+    pub(crate) qs: Vec<i8>,
+}
+
+
+pub(crate) fn quantize_q8_0(x: &[f32]) -> Q8_0A {
+    let nb = x.len() / 32;
+    let mut out = Q8_0A {
+        d: vec![0.0; nb],
+        qs: vec![0; nb * 32],
+    };
+    for i in 0..nb {
+        let xb = &x[i * 32..(i + 1) * 32];
+        let amax = xb.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        out.d[i] = f16::from_f32(d).to_f32();
+        for (o, &v) in out.qs[i * 32..(i + 1) * 32].iter_mut().zip(xb) {
+            *o = (v * id).round() as i8;
+        }
+    }
+    out
+}
+
+// Restored from the pre-rebase branch: the Qwen3.5 NEON entry points.
+/// NEON f32 dot: `None` on non-aarch64 hosts (callers keep the scalar path).
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn neon_dot_f32(x: &[f32], y: &[f32]) -> Option<f32> {
+    Some(unsafe { neon::dot_f32(x, y) })
+}
+
+
+/// NEON `y += x * v`: `None` on non-aarch64 hosts.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn neon_mad_f32(y: &mut [f32], x: &[f32], v: f32) -> Option<()> {
+    unsafe { neon::mad_f32(y, x, v) };
+    Some(())
+}
+
+
+/// Repacked 8x8/4x8 GEMV kernels: `None` without DotProd (or off aarch64).
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn neon_gemv_q4k_8(rep: &[u8], nblocks: usize, q8: &Q8K) -> Option<Vec<f32>> {
+    neon::dotprod_available().then(|| unsafe { neon::gemv_q4k_8(rep, nblocks, q8) })
+}
+
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn neon_gemv_q5k_8(rep: &[u8], nblocks: usize, q8: &Q8K) -> Option<Vec<f32>> {
+    neon::dotprod_available().then(|| unsafe { neon::gemv_q5k_8(rep, nblocks, q8) })
+}
+
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn neon_gemv_q6k_8(rep: &[u8], nblocks: usize, q8: &Q8K) -> Option<Vec<f32>> {
+    neon::dotprod_available().then(|| unsafe { neon::gemv_q6k_8(rep, nblocks, q8) })
+}
+
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn neon_gemv_q8_0_4(rep: &[u8], nblocks: usize, a: &Q8_0A) -> Option<Vec<f32>> {
+    neon::dotprod_available().then(|| unsafe { neon::gemv_q8_0_4(rep, nblocks, a) })
+}
+
+
+/// NEON integer sums for the 4-row GEMM's per-row f32 tail: `None` without DotProd.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn neon_gemm_row(ty: GgmlType, w: &[u8], q8: &Q8K) -> Option<f32> {
+    if !neon::dotprod_available() {
+        return None;
+    }
+    Some(unsafe {
+        match ty {
+            GgmlType::Q4K => neon::gemm_row_q4k(w, q8),
+            GgmlType::Q5K => neon::gemm_row_q5k(w, q8),
+            GgmlType::Q6K => neon::gemm_row_q6k(w, q8),
+            _ => return None,
+        }
+    })
+}
+
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn neon_gemm_row_q8_0(w: &[u8], a: &Q8_0A) -> Option<f32> {
+    neon::dotprod_available().then(|| unsafe { neon::gemm_row_q8_0(w, a) })
+}
+
+// Restored from the pre-rebase branch.
+fn nearest_int_fused(scale: f32, v: f32) -> i32 {
+    let val = scale.mul_add(v, 12582912.0);
+    ((val.to_bits() & 0x007f_ffff) as i32) - 0x0040_0000
+}
+
