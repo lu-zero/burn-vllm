@@ -983,10 +983,12 @@ mod tests {
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    type TensorRecord = (Vec<u8>, Vec<u64>, u32, u64, Vec<u8>);
+
     struct GgufBuilder {
         version: u32,
         meta: Vec<(Vec<u8>, u32, Vec<u8>)>,
-        tensors: Vec<(Vec<u8>, Vec<u64>, u32, u64, Vec<u8>)>,
+        tensors: Vec<TensorRecord>,
         alignment: usize,
     }
 
