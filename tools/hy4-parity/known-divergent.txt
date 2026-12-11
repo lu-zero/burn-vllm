@@ -1,0 +1,16 @@
+# Hy4-flash REGRESSION baselines (NOT oracle golden) — do not treat as correct.
+# These five greedy chains currently DIFFER from llama.cpp because the oracle's
+# single-token decode kernel and its batched-prefill kernel produce different
+# near-tie argmaxes; our exact-dequant path tracks the batch regime. See PR #21.
+#
+# Use with: GOLDEN=tools/hy4-parity/known-divergent.txt BIN=... sh tools/hy4-parity/check_parity.sh
+# Purpose: detect accidental changes to the current behavior while the numeric
+# gap is being investigated. A MATCH here means "unchanged", not "correct".
+#
+# The same five prompts against the oracle decoding one token at a time are the
+# last five chains of golden-single-decode.txt (see README.md).
+The quick brown fox jumps over the lazy dog | 802,5466,19405,63357,52392,1278,269,34262,8988 | 220 407 6054 7488 1688 543 107365 4173 94553 965
+My favorite programming language is Rust because | 5274,15828,10557,4746,341,40438,1950 | 442 341 6425 11 9031 11 303 900 259 3193
+The meaning of life is | 802,6924,299,3025,341 | 259 9027 39095 303 19685 4856 415 33694 269 7792
+Once upon a midnight dreary, while I pondered, | 15875,5790,259,63045,48833,823,11,2192,356,63761,284,11 | 2192 356 63761 284 11 2192 356 63761 284 11
+probe 12433,11 | 12433,11 | 356 2547 3136 11 435 4128 4152 259 3193 4493

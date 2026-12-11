@@ -1,0 +1,23 @@
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index a7cae138a..95f7841dd 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3206,6 +3206,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+         }
+ 
++        cb(q, "fa_q", il);
++        cb(k, "fa_k", il);
++        cb(v, "fa_v", il);
++        cb(kq_mask, "fa_mask", il);
+         if (kv_rows) {
+             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
+                                            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+@@ -3213,6 +3217,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
+                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+         }
++        cb(cur, "fa_out", il);
+         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
+ 
+         ggml_flash_attn_ext_add_sinks(cur, sinks);

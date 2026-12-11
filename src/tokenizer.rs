@@ -1,12 +1,31 @@
 //! Byte-level BPE tokenizer built from GGUF `tokenizer.ggml.*` metadata (gpt2 model,
-//! qwen35 pre-tokenizer) or from a Hugging Face `tokenizer.json` (Tekken / Clipstral).
+//! qwen35/hy_v4 pre-tokenizers) or from a Hugging Face `tokenizer.json` (Tekken /
+//! Clipstral / Olmicro).
 
 use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
 use lm_loader::Gguf;
 use std::collections::HashMap;
+use std::path::Path;
 
 const QWEN35_PRE: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// GPT-NeoX / OLMo pre-tokenizer regex, used when a `tokenizer.json` does not carry one.
+const OLMO_PRE: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+// Transcribed from llama.cpp `src/llama-vocab.cpp`, `LLAMA_VOCAB_PRE_TYPE_HY_V4`
+// (shared with deepseek3-llm / hunyuan-dense / joyai-llm). llama.cpp applies these
+// three expressions in order, splitting the pieces produced by the previous one.
+// 1) numbers in groups of up to three digits,
+// 2) CJK runs (literal ranges, unlike the \p{...} expressions),
+// 3) letters with an optional leading punctuation/non-letter, punctuation, newlines,
+//    whitespace runs.
+const HY_V4_DIGITS: &str = r"\p{N}{1,3}";
+const HY_V4_CJK: &str = r"[一-龥぀-ゟ゠-ヿ]+";
+const HY_V4_MAIN: &str = r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]\^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##;
+// Transcribed from the model's tokenizer.json (llama.cpp `LLAMA_VOCAB_PRE_TYPE_INKLING2`):
+// GPT-2-style word splitting with case classes and 1..3-digit number groups.
+const INKLING2_PRE: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub struct Tokenizer {
     tokens: Vec<String>,
@@ -17,7 +36,8 @@ pub struct Tokenizer {
     is_special: Vec<bool>,
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
-    pre: Regex,
+    /// Pre-tokenizer expressions, applied in order (llama.cpp semantics).
+    pre: Vec<Regex>,
     /// GPT-2 BPE with `ignore_merges`: a pre-token present verbatim in the vocab is
     /// emitted as one token instead of being split into byte symbols and merged.
     ignore_merges: bool,
@@ -126,12 +146,25 @@ impl Tokenizer {
             bail!("unsupported tokenizer model {model}");
         }
         let pre = g.meta_str("tokenizer.ggml.pre").unwrap_or("default");
-        // inkling2 uses a GPT-2 regex pre-tokenizer; the Qwen35 regex is close enough for
-        // ordinary text, but its merges must be skipped when a piece is a vocab token.
-        let ignore_merges = pre == "inkling2";
-        if pre != "qwen35" && pre != "qwen2" && !ignore_merges {
-            eprintln!("warning: pre-tokenizer {pre:?} not recognized, using qwen35 regex");
-        }
+        // inkling2 and qwen4 use a GPT-2-style BPE whose merges are skipped when a
+        // pre-tokenized piece is already a vocab token.
+        let ignore_merges = pre == "inkling2" || pre == "qwen4";
+        // Hy4 (hy_v4) uses the deepseek3/hunyuan-dense regex set from llama.cpp.
+        // Its BPE does not use `ignore_merges`, matching our default.
+        let pre_patterns: &[&str] = if pre == "hy_v4" {
+            &[HY_V4_DIGITS, HY_V4_CJK, HY_V4_MAIN]
+        } else if pre == "inkling2" {
+            &[INKLING2_PRE]
+        } else {
+            if pre != "qwen35" && pre != "qwen2" && !ignore_merges {
+                eprintln!("warning: pre-tokenizer {pre:?} not recognized, using qwen35 regex");
+            }
+            &[QWEN35_PRE]
+        };
+        let pre_regexes = pre_patterns
+            .iter()
+            .map(|p| Regex::new(p).context("invalid pre-tokenizer regex"))
+            .collect::<Result<Vec<_>>>()?;
         let tokens: Vec<String> = g
             .meta_array("tokenizer.ggml.tokens")?
             .iter()
@@ -181,7 +214,7 @@ impl Tokenizer {
             is_special,
             byte_to_char,
             char_to_byte,
-            pre: Regex::new(QWEN35_PRE)?,
+            pre: pre_regexes,
             ignore_merges,
             eos,
             prefix_ids: Vec::new(),
@@ -261,9 +294,119 @@ impl Tokenizer {
             }
         }
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let byte_to_char = bytes_to_unicode();
+        let char_to_byte = byte_to_char
+            .iter()
+            .enumerate()
+            .map(|(b, &c)| (c, b as u8))
+            .collect();
         let (prefix_ids, suffix_ids) = hf_sequence_specials(&json["post_processor"]);
         let eos = suffix_ids.last().copied().unwrap_or(2);
+        Ok(Self {
+            tokens,
+            vocab,
+            merges,
+            specials,
+            is_special,
+            byte_to_char,
+            char_to_byte,
+            pre: vec![Regex::new(&pre)?],
+            ignore_merges: model["ignore_merges"].as_bool().unwrap_or(false),
+            eos,
+            prefix_ids,
+            suffix_ids,
+        })
+    }
 
+    /// Encode one sequence with the model's special prefix/suffix tokens (`<s>` ... `</s>`).
+
+    /// Build from a HuggingFace `tokenizer.json` (byte-level BPE). `eos` comes from the
+    /// checkpoint's `config.json`, which is the only place these base models declare it.
+    pub fn from_hf_json_with_eos(path: impl AsRef<Path>, eos: u32) -> Result<Self> {
+        let text = std::fs::read_to_string(path.as_ref())
+            .with_context(|| format!("reading {}", path.as_ref().display()))?;
+        Self::from_hf_json_str(&text, eos)
+    }
+
+    pub fn from_hf_json_str(text: &str, eos: u32) -> Result<Self> {
+        let v: serde_json::Value = serde_json::from_str(text).context("parsing tokenizer.json")?;
+        let model = v.get("model").context("tokenizer.json: no model")?;
+        let vocab_json = model
+            .get("vocab")
+            .and_then(|x| x.as_object())
+            .context("tokenizer.json: no model.vocab")?;
+        let added: Vec<(String, u64, bool)> = v
+            .get("added_tokens")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| {
+                        Some((
+                            t.get("content")?.as_str()?.to_owned(),
+                            t.get("id")?.as_u64()?,
+                            t.get("special").and_then(|s| s.as_bool()).unwrap_or(false),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let max_id = vocab_json
+            .values()
+            .filter_map(|x| x.as_u64())
+            .chain(added.iter().map(|(_, id, _)| *id))
+            .max()
+            .context("tokenizer.json: empty vocabulary")?;
+        let n = usize::try_from(max_id + 1).context("tokenizer.json: vocabulary too large")?;
+        let mut tokens = vec![String::new(); n];
+        for (tok, id) in vocab_json {
+            if let Some(id) = id.as_u64() {
+                tokens[id as usize] = tok.clone();
+            }
+        }
+        let mut is_special = vec![false; n];
+        for (content, id, _) in &added {
+            tokens[*id as usize] = content.clone();
+            is_special[*id as usize] = true;
+        }
+        let vocab: HashMap<String, u32> = tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.is_empty())
+            .map(|(i, t)| (t.clone(), i as u32))
+            .collect();
+        let mut merges = HashMap::new();
+        if let Some(list) = model.get("merges").and_then(|x| x.as_array()) {
+            for (rank, m) in list.iter().enumerate() {
+                let (a, b) = match m {
+                    serde_json::Value::String(s) => s.split_once(' ').context("bad merge")?,
+                    serde_json::Value::Array(pair) if pair.len() == 2 => (
+                        pair[0].as_str().context("merge not a string")?,
+                        pair[1].as_str().context("merge not a string")?,
+                    ),
+                    _ => bail!("tokenizer.json: unsupported merge entry {m:?}"),
+                };
+                let joined = format!("{a}{b}");
+                if let (Some(&ia), Some(&ib), Some(&im)) =
+                    (vocab.get(a), vocab.get(b), vocab.get(&joined))
+                {
+                    merges.entry((ia, ib)).or_insert((rank as u32, im));
+                }
+            }
+        }
+        let mut specials: Vec<(String, u32)> = added
+            .iter()
+            .filter(|(content, _, _)| !content.is_empty())
+            .map(|(content, id, _)| (content.clone(), *id as u32))
+            .collect();
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let ignore_merges = model
+            .get("ignore_merges")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let pre_src = v
+            .pointer("/pre_tokenizer/pretokenizers/0/pattern/Regex")
+            .and_then(|x| x.as_str())
+            .unwrap_or(OLMO_PRE);
         let byte_to_char = bytes_to_unicode();
         let char_to_byte = byte_to_char
             .iter()
@@ -278,11 +421,13 @@ impl Tokenizer {
             is_special,
             byte_to_char,
             char_to_byte,
-            pre: Regex::new(&pre)?,
-            ignore_merges: model["ignore_merges"].as_bool().unwrap_or(false),
+            pre: vec![
+                Regex::new(pre_src).context("tokenizer.json: bad pre-tokenizer regex")?,
+            ],
+            ignore_merges,
             eos,
-            prefix_ids,
-            suffix_ids,
+            prefix_ids: Vec::new(),
+            suffix_ids: Vec::new(),
         })
     }
 
@@ -328,8 +473,28 @@ impl Tokenizer {
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
-        for m in self.pre.find_iter(text) {
-            let piece = m?.as_str();
+        // llama.cpp applies every pre-tokenizer expression in order, further splitting
+        // the pieces produced by the previous one (unmatched gaps are kept as pieces).
+        let mut pieces = vec![text];
+        for re in &self.pre {
+            let mut split = Vec::new();
+            for piece in pieces {
+                let mut last = 0;
+                for m in re.find_iter(piece) {
+                    let m = m?;
+                    if m.start() > last {
+                        split.push(&piece[last..m.start()]);
+                    }
+                    split.push(&piece[m.start()..m.end()]);
+                    last = m.end();
+                }
+                if last < piece.len() {
+                    split.push(&piece[last..]);
+                }
+            }
+            pieces = split;
+        }
+        for piece in pieces {
             // Byte-level pieces are matched against the vocab after the byte-to-unicode
             // mapping (HF `ignore_merges` / tiktoken semantics), not verbatim.
             let mapped: Vec<char> = piece
@@ -384,6 +549,99 @@ impl Tokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HY4_MODEL: &str = "/mnt/models/hy4-flash-gguf/Hy4-flash-Q4_K_M-00001-of-00002.gguf";
+
+    fn hy4_tokenizer() -> Option<Tokenizer> {
+        let path = std::path::Path::new(HY4_MODEL);
+        if !path.exists() {
+            eprintln!("skipping: {} not present", path.display());
+            return None;
+        }
+        let g = Gguf::open_allow_split(path).unwrap();
+        assert_eq!(g.meta_str("tokenizer.ggml.pre").unwrap(), "hy_v4");
+        Some(Tokenizer::from_gguf(&g).unwrap())
+    }
+
+    #[test]
+    fn hy4_prompt_matches_llama_cpp_oracle() {
+        let Some(tok) = hy4_tokenizer() else { return };
+        // llama.cpp oracle (`tokenize_hy4`): 12433,11,1215,2046,341
+        assert_eq!(
+            tok.encode("Hello, my name is").unwrap(),
+            [12433, 11, 1215, 2046, 341]
+        );
+    }
+
+    #[test]
+    fn hy4_pre_tokenizer_matches_llama_cpp_oracle() {
+        let Some(tok) = hy4_tokenizer() else { return };
+        // Token ids produced by the llama.cpp oracle for the same GGUF. In particular
+        // digits are grouped 1-3 at a time (`\p{N}{1,3}`), unlike the qwen35 fallback.
+        for (text, expected) in [
+            ("1234", vec![6636, 19]),
+            ("1234567", vec![6636, 17243, 22]),
+            ("1234567890", vec![6636, 17243, 29041, 15]),
+            ("abc123def", vec![22354, 6636, 2345]),
+            (",my name", vec![11, 4621, 2046]),
+            (
+                "Hello, world! It's 2026.",
+                vec![12433, 11, 3048, 0, 1177, 715, 220, 983, 21, 13],
+            ),
+            ("café", vec![66, 2592, 729]),
+            (
+                "naïve café — 東京 🚀",
+                vec![3231, 99726, 75970, 2227, 220, 37248, 96542, 222],
+            ),
+            ("  indented\ttab", vec![220, 1189, 31471, 197, 20484]),
+            ("foo_bar", vec![17726, 64006]),
+            ("It's 2026.", vec![2294, 715, 220, 983, 21, 13]),
+            (
+                "一龥぀ゟ゠ヿ",
+                vec![398, 3275, 98, 408, 222, 581, 253, 581, 254, 690, 123],
+            ),
+            ("Hello,world", vec![12433, 11, 25509]),
+            ("  hello   world", vec![220, 33146, 256, 3048]),
+        ] {
+            let ids = tok.encode(text).unwrap();
+            assert_eq!(ids, expected, "oracle mismatch for {text:?}");
+            let bytes: Vec<u8> = ids.iter().flat_map(|&i| tok.token_bytes(i)).collect();
+            assert_eq!(String::from_utf8(bytes).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn hf_json_roundtrip() {
+        let byte_to_char = bytes_to_unicode();
+        let mut vocab = serde_json::Map::new();
+        for (b, c) in byte_to_char.iter().enumerate() {
+            vocab.insert(c.to_string(), serde_json::json!(b));
+        }
+        vocab.insert("ab".into(), serde_json::json!(256));
+        vocab.insert("<|eot|>".into(), serde_json::json!(257));
+        let json = serde_json::json!({
+            "model": {
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": [["a", "b"]],
+                "ignore_merges": false,
+            },
+            "added_tokens": [{"id": 257, "content": "<|eot|>", "special": true}],
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": OLMO_PRE}, "behavior": "Removed", "invert": true},
+            ]},
+        })
+        .to_string();
+        let tok = Tokenizer::from_hf_json_str(&json, 257).unwrap();
+        assert_eq!(tok.encode("ab").unwrap(), vec![256]);
+        assert_eq!(tok.encode("a b").unwrap(), vec![97, 32, 98]);
+        assert_eq!(*tok.encode("x<|eot|>").unwrap().last().unwrap(), 257);
+        for text in ["Hello, world!", "naïve café 東京", "1234567 x=y+z;\r\n"] {
+            let ids = tok.encode(text).unwrap();
+            let bytes: Vec<u8> = ids.iter().flat_map(|&i| tok.token_bytes(i)).collect();
+            assert_eq!(String::from_utf8(bytes).unwrap(), text);
+        }
+    }
 
     #[test]
     fn roundtrip() {
