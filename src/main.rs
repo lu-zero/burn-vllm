@@ -48,6 +48,9 @@ struct Cli {
     /// Max new tokens.
     #[arg(short = 'n', default = "256")]
     n: usize,
+    /// Dump first-token logits (Olala format) to PATH; prompt ids go to PATH.ids.
+    #[arg(long)]
+    dump_logits: Option<PathBuf>,
     /// Sampling temperature (0 = greedy).
     #[arg(long)]
     temp: Option<f32>,
@@ -334,6 +337,7 @@ fn main() -> Result<()> {
         sampling: args.sampling(),
         spec_k,
         stop,
+        logits_dump: args.dump_logits.clone(),
     };
     if let RunMode::Serve(addr) = mode {
         let model_name = model_path
@@ -440,6 +444,7 @@ mod tests {
             raw: false,
             no_think: false,
             n: 256,
+            dump_logits: None,
             temp: None,
             top_k: None,
             top_p: None,

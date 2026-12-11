@@ -154,6 +154,7 @@ impl Engine {
             sampling: job.sampling.clone(),
             spec_k: self.base.spec_k,
             stop: self.base.stop.clone(),
+            logits_dump: None,
         };
         let mut st = self.model.new_state(self.ctx, params.spec_k);
         let mut text = Text::new(&job.stops, job.think);
