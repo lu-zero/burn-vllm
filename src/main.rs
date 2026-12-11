@@ -11,6 +11,7 @@ mod kernels;
 mod kolibri;
 mod mc_eval;
 mod model;
+mod olmicro;
 mod quant;
 mod radix;
 mod sampler;
@@ -30,7 +31,8 @@ const DEFAULT_MODEL: &str = "/home/theo/.cache/huggingface/hub/models--unsloth--
 /// Qwen3.5-35B-A3B (qwen35moe GGUF) on CubeCL: generate from the command line.
 #[derive(Args, Debug)]
 struct Cli {
-    /// GGUF file (qwen35moe). Default: the Qwen3.5-35B-A3B MXFP4 snapshot in the HF cache.
+    /// GGUF file (qwen35moe) or an HF Olmicro safetensors checkpoint/directory.
+    /// Default: the Qwen3.5-35B-A3B MXFP4 snapshot in the HF cache.
     #[arg(long)]
     model: Option<PathBuf>,
     /// Runtime: cuda, wgpu or cpu (default: cuda if built, else wgpu, else cpu).
@@ -189,6 +191,10 @@ fn main() -> Result<()> {
     env_logger::init();
     enable_kernel_cache();
     let model_path = args.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into());
+    // Olmicro checkpoints are HF safetensors, not GGUF, and run on the CPU path.
+    if olmicro::is_checkpoint(&model_path) {
+        return run_olmicro(&args, &model_path);
+    }
     let gguf = lm_loader::Gguf::open(&model_path)?;
     // Hy4-flash is P1 only: parse config and validate the shard-1 tensor inventory.
     if gguf.architecture()? == "hy_v4_flash" {
@@ -429,6 +435,64 @@ fn main() -> Result<()> {
         model.cache_sequence(&st);
         model.release_state(st);
     }
+    Ok(())
+}
+
+/// Olmicro (HF safetensors) on the CPU path: no GPU device is created, so this works on
+/// hosts without CUDA/wgpu. The model is a base LM, so the prompt is fed verbatim.
+fn run_olmicro(args: &Cli, path: &std::path::Path) -> Result<()> {
+    let (model, cfg) = olmicro::load(path)?;
+    let dir = olmicro::checkpoint_dir(path);
+    let tok = tokenizer::Tokenizer::from_hf_json_with_eos(
+        dir.join("tokenizer.json"),
+        cfg.eos.unwrap_or_default(),
+    )?;
+    let text = args.prompts[0].clone();
+    let prompt = match std::env::var("OLMICRO_PROMPT_IDS") {
+        Ok(v) => v
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+            .collect::<Vec<_>>(),
+        Err(_) => tok.encode(&text)?,
+    };
+    eprintln!(
+        "olmicro: {} layers ({}/{} linear/attention), {} heads, {} head dim, {} vocab, prompt {} tokens",
+        cfg.n_layers,
+        cfg.layer_types
+            .iter()
+            .filter(|k| **k == lm_loader::OlmicroLayer::Linear)
+            .count(),
+        cfg.layer_types
+            .iter()
+            .filter(|k| **k == lm_loader::OlmicroLayer::Full)
+            .count(),
+        cfg.n_heads,
+        cfg.head_dim,
+        cfg.vocab,
+        prompt.len()
+    );
+    let mut st = olmicro::State::new(&cfg);
+    let started = Instant::now();
+    let mut generated = 0usize;
+    // Base model: greedy by default, sampling only when --temp is given.
+    olmicro::generate(
+        &model,
+        &mut st,
+        &prompt,
+        args.n,
+        args.temp.unwrap_or(0.0),
+        |id| {
+            print!("{}", String::from_utf8_lossy(&tok.token_bytes(id)));
+            std::io::stdout().flush().ok();
+            generated += 1;
+        },
+    )?;
+    println!();
+    let secs = started.elapsed().as_secs_f64();
+    eprintln!(
+        "olmicro: {generated} tokens in {secs:.2}s ({:.2} tok/s)",
+        generated as f64 / secs.max(1e-6)
+    );
     Ok(())
 }
 
