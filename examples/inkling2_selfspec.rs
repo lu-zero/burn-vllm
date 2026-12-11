@@ -18,10 +18,10 @@
 //!     --lora /mnt/models/tarat122-inkling-selfspec-p1-draft --n 24
 //! ```
 
-#[path = "../src/fused.rs"]
-mod fused;
 #[path = "../src/cpu_moe.rs"]
 mod cpu_moe;
+#[path = "../src/fused.rs"]
+mod fused;
 #[path = "../src/inkling2.rs"]
 mod inkling2;
 #[path = "../src/inkling2_lora.rs"]
