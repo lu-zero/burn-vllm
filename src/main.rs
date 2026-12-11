@@ -1,5 +1,6 @@
 mod cpu_moe;
 mod embed;
+mod fused;
 mod generate;
 mod gpu;
 mod imageproc;
