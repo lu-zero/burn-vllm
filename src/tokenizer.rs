@@ -23,6 +23,9 @@ const OLMO_PRE: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\
 const HY_V4_DIGITS: &str = r"\p{N}{1,3}";
 const HY_V4_CJK: &str = r"[一-龥぀-ゟ゠-ヿ]+";
 const HY_V4_MAIN: &str = r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]\^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##;
+// Transcribed from the model's tokenizer.json (llama.cpp `LLAMA_VOCAB_PRE_TYPE_INKLING2`):
+// GPT-2-style word splitting with case classes and 1..3-digit number groups.
+const INKLING2_PRE: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub struct Tokenizer {
     tokens: Vec<String>,
@@ -150,6 +153,8 @@ impl Tokenizer {
         // Its BPE does not use `ignore_merges`, matching our default.
         let pre_patterns: &[&str] = if pre == "hy_v4" {
             &[HY_V4_DIGITS, HY_V4_CJK, HY_V4_MAIN]
+        } else if pre == "inkling2" {
+            &[INKLING2_PRE]
         } else {
             if pre != "qwen35" && pre != "qwen2" && !ignore_merges {
                 eprintln!("warning: pre-tokenizer {pre:?} not recognized, using qwen35 regex");
