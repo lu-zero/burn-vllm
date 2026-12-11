@@ -1897,7 +1897,7 @@ unsafe fn dot_q6_k_q8_k_neon_block(w: &[u8], q: &Q8K) -> Result<f32> {
 /// exactly on `.5` only after rounding (exact value just below) rounds inward.
 /// The unfused form flips such codes by one, e.g. `-225.40256 * 0.2284801`.
 #[inline]
-fn nearest_int_prod(a: f32, b: f32) -> i32 {
+pub(crate) fn nearest_int_prod(a: f32, b: f32) -> i32 {
     let i = a.mul_add(b, 12582912.0f32).to_bits() as i32;
     (i & 0x007fffff) - 0x00400000
 }
