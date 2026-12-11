@@ -15,6 +15,8 @@ JIT-compiled at runtime (NVRTC on CUDA, WGSL/SPIR-V on wgpu), so the build is a 
 - Experts larger than VRAM: each layer keeps an LRU pool of expert slots on the device and
   refills misses from the mmap'd GGUF. With enough VRAM every expert is resident and decode
   never syncs with the host for routing.
+- Also reads Ai2 **Olmicro** HF safetensors checkpoints (hybrid Gated DeltaNet / NoPE
+  attention, 275M–2.7B) on the CPU path; see [docs/olmicro.md](docs/olmicro.md).
 
 ## Usage
 
@@ -67,7 +69,8 @@ message and stream deltas) and the answer in `content`; the `<think>` tags are n
 
 | File | Contents |
 |---|---|
-| `crates/model-loader` | backend-neutral mmap GGUF (v2/v3) reader, GGML block layouts, f32 dequantizer, strict error & session validation |
+| `crates/model-loader` | backend-neutral mmap GGUF (v2/v3) and safetensors readers, GGML block layouts, f32 dequantizer, strict error & session validation |
+| `src/olmicro.rs` | Olmicro (HF safetensors) CPU forward: hybrid Gated DeltaNet + NoPE attention |
 | `docs/kernel-specs.md` | backend-neutral kernel specs (inputs/outputs, reduction order, numeric contracts, negative controls) |
 | `src/quant.rs` | CubeCL GPU repacking into 4-byte-aligned kernel layouts (re-exporting `GgmlType` and dequant from `model-loader`) |
 | `src/kernels.rs` | CubeCL kernels: quantized matmul / dequant, RMSNorm, GDN conv + recurrence, RoPE + gated attention, MoE routing / grouped experts / combine |

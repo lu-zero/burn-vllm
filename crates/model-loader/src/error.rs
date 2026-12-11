@@ -383,6 +383,118 @@ impl fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
+/// Errors arising from HF safetensors checkpoints, their `config.json`, or inventory checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SafetensorsError {
+    HeaderTooShort {
+        len: usize,
+    },
+    HeaderLength {
+        header: u64,
+        file_len: usize,
+    },
+    InvalidHeader(String),
+    MissingField {
+        what: String,
+        field: &'static str,
+    },
+    InvalidField {
+        what: String,
+        field: &'static str,
+        value: String,
+    },
+    UnsupportedDtype {
+        dtype: String,
+    },
+    TensorOutOfBounds {
+        tensor: String,
+        end: usize,
+        data_len: usize,
+    },
+    SizeMismatch {
+        tensor: String,
+        shape: Vec<usize>,
+        dtype: String,
+        expected: usize,
+        actual: usize,
+    },
+    MissingTensor {
+        name: String,
+    },
+    UnexpectedTensor {
+        name: String,
+    },
+    ShapeMismatch {
+        name: String,
+        expected: Vec<usize>,
+        actual: Vec<usize>,
+    },
+}
+
+impl fmt::Display for SafetensorsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HeaderTooShort { len } => {
+                write!(
+                    f,
+                    "safetensors: file is {len} bytes, shorter than the 8-byte header length"
+                )
+            }
+            Self::HeaderLength { header, file_len } => write!(
+                f,
+                "safetensors: header length {header} does not fit in a {file_len}-byte file"
+            ),
+            Self::InvalidHeader(msg) => write!(f, "safetensors: invalid header: {msg}"),
+            Self::MissingField { what, field } => {
+                write!(f, "safetensors: {what} is missing required field {field:?}")
+            }
+            Self::InvalidField { what, field, value } => {
+                write!(f, "safetensors: {what} has invalid {field}: {value}")
+            }
+            Self::UnsupportedDtype { dtype } => {
+                write!(f, "safetensors: unsupported dtype {dtype}")
+            }
+            Self::TensorOutOfBounds {
+                tensor,
+                end,
+                data_len,
+            } => write!(
+                f,
+                "safetensors: tensor {tensor:?} ends at byte {end}, past the {data_len}-byte data section"
+            ),
+            Self::SizeMismatch {
+                tensor,
+                shape,
+                dtype,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "safetensors: tensor {tensor:?} {dtype}{shape:?} needs {expected} bytes, header reserves {actual}"
+            ),
+            Self::MissingTensor { name } => {
+                write!(f, "safetensors: missing required tensor {name:?}")
+            }
+            Self::UnexpectedTensor { name } => {
+                write!(
+                    f,
+                    "safetensors: unexpected tensor {name:?} present in checkpoint"
+                )
+            }
+            Self::ShapeMismatch {
+                name,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "safetensors: tensor {name:?} has shape {actual:?}, expected {expected:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SafetensorsError {}
+
 /// Top-level error type returned by `model-loader`.
 #[derive(Debug)]
 pub enum Error {
@@ -393,6 +505,7 @@ pub enum Error {
     Parse(ParseError),
     Layout(LayoutError),
     Validation(ValidationError),
+    Safetensors(SafetensorsError),
 }
 
 impl Error {
@@ -415,6 +528,7 @@ impl fmt::Display for Error {
             Self::Parse(err) => fmt::Display::fmt(err, f),
             Self::Layout(err) => fmt::Display::fmt(err, f),
             Self::Validation(err) => fmt::Display::fmt(err, f),
+            Self::Safetensors(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -426,6 +540,7 @@ impl std::error::Error for Error {
             Self::Parse(err) => Some(err),
             Self::Layout(err) => Some(err),
             Self::Validation(err) => Some(err),
+            Self::Safetensors(err) => Some(err),
         }
     }
 }
@@ -445,5 +560,11 @@ impl From<LayoutError> for Error {
 impl From<ValidationError> for Error {
     fn from(err: ValidationError) -> Self {
         Self::Validation(err)
+    }
+}
+
+impl From<SafetensorsError> for Error {
+    fn from(err: SafetensorsError) -> Self {
+        Self::Safetensors(err)
     }
 }
