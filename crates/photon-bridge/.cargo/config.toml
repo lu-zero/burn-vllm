@@ -1,0 +1,5 @@
+# Burn's `flex` backend pulls `gemm-f16`, whose aarch64 NEON assembly assumes
+# the `fp16` target feature is enabled globally. burn-vllm's own kernels avoid
+# this dependency; the PHOTON bridge uses Burn, so enable the feature here.
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["-C", "target-feature=+fp16"]
