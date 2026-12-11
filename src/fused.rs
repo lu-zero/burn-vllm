@@ -11,7 +11,12 @@ use half::f16;
 pub fn supports(ty: GgmlType) -> bool {
     matches!(
         ty,
-        GgmlType::Q8_0 | GgmlType::Q5_1 | GgmlType::Q5K | GgmlType::Q6K
+        GgmlType::Q8_0
+            | GgmlType::Q5_1
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Bf16
+            | GgmlType::F16
     )
 }
 
@@ -24,6 +29,18 @@ pub fn dot_row(ty: GgmlType, row: &[u8], x: &[f32]) -> Option<f32> {
     }
     let mut sum = 0.0f32;
     match ty {
+        GgmlType::Bf16 => {
+            // ggml BF16 is the upper 16 bits of an f32; no exponent table needed.
+            for (xv, b) in x.iter().zip(row.chunks_exact(2)) {
+                let w = f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16);
+                sum += w * xv;
+            }
+        }
+        GgmlType::F16 => {
+            for (xv, b) in x.iter().zip(row.chunks_exact(2)) {
+                sum += half::f16::from_le_bytes([b[0], b[1]]).to_f32() * xv;
+            }
+        }
         GgmlType::Q8_0 => {
             for (xc, b) in x.chunks_exact(32).zip(row.chunks_exact(34)) {
                 let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
@@ -36,10 +53,18 @@ pub fn dot_row(ty: GgmlType, row: &[u8], x: &[f32]) -> Option<f32> {
             for (xc, b) in x.chunks_exact(32).zip(row.chunks_exact(24)) {
                 let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
                 let m = f16::from_le_bytes([b[2], b[3]]).to_f32();
+                let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                let qs = &b[8..24];
+                // Sequential j order matches dequant-then-dot exactly; the
+                // old interleaved 0,16,1,17 order rounded one ULP differently.
                 for j in 0..32 {
-                    let lo = ((b[8 + j / 2] >> (4 * (j % 2))) & 0xF) as u32;
-                    let hi = (((b[4 + j / 8] >> (j % 8)) & 1) << 4) as u32;
-                    sum += (d * (lo | hi) as f32 - m) * xc[j];
+                    let (q, h) = if j < 16 {
+                        (qs[j] & 0x0F, (qh >> j) & 1)
+                    } else {
+                        (qs[j - 16] >> 4, (qh >> (j + 12 - 16)) & 1)
+                    };
+                    let v = q | ((h as u8) << 4);
+                    sum += (d * v as f32 + m) * xc[j];
                 }
             }
         }
@@ -113,7 +138,14 @@ mod tests {
             state ^= state << 17;
             state
         };
-        for ty in [GgmlType::Q8_0, GgmlType::Q5_1, GgmlType::Q5K, GgmlType::Q6K] {
+        for ty in [
+            GgmlType::Q8_0,
+            GgmlType::Q5_1,
+            GgmlType::Q5K,
+            GgmlType::Q6K,
+            GgmlType::Bf16,
+            GgmlType::F16,
+        ] {
             let (be, bb) = ty.block();
             let blocks = 4;
             let row: Vec<u8> = (0..blocks * bb).map(|_| next() as u8).collect();
