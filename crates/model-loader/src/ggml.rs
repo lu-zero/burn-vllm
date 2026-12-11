@@ -888,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn iq4_xs_dequant() {
+    fn iq4_xs_dequant_scales() {
         assert_eq!(GgmlType::from_u32(23).unwrap(), GgmlType::Iq4Xs);
         assert_eq!(GgmlType::Iq4Xs.block(), (256, 136));
 

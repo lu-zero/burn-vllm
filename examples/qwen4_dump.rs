@@ -18,11 +18,11 @@
 mod cpu_moe;
 #[path = "../src/q8k.rs"]
 mod q8k;
-#[path = "../src/qwen4.rs"]
-mod qwen4;
 #[path = "../src/quant.rs"]
 #[allow(dead_code, unused_imports, clippy::all)]
 mod quant;
+#[path = "../src/qwen4.rs"]
+mod qwen4;
 #[path = "../src/tokenizer.rs"]
 #[allow(dead_code, clippy::all)]
 mod tokenizer;
@@ -123,13 +123,18 @@ fn main() {
 
         // reset must return the state to a fresh prefill
         st2.reset();
-        let l3 = model.forward(&mut st2, &opts.prompt_ids).expect("reset forward");
+        let l3 = model
+            .forward(&mut st2, &opts.prompt_ids)
+            .expect("reset forward");
         let reset_diff = logits
             .iter()
             .zip(&l3)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        println!("after reset: max |logit diff| = {reset_diff:.3e}, pos = {}", st2.pos);
+        println!(
+            "after reset: max |logit diff| = {reset_diff:.3e}, pos = {}",
+            st2.pos
+        );
     }
 
     // greedy token
@@ -161,9 +166,18 @@ fn main() {
             ids.push(next);
             text.extend_from_slice(&tok.token_bytes(next));
             let l = model.forward(&mut st, &[next]).expect("decode");
-            let mut t5: Vec<(f32, usize)> = l.iter().copied().enumerate().map(|(i, v)| (v, i)).collect();
+            let mut t5: Vec<(f32, usize)> =
+                l.iter().copied().enumerate().map(|(i, v)| (v, i)).collect();
             t5.sort_by(|a, b| b.0.total_cmp(&a.0));
-            println!("  step {} top5: {}", ids.len(), t5[..5].iter().map(|(v, i)| format!("{i}:{v:.3}")).collect::<Vec<_>>().join(" "));
+            println!(
+                "  step {} top5: {}",
+                ids.len(),
+                t5[..5]
+                    .iter()
+                    .map(|(v, i)| format!("{i}:{v:.3}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
             next = l
                 .iter()
                 .enumerate()
@@ -211,7 +225,11 @@ fn main() {
     match opts.out {
         Some(path) => {
             std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
-            println!("wrote {} ({} tensors)", path.display(), doc["tensors"].as_object().unwrap().len());
+            println!(
+                "wrote {} ({} tensors)",
+                path.display(),
+                doc["tensors"].as_object().unwrap().len()
+            );
         }
         None => println!("{}", serde_json::to_string_pretty(&doc).unwrap()),
     }

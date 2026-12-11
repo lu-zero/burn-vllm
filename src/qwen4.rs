@@ -433,7 +433,11 @@ mod rowpool {
         std::env::var("BURN_CPU_THREADS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .or_else(|| std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse().ok()))
+            .or_else(|| {
+                std::env::var("RAYON_NUM_THREADS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .or_else(|| thread::available_parallelism().ok().map(|n| n.get()))
             .unwrap_or(8)
             .clamp(1, MAX_THREADS)
@@ -687,7 +691,12 @@ fn quantize_act(ty: GgmlType, x: &[f32]) -> Vec<f32> {
         // Q8_0: per-32 scale stored as f16
         GgmlType::Q8_0 | GgmlType::Iq4Nl => {
             let mut out = vec![0.0f32; x.len()];
-            for (dst, src) in out.as_chunks_mut::<32>().0.iter_mut().zip(x.as_chunks::<32>().0) {
+            for (dst, src) in out
+                .as_chunks_mut::<32>()
+                .0
+                .iter_mut()
+                .zip(x.as_chunks::<32>().0)
+            {
                 let amax = src.iter().fold(0.0f32, |m, v| m.max(v.abs()));
                 let d = amax / 127.0;
                 let d16 = f16::from_f32(d).to_f32();
@@ -734,13 +743,7 @@ fn quantize_act(ty: GgmlType, x: &[f32]) -> Vec<f32> {
 /// In-place IMRoPE of one head, mirroring `ggml_mrope_cache_init` +
 /// `rotate_pairs` for `GGML_ROPE_TYPE_IMROPE`: NeoX pairs `(j, j + n_rot/2)`,
 /// frequency `base^(-2j/n_rot)` and the interleaved M-RoPE section layout.
-fn rope_im(
-    x: &mut [f32],
-    n_rot: usize,
-    pos: [usize; 4],
-    sections: [usize; 4],
-    freq_base: f32,
-) {
+fn rope_im(x: &mut [f32], n_rot: usize, pos: [usize; 4], sections: [usize; 4], freq_base: f32) {
     if n_rot == 0 {
         return;
     }
@@ -849,10 +852,7 @@ impl State {
                 .collect(),
             ple_conv: (0..cfg.n_layer_all)
                 .map(|_| {
-                    vec![
-                        0.0;
-                        cfg.ple_conv_kernel.saturating_sub(1) * cfg.ple_ngram * cfg.hc_dim()
-                    ]
+                    vec![0.0; cfg.ple_conv_kernel.saturating_sub(1) * cfg.ple_ngram * cfg.hc_dim()]
                 })
                 .collect(),
             tokens: Vec::new(),
@@ -1002,7 +1002,11 @@ impl<'a> Model<'a> {
             ctx[0] = tok;
             let mut cut = false;
             for (s, slot) in ctx.iter_mut().enumerate().skip(1) {
-                let t = if cut { None } else { abs.checked_sub(s).and_then(tok_at) };
+                let t = if cut {
+                    None
+                } else {
+                    abs.checked_sub(s).and_then(tok_at)
+                };
                 cut = cut || t.is_none() || t == Some(eos);
                 *slot = if cut { eos } else { t.unwrap() };
             }
@@ -1014,8 +1018,8 @@ impl<'a> Model<'a> {
                 let hbase = (n - 2) * per_gram;
                 for g in 0..per_gram {
                     let h = hbase + g;
-                    idx[i * cfg.ple_heads + h] = (mixed % cfg.ple_head_vocab_sizes[h]
-                        + cfg.ple_head_offsets[h]) as i32;
+                    idx[i * cfg.ple_heads + h] =
+                        (mixed % cfg.ple_head_vocab_sizes[h] + cfg.ple_head_offsets[h]) as i32;
                 }
             }
         }
@@ -1181,7 +1185,8 @@ impl<'a> Model<'a> {
             for s in 0..hc {
                 let k = &key_n[s * hidden..(s + 1) * hidden];
                 let q = &query_n[s * hidden..(s + 1) * hidden];
-                let dot: f32 = (k.iter()
+                let dot: f32 = (k
+                    .iter()
                     .zip(q)
                     .map(|(a, b)| (*a as f64) * (*b as f64))
                     .sum::<f64>() as f32)
@@ -1328,8 +1333,7 @@ impl<'a> Model<'a> {
             hist[(conv - 2) * conv_dim..].copy_from_slice(row);
 
             q_conv[t * key_dim..(t + 1) * key_dim].copy_from_slice(&conv_out[..key_dim]);
-            k_conv[t * key_dim..(t + 1) * key_dim]
-                .copy_from_slice(&conv_out[key_dim..2 * key_dim]);
+            k_conv[t * key_dim..(t + 1) * key_dim].copy_from_slice(&conv_out[key_dim..2 * key_dim]);
             v_conv[t * value_dim..(t + 1) * value_dim].copy_from_slice(&conv_out[2 * key_dim..]);
 
             for h in 0..n_v {
@@ -1483,11 +1487,7 @@ impl<'a> Model<'a> {
         let ik_name = format!("{b}indexer.k_proj.weight");
         let ratio = cfg.compress_ratio(li);
         let use_qsa = cfg.indexer_kpool > 0 && ratio > 0;
-        let mut items: Vec<(&str, &[f32])> = vec![
-            (&q_name, x),
-            (&k_name, x),
-            (&v_name, x),
-        ];
+        let mut items: Vec<(&str, &[f32])> = vec![(&q_name, x), (&k_name, x), (&v_name, x)];
         if use_qsa {
             items.push((&iq_name, x));
             items.push((&ik_name, x));
@@ -1589,10 +1589,7 @@ impl<'a> Model<'a> {
                     let dot: f32 = qh.iter().zip(kk).map(|(a, b)| a * b).sum();
                     scores.push((p, dot * scale));
                 }
-                let max = scores
-                    .iter()
-                    .map(|s| s.1)
-                    .fold(f32::NEG_INFINITY, f32::max);
+                let max = scores.iter().map(|s| s.1).fold(f32::NEG_INFINITY, f32::max);
                 let exps: Vec<f32> = scores.iter().map(|s| (s.1 - max).exp()).collect();
                 let sum: f64 = exps.iter().map(|&e| e as f64).sum();
                 let inv = 1.0 / sum as f32;
@@ -1686,8 +1683,8 @@ impl<'a> Model<'a> {
         for t in 0..n {
             let pos = [pos0 + t, pos0 + t, pos0 + t, pos0 + t];
             for h in 0..n_idx {
-                let src = &iq[t * n_idx * idx_dim + h * idx_dim
-                    ..t * n_idx * idx_dim + (h + 1) * idx_dim];
+                let src =
+                    &iq[t * n_idx * idx_dim + h * idx_dim..t * n_idx * idx_dim + (h + 1) * idx_dim];
                 let mut normed = rms_norm(src, &q_norm, cfg.eps);
                 rope_im(
                     &mut normed,
@@ -1990,7 +1987,17 @@ impl<'a> Model<'a> {
                 res_eff = res_eff[(n_eff - 1) * hc_dim..].to_vec();
                 n_eff = 1;
             }
-            Self::hc_combine(&mut res_eff, &cur, &inject, hidden, hc, n_eff, il, "", trace);
+            Self::hc_combine(
+                &mut res_eff,
+                &cur,
+                &inject,
+                hidden,
+                hc,
+                n_eff,
+                il,
+                "",
+                trace,
+            );
             let (cur, inject) = self.hc_mix(
                 &format!("{b}hc_ffn_norm.weight"),
                 Some(&format!("{b}hc_ffn_down_inject.weight")),
