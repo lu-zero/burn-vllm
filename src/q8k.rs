@@ -22,6 +22,8 @@
 
 use anyhow::{Result, bail};
 use half::f16;
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
 
 pub const QK_K: usize = 256;
 const K_SCALE_SIZE: usize = 12;
@@ -348,6 +350,81 @@ pub fn dot_q6_k_q8_k(w: &[u8], q: &Q8K) -> Result<f32> {
         sumf += s;
     }
     Ok(sumf)
+}
+
+/// Q6_K × Q8_K dot with the ARM NEON nrc=1 accumulation: one scalar i32 sum
+/// for the block, one f32 product added to a scalar `sum` (as opposed to the
+/// generic kernel's eight f32 lanes). Used by the Olala q8-dot path.
+pub fn dot_q6_k_q8_k_scalar(w: &[u8], q: &Q8K) -> Result<f32> {
+    if w.len() < Q6_K_SIZE {
+        bail!("Q6_K block needs {} bytes, got {}", Q6_K_SIZE, w.len());
+    }
+    let w = &w[..Q6_K_SIZE];
+    let mut a = [0i8; QK_K];
+    for j in (0..QK_K).step_by(128) {
+        for l in 0..32 {
+            let ql = w[j / 2 + l];
+            let ql2 = w[j / 2 + 32 + l];
+            let qh = w[128 + j / 4 + l];
+            a[j + l] = ((ql & 0x0f) | ((qh & 0x03) << 4)) as i8 - 32;
+            a[j + 32 + l] = ((ql2 & 0x0f) | (((qh >> 2) & 0x03) << 4)) as i8 - 32;
+            a[j + 64 + l] = ((ql >> 4) | (((qh >> 4) & 0x03) << 4)) as i8 - 32;
+            a[j + 96 + l] = ((ql2 >> 4) | (((qh >> 6) & 0x03) << 4)) as i8 - 32;
+        }
+    }
+    let mut isum = 0i32;
+    for j in 0..QK_K / 16 {
+        let scale = w[192 + j] as i8 as i32;
+        for l in 0..16 {
+            isum += scale * (q.qs[16 * j + l] as i32 * a[16 * j + l] as i32);
+        }
+    }
+    let d = f16_at(w, 208) * q.d;
+    Ok(d * isum as f32)
+}
+
+/// ggml's aarch64 nrc=1 Q6_K x Q8_K kernel: one scalar f32 accumulator, with
+/// each 16-element scale group accumulated by an int8 dot-product instruction.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_q6_k_q8_k_neon_block(w: &[u8], q: &Q8K) -> Result<f32> {
+    if w.len() < Q6_K_SIZE {
+        bail!("Q6_K block needs {} bytes, got {}", Q6_K_SIZE, w.len());
+    }
+    let w = &w[..Q6_K_SIZE];
+    let mut a = [0i8; QK_K];
+    for j in (0..QK_K).step_by(128) {
+        for l in 0..32 {
+            let ql = w[j / 2 + l];
+            let ql2 = w[j / 2 + 32 + l];
+            let qh = w[128 + j / 4 + l];
+            a[j + l] = ((ql & 0x0f) | ((qh & 0x03) << 4)) as i8 - 32;
+            a[j + 32 + l] = ((ql2 & 0x0f) | (((qh >> 2) & 0x03) << 4)) as i8 - 32;
+            a[j + 64 + l] = ((ql >> 4) | (((qh >> 4) & 0x03) << 4)) as i8 - 32;
+            a[j + 96 + l] = ((ql2 >> 4) | (((qh >> 6) & 0x03) << 4)) as i8 - 32;
+        }
+    }
+    let zero = vdupq_n_s32(0);
+    let mut isum = 0i32;
+    for j in 0..QK_K / 16 {
+        let av = vld1q_s8(a[j * 16..].as_ptr());
+        let qv = vld1q_s8(q.qs[j * 16..].as_ptr());
+        let dot = vaddvq_s32(vdotq_s32(zero, av, qv));
+        isum += dot * (w[192 + j] as i8 as i32);
+    }
+    let d = f16_at(w, 208) * q.d;
+    Ok(d * isum as f32)
+}
+
+/// Public wrapper: NEON dotprod on aarch64, exact scalar fallback elsewhere.
+pub fn dot_q6_k_q8_k_neon(w: &[u8], q: &Q8K) -> Result<f32> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { dot_q6_k_q8_k_neon_block(w, q) };
+        }
+    }
+    dot_q6_k_q8_k_scalar(w, q)
 }
 
 #[cfg(test)]
@@ -780,5 +857,62 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn q6_k_neon_dot_matches_ggml_nrc1_golden() {
+        if !std::arch::is_aarch64_feature_detected!("dotprod") {
+            eprintln!("skipping: dotprod not available");
+            return;
+        }
+        let qs: [i8; 256] = [
+            -17, 32, 97, -104, 85, -92, 55, -11, -47, -120, 17, -69, -32, 79, 114, 64, -63, 78,
+            -82, -82, 19, 107, 60, 40, 105, -64, 73, -55, -108, 96, 50, 18, 64, 119, 99, 110, 36,
+            -127, -82, -22, -44, 79, 25, 37, 5, 46, -52, 60, -56, 63, 125, 36, 14, -13, -99, -79,
+            -127, 47, 28, 76, 115, -118, -124, 6, -122, -79, -66, -106, 57, -44, -53, 109, -116,
+            -73, 71, -20, 92, -63, 101, 101, 49, 45, -37, 120, -94, 40, -35, -8, 111, -113, 30, 92,
+            36, -114, 119, 115, -74, 95, -79, -33, -123, -37, -122, -121, -72, -97, -33, 8, -49, 6,
+            -25, -37, -23, 39, 111, -86, 19, -88, -70, 21, -83, -2, -74, -32, -88, -119, 60, 72,
+            52, -111, -54, -8, 33, 17, -33, -37, 7, -27, -18, -52, -10, -76, -122, -39, 72, -69,
+            43, -108, -43, 73, -5, -71, -100, -102, 27, 25, -85, 80, -115, -114, -51, -48, -32,
+            104, 87, 43, -28, -85, 18, 99, 80, -22, 19, 66, 2, -73, 18, -16, 76, -19, -123, 33,
+            114, 51, -115, 120, 76, -89, -122, 120, -81, 105, -68, 35, 23, -104, -101, 27, -81,
+            -45, 94, -18, -84, 109, 21, -32, -88, -22, 119, 74, 93, 74, -21, 125, 1, 111, -71, -83,
+            24, -126, 61, 80, 118, 30, -89, 14, -32, -59, -117, 16, 100, -52, 93, 88, 117, -66,
+            -105, 123, 80, -1, 20, -52, 52, 24, 0, -20, -109, -13, 74, 71, 23, 1, -124, -31, 65, 8,
+        ];
+        let bs: [i16; 16] = [
+            51, 192, 353, -106, -211, 356, -793, -343, -478, -492, 179, 148, -334, 609, 110, -11,
+        ];
+        let ql: [u8; 128] = [
+            190, 228, 20, 0, 23, 0, 0, 169, 0, 0, 40, 190, 64, 134, 0, 182, 27, 31, 25, 182, 56, 0,
+            0, 60, 0, 0, 162, 81, 151, 24, 13, 186, 0, 0, 0, 0, 99, 44, 0, 0, 85, 9, 0, 0, 59, 0,
+            115, 189, 246, 159, 0, 0, 53, 0, 176, 13, 95, 77, 0, 0, 79, 0, 0, 251, 0, 155, 0, 141,
+            0, 0, 0, 0, 103, 122, 86, 15, 0, 252, 0, 79, 168, 0, 0, 0, 0, 193, 0, 212, 158, 74, 0,
+            0, 182, 0, 203, 0, 31, 127, 85, 193, 223, 79, 0, 195, 0, 242, 122, 123, 0, 0, 0, 0,
+            152, 0, 0, 231, 0, 0, 5, 167, 108, 0, 34, 139, 0, 9, 0, 24,
+        ];
+        let qh: [u8; 64] = [
+            0, 0, 0, 164, 0, 111, 0, 0, 80, 0, 0, 115, 88, 0, 184, 0, 0, 229, 0, 0, 0, 168, 0, 95,
+            64, 0, 106, 0, 0, 239, 196, 0, 0, 0, 0, 0, 1, 136, 0, 12, 25, 20, 137, 212, 173, 0,
+            129, 0, 149, 0, 143, 49, 0, 0, 188, 0, 188, 158, 0, 200, 0, 0, 67, 0,
+        ];
+        let sc: [i8; 16] = [
+            40, -121, -96, 56, 104, 121, -69, -14, 84, -16, -7, -27, -9, -97, -25, 96,
+        ];
+        let q = Q8K {
+            d: -0.00782835949f32,
+            qs,
+            bsums: bs,
+        };
+        let mut w = vec![0u8; 210];
+        w[..128].copy_from_slice(&ql);
+        w[128..192].copy_from_slice(&qh);
+        for (dst, &s) in w[192..208].iter_mut().zip(&sc) {
+            *dst = s as u8;
+        }
+        w[208..210].copy_from_slice(&f16::from_f32(0.125).to_bits().to_le_bytes());
+        let got = dot_q6_k_q8_k_neon(&w, &q).unwrap();
+        assert_eq!(got.to_bits(), 0xc481573du32, "ggml nrc=1 golden");
     }
 }
