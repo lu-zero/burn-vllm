@@ -181,7 +181,7 @@ impl GgmlType {
     /// Byte size of a row containing `elements` scalars, validating block alignment and overflow.
     pub fn row_bytes(self, elements: usize) -> Result<usize, LayoutError> {
         let layout = self.layout();
-        if elements % layout.block_size != 0 {
+        if !elements.is_multiple_of(layout.block_size) {
             return Err(LayoutError::BlockAlignment {
                 ty: self,
                 elements: elements as u64,
@@ -291,13 +291,13 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), LayoutEr
     let (be, bb) = ty.block();
     match ty {
         GgmlType::F32 => {
-            for (o, c) in out.iter_mut().zip(src.chunks_exact(4)) {
-                *o = f32::from_le_bytes(c.try_into().unwrap());
+            for (o, c) in out.iter_mut().zip(src.as_chunks::<4>().0) {
+                *o = f32::from_le_bytes(*c);
             }
         }
         GgmlType::F16 => {
-            for (o, c) in out.iter_mut().zip(src.chunks_exact(2)) {
-                *o = f16::from_le_bytes(c.try_into().unwrap()).to_f32();
+            for (o, c) in out.iter_mut().zip(src.as_chunks::<2>().0) {
+                *o = f16::from_le_bytes(*c).to_f32();
             }
         }
         GgmlType::Q8_0 => {
@@ -419,8 +419,8 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), LayoutEr
             }
         }
         GgmlType::Bf16 => {
-            for (o, c) in out.iter_mut().zip(src.chunks_exact(2)) {
-                *o = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
+            for (o, c) in out.iter_mut().zip(src.as_chunks::<2>().0) {
+                *o = f32::from_bits((u16::from_le_bytes(*c) as u32) << 16);
             }
         }
         GgmlType::Q4K => {
@@ -748,7 +748,7 @@ mod tests {
         // IQ4_NL
         let mut iq4 = [0u8; 18];
         iq4[0..2].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
-        iq4[2] = (8 << 4) | 0; // val[0]=-127, val[16]=1
+        iq4[2] = 8 << 4; // val[0]=-127, val[16]=1
         let iq4_out = dequant_to_vec(GgmlType::Iq4Nl, &iq4, 32).unwrap();
         assert_eq!(iq4_out[0], -127.0);
         assert_eq!(iq4_out[16], 1.0);

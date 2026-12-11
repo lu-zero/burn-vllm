@@ -506,6 +506,7 @@ pub enum Error {
     Layout(LayoutError),
     Validation(ValidationError),
     Safetensors(SafetensorsError),
+    Exl3(Exl3Error),
 }
 
 impl Error {
@@ -529,6 +530,7 @@ impl fmt::Display for Error {
             Self::Layout(err) => fmt::Display::fmt(err, f),
             Self::Validation(err) => fmt::Display::fmt(err, f),
             Self::Safetensors(err) => fmt::Display::fmt(err, f),
+            Self::Exl3(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -541,6 +543,7 @@ impl std::error::Error for Error {
             Self::Layout(err) => Some(err),
             Self::Validation(err) => Some(err),
             Self::Safetensors(err) => Some(err),
+            Self::Exl3(err) => Some(err),
         }
     }
 }
@@ -566,5 +569,30 @@ impl From<ValidationError> for Error {
 impl From<SafetensorsError> for Error {
     fn from(err: SafetensorsError) -> Self {
         Self::Safetensors(err)
+    }
+}
+
+// Re-added from the merged branch: items missing from this side.
+/// EXL3 trellis errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exl3Error(pub String);
+
+impl From<Exl3Error> for Error {
+    fn from(err: Exl3Error) -> Self {
+        Self::Exl3(err)
+    }
+}
+
+impl fmt::Display for Exl3Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "exl3: {}", self.0)
+    }
+}
+
+impl std::error::Error for Exl3Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(err: std::io::Error) -> Self {
+        Self::Exl3(Exl3Error(err.to_string()))
     }
 }
