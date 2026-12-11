@@ -13,8 +13,6 @@
 //! like a negative position in the oracle: those heads are padded with the pad id.
 //! An out-of-range `token` marks an embedding position and produces a zero delta.
 
-#![allow(dead_code)] // staged API: the main forward will call it in a later change
-
 use crate::hy4::Config;
 use crate::hy4_model::{dump, dump_layer, expf, q8dot_enabled, rms_scale};
 use crate::quant::{GgmlType, dequant};
