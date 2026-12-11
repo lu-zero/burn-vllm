@@ -21,9 +21,9 @@ pub use exl3::{
 pub use ggml::{BlockLayout, GgmlType, dequant, dequant_to_vec, ksign, q3k_scale};
 pub use gguf::{Gguf, SplitNotice, TensorInfo, TensorSession, Value};
 pub use models::{
-    ContrastiveConfig, Inkling2Config, LlamaConfig, OlmicroConfig, OlmicroLayer, Qwen35Config,
-    olmicro_tensor_inventory, validate_contrastive, validate_inkling2, validate_llama,
-    validate_olmicro, validate_qwen35,
+    ContrastiveConfig, Inkling2Config, LlamaConfig, OlmicroConfig, OlmicroLayer, Qwen4Config,
+    Qwen35Config, olmicro_tensor_inventory, validate_contrastive, validate_inkling2,
+    validate_llama, validate_olmicro, validate_qwen4, validate_qwen35,
 };
 pub use safetensors::{
     Dtype as SafetensorsDtype, SafeTensors, Safetensors, ShardedSafeTensors, StDtype, StTensor,

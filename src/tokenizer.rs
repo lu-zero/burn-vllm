@@ -143,9 +143,9 @@ impl Tokenizer {
             bail!("unsupported tokenizer model {model}");
         }
         let pre = g.meta_str("tokenizer.ggml.pre").unwrap_or("default");
-        // inkling2 uses a GPT-2 regex pre-tokenizer; the Qwen35 regex is close enough for
-        // ordinary text, but its merges must be skipped when a piece is a vocab token.
-        let ignore_merges = pre == "inkling2";
+        // inkling2 and qwen4 use a GPT-2-style BPE whose merges are skipped when a
+        // pre-tokenized piece is already a vocab token.
+        let ignore_merges = pre == "inkling2" || pre == "qwen4";
         // Hy4 (hy_v4) uses the deepseek3/hunyuan-dense regex set from llama.cpp.
         // Its BPE does not use `ignore_merges`, matching our default.
         let pre_patterns: &[&str] = if pre == "hy_v4" {
