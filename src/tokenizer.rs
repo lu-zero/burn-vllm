@@ -8,6 +8,10 @@ use std::collections::HashMap;
 
 const QWEN35_PRE: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+// Transcribed from the model's tokenizer.json (llama.cpp `LLAMA_VOCAB_PRE_TYPE_INKLING2`):
+// GPT-2-style word splitting with case classes and 1..3-digit number groups.
+const INKLING2_PRE: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 pub struct Tokenizer {
     tokens: Vec<String>,
     vocab: HashMap<String, u32>,
@@ -126,12 +130,17 @@ impl Tokenizer {
             bail!("unsupported tokenizer model {model}");
         }
         let pre = g.meta_str("tokenizer.ggml.pre").unwrap_or("default");
-        // inkling2 uses a GPT-2 regex pre-tokenizer; the Qwen35 regex is close enough for
-        // ordinary text, but its merges must be skipped when a piece is a vocab token.
+        // inkling2 has its own GPT-2-style regex; its BPE merges must be skipped when a
+        // piece is already a vocab token.
         let ignore_merges = pre == "inkling2";
         if pre != "qwen35" && pre != "qwen2" && !ignore_merges {
             eprintln!("warning: pre-tokenizer {pre:?} not recognized, using qwen35 regex");
         }
+        let pre_pattern = if pre == "inkling2" {
+            INKLING2_PRE
+        } else {
+            QWEN35_PRE
+        };
         let tokens: Vec<String> = g
             .meta_array("tokenizer.ggml.tokens")?
             .iter()
@@ -181,7 +190,7 @@ impl Tokenizer {
             is_special,
             byte_to_char,
             char_to_byte,
-            pre: Regex::new(QWEN35_PRE)?,
+            pre: Regex::new(pre_pattern)?,
             ignore_merges,
             eos,
             prefix_ids: Vec::new(),
