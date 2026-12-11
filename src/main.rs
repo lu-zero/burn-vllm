@@ -14,6 +14,7 @@ mod kernels;
 mod kolibri;
 mod mc_eval;
 mod model;
+mod olala;
 mod olmicro;
 mod q8k;
 mod quant;
@@ -248,6 +249,17 @@ fn main() -> Result<()> {
             logits = model.forward(&mut st, next)?;
         }
         println!();
+    // Olala is P1 only: parse config and validate the tensor inventory, then stop before
+    // the GPU is created (the forward pass is P2).
+    if gguf.architecture()? == "olala" {
+        let cfg = olala::OlalaConfig::from_gguf(&gguf)?;
+        eprintln!("{}", cfg.summary());
+        olala::validate(&gguf)?;
+        eprintln!(
+            "olala: tensor inventory OK ({} tensors)",
+            gguf.tensors.len()
+        );
+        eprintln!("Olala forward not implemented yet (P2)");
         return Ok(());
     }
     // Inkling-2 runs entirely on the CPU path with native quantized dots; creating a GPU
