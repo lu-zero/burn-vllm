@@ -11,6 +11,7 @@
 
 use crate::cpu_moe::QuantX;
 use crate::quant::GgmlType;
+use half::f16;
 use std::sync::LazyLock;
 
 pub trait VecBackend: Send + Sync {
