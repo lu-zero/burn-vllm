@@ -322,11 +322,16 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), LayoutEr
             for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
                 let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
                 let m = f16::from_le_bytes([b[2], b[3]]).to_f32();
-                let (qh, qs) = (&b[4..8], &b[8..24]);
-                for j in 0..32 {
-                    let lo = ((qs[j / 2] >> (4 * (j % 2))) & 0xF) as u32;
-                    let hi = (((qh[j / 8] >> (j % 8)) & 1) << 4) as u32;
-                    y[j] = d * (lo | hi) as f32 - m;
+                // ggml's block_q5_1 keeps a 32-bit high-bit word: bit j for
+                // the first 16 values, bit j+12 for the second 16, and m is
+                // -min, so dequantization ADDS it.
+                let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                let qs = &b[8..24];
+                for j in 0..16 {
+                    let lo = ((qs[j] & 0x0F) as u32) | (((qh >> j) & 1) << 4);
+                    let hi = ((qs[j] >> 4) as u32) | (((qh >> (j + 12)) & 1) << 4);
+                    y[j] = d * lo as f32 + m;
+                    y[j + 16] = d * hi as f32 + m;
                 }
             }
         }
@@ -755,13 +760,14 @@ mod tests {
         let mut block = [0u8; 24];
         block[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
         block[2..4].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
-        block[4] = 0b1010_0100; // high bits for values 0..8 (bit 0 clear, bit 2 set)
-        block[8] = 0x10; // value 0 low nibble 0, value 1 low nibble 1
+        block[4] = 0b1010_0100; // qh bit 2 set: value 2 has high bit 16
+        block[8] = 0x10; // value 0 low nibble 0, value 16 low nibble 1 (not value 1!)
         let mut out = [0f32; 32];
         dequant(GgmlType::Q5_1, &block, &mut out).unwrap();
-        assert_eq!(out[0], 0.5 * 0.0 - 1.0);
-        assert_eq!(out[1], 0.5 * 1.0 - 1.0);
-        assert_eq!(out[2], 0.5 * 16.0 - 1.0);
+        assert_eq!(out[0], 1.0); // low nibble 0, high bit 0, m added
+        assert_eq!(out[1], 1.0); // low nibble 0 (value1 uses block[9]), m added
+        assert_eq!(out[2], 9.0); // low nibble 0, high bit 2 set -> 16
+        assert_eq!(out[16], 1.5); // value16 low nibble 1, m added
         assert_eq!(GgmlType::from_u32(7).unwrap(), GgmlType::Q5_1);
         assert_eq!(GgmlType::Q5_1.block(), (32, 24));
     }
