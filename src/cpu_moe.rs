@@ -115,6 +115,31 @@ pub fn dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX, x_f32: &[f32]) -> f32 {
     crate::vec::backend().dot_q8(ty, src, qx, x_f32)
 }
 
+/// Multi-token Q8 dot: one weight row against `n` activation columns, writing
+/// `out[ti * stride]`. Each token's result matches [`dot_q8`] bit for bit; the
+/// IQ4_XS kernel shares the weight unpack across the columns.
+#[inline]
+pub fn dot_q8_multi(
+    ty: GgmlType,
+    src: &[u8],
+    qxs: &[QuantX],
+    xs: &[f32],
+    out: &mut [f32],
+    stride: usize,
+) {
+    let n = qxs.len();
+    #[cfg(target_arch = "aarch64")]
+    if ty == GgmlType::Iq4Xs && neon::dotprod_available() {
+        // SAFETY: the runtime check above confirmed DotProd support.
+        unsafe { neon::dot_iq4xs_q8_multi(src, qxs, out, stride) };
+        return;
+    }
+    let cols = xs.len() / n.max(1);
+    for ti in 0..n {
+        out[ti * stride] = dot_q8(ty, src, &qxs[ti], &xs[ti * cols..(ti + 1) * cols]);
+    }
+}
+
 /// Fused gate+up MXFP4 dots when `fused` is set and this host has the AVX2 kernels; otherwise
 /// two portable `dot_q8` calls. Keeping the dispatch here means call sites need no `#[cfg]`,
 /// and unsupported architectures get real scalar code instead of a dead `unreachable!()`.
@@ -1759,6 +1784,52 @@ mod neon {
                 }
             }
             sum
+        }
+    }
+
+    /// Multi-token IQ4_XS: unpack each weight chunk once and dot it against
+    /// every token's Q8 activation. Each token accumulates in the same
+    /// `(sb, ib)` order as [`dot_iq4xs_q8_dotprod`], so results are identical.
+    #[target_feature(enable = "dotprod")]
+    pub(super) unsafe fn dot_iq4xs_q8_multi(
+        src: &[u8],
+        qxs: &[QuantX],
+        out: &mut [f32],
+        stride: usize,
+    ) {
+        unsafe {
+            let n = qxs.len();
+            let nsb = qxs[0].d.len() / 8;
+            debug_assert!(src.len() >= nsb * 136);
+            for ti in 0..n {
+                out[ti * stride] = 0.0;
+            }
+            let values = vld1q_s8(IQ4NL_VALUES.as_ptr());
+            let lo4 = vdupq_n_u8(0x0F);
+            let zero = vdupq_n_s32(0);
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 136);
+                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+                let scales_h = u16::from_le_bytes([*b.add(2), *b.add(3)]);
+                let scales_l = std::slice::from_raw_parts(b.add(4), 4);
+                let qs = b.add(8);
+                for ib in 0..8usize {
+                    let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) as i32
+                        | (((scales_h >> (2 * ib)) & 3) as i32) << 4;
+                    let q4 = vld1q_u8(qs.add(ib * 16));
+                    let q0 = vqtbl1q_s8(values, vandq_u8(q4, lo4));
+                    let q1 = vqtbl1q_s8(values, vshrq_n_u8(q4, 4));
+                    let mult = d * (ls - 32) as f32;
+                    for (ti, qx) in qxs.iter().enumerate() {
+                        let off = sb * 256 + ib * 32;
+                        let x0 = vld1q_s8(qx.qs.as_ptr().add(off));
+                        let x1 = vld1q_s8(qx.qs.as_ptr().add(off + 16));
+                        let dot =
+                            vaddvq_s32(vaddq_s32(vdotq_s32(zero, q0, x0), vdotq_s32(zero, q1, x1)));
+                        out[ti * stride] += dot as f32 * (mult * *qx.d.as_ptr().add(sb * 8 + ib));
+                    }
+                }
+            }
         }
     }
 

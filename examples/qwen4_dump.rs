@@ -45,6 +45,7 @@ struct Opts {
     top: usize,
     split: Option<usize>,
     n_gen: usize,
+    prompt_ids: Vec<u32>,
 }
 
 impl Opts {
@@ -56,6 +57,7 @@ impl Opts {
             top: 8,
             split: None,
             n_gen: 0,
+            prompt_ids: PROMPT_IDS.to_vec(),
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -67,6 +69,12 @@ impl Opts {
                 "--top" => o.top = val().parse().unwrap(),
                 "--split" => o.split = Some(val().parse().unwrap()),
                 "--gen" => o.n_gen = val().parse().unwrap(),
+                "--prompt-ids" => {
+                    o.prompt_ids = val()
+                        .split(',')
+                        .filter_map(|s| s.trim().parse().ok())
+                        .collect()
+                }
                 other => panic!("unknown argument {other}"),
             }
         }
@@ -82,7 +90,7 @@ fn main() {
     let mut trace = qwen4::Trace::default();
     let t0 = std::time::Instant::now();
     let logits = model
-        .forward_traced(&mut st, &PROMPT_IDS, &mut trace)
+        .forward_traced(&mut st, &opts.prompt_ids, &mut trace)
         .expect("forward");
     let prefill_s = t0.elapsed().as_secs_f64();
 
@@ -91,7 +99,7 @@ fn main() {
     if let Some(at) = opts.split {
         let mut st2 = State::new(model.config());
         let mut l2 = Vec::new();
-        for chunk in [&PROMPT_IDS[..at], &PROMPT_IDS[at..]] {
+        for chunk in [&opts.prompt_ids[..at], &opts.prompt_ids[at..]] {
             l2 = model.forward(&mut st2, chunk).expect("chunked forward");
         }
         let max_diff = logits
@@ -115,7 +123,7 @@ fn main() {
 
         // reset must return the state to a fresh prefill
         st2.reset();
-        let l3 = model.forward(&mut st2, &PROMPT_IDS).expect("reset forward");
+        let l3 = model.forward(&mut st2, &opts.prompt_ids).expect("reset forward");
         let reset_diff = logits
             .iter()
             .zip(&l3)
@@ -166,8 +174,8 @@ fn main() {
         let decode_s = t1.elapsed().as_secs_f64();
         println!(
             "prefill: {} tokens in {prefill_s:.2}s ({:.2} tok/s); decode: {} tokens in {decode_s:.2}s ({:.2} tok/s)",
-            PROMPT_IDS.len(),
-            PROMPT_IDS.len() as f64 / prefill_s.max(1e-9),
+            opts.prompt_ids.len(),
+            opts.prompt_ids.len() as f64 / prefill_s.max(1e-9),
             ids.len(),
             ids.len() as f64 / decode_s.max(1e-9)
         );
@@ -197,7 +205,7 @@ fn main() {
         );
     }
     let doc = serde_json::json!({
-        "meta": { "prompt_ids": PROMPT_IDS, "model": opts.model.display().to_string() },
+        "meta": { "prompt_ids": opts.prompt_ids, "model": opts.model.display().to_string() },
         "tensors": entries,
     });
     match opts.out {

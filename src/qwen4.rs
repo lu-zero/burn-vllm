@@ -17,6 +17,7 @@
 use anyhow::{Result, ensure};
 use half::f16;
 use lm_loader::{GgmlType, Gguf, TensorInfo};
+use rayon::prelude::*;
 
 pub use lm_loader::Qwen4Config as Config;
 
@@ -135,28 +136,46 @@ fn quantize_q8_0_blocks(x: &[f32]) -> Vec<(f32, [i8; 32])> {
         .collect()
 }
 
+/// Map a per-token function over `x` (`[cols, n]` token-major), in parallel when
+/// there is enough work: each token's quantization is independent and its
+/// result is unchanged, so the concatenation is identical.
+fn par_map_cols<T: Send>(x: &[f32], cols: usize, f: impl Fn(&[f32]) -> T + Sync + Send) -> Vec<T> {
+    if x.len() >= (1 << 15) && x.len() / cols > 1 {
+        x.par_chunks_exact(cols).map(f).collect()
+    } else {
+        x.chunks_exact(cols).map(f).collect()
+    }
+}
+
 fn prepare_act(ty: GgmlType, x: &[f32], cols: usize) -> Act {
     if !use_f64_path() {
         match ty {
             GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => {
-                return Act::K(
-                    crate::q8k::quantize_q8_k_blocks(x).expect("K-quant row width"),
+                let per = par_map_cols(x, cols, |xt| {
+                    crate::q8k::quantize_q8_k_blocks(xt).expect("K-quant row width")
+                });
+                return Act::K(per.into_iter().flatten().collect());
+            }
+            GgmlType::Q8_0 => {
+                return Act::Q8_0(
+                    par_map_cols(x, cols, quantize_q8_0_blocks)
+                        .into_iter()
+                        .flatten()
+                        .collect(),
                 );
             }
-            GgmlType::Q8_0 => return Act::Q8_0(quantize_q8_0_blocks(x)),
             // IQ4_XS keeps the existing fast kernel (host SIMD when available).
             GgmlType::Iq4Xs => {
-                return Act::DotQ8(
-                    x.chunks_exact(cols)
-                        .map(crate::cpu_moe::QuantX::from_f32)
-                        .collect(),
-                    x.to_vec(),
-                );
+                let per: Vec<(crate::cpu_moe::QuantX, Vec<f32>)> = par_map_cols(x, cols, |xt| {
+                    (crate::cpu_moe::QuantX::from_f32(xt), xt.to_vec())
+                });
+                let (qx, xa): (Vec<_>, Vec<_>) = per.into_iter().unzip();
+                return Act::DotQ8(qx, xa.concat());
             }
             _ => {}
         }
     }
-    Act::Exact(quantize_act(ty, x))
+    Act::Exact(par_map_cols(x, cols, |xt| quantize_act(ty, xt)).concat())
 }
 
 /// ggml's block-wise K-quant row dot: integer dot per 256-weight block, scaled
@@ -171,10 +190,86 @@ fn dot_kquant_row(ty: GgmlType, w: &[u8], q: &[crate::q8k::Q8K]) -> f32 {
     }
 }
 
+/// Multi-token K-quant row: one weight row, `n` activation columns.
+#[inline]
+fn dot_kquant_row_multi(
+    ty: GgmlType,
+    w: &[u8],
+    q: &[crate::q8k::Q8K],
+    n: usize,
+    out: &mut [f32],
+    scratch: &mut [f32],
+) {
+    let r = match ty {
+        GgmlType::Q4K => crate::q8k::dot_q4_k_q8_k_row_multi(w, q, n, out, scratch),
+        GgmlType::Q5K => crate::q8k::dot_q5_k_q8_k_row_multi(w, q, n, out, scratch),
+        GgmlType::Q6K => crate::q8k::dot_q6_k_q8_k_row_multi(w, q, n, out, scratch),
+        _ => unreachable!("not a K-quant"),
+    };
+    r.expect("K-quant multi row");
+}
+
+/// Multi-token Q8_0 row: each weight block is loaded once and dotted against
+/// every token's Q8 block. Per-token accumulation order is unchanged, so each
+/// token's result matches the single-token loop bit for bit.
+#[inline]
+fn q8_0_row_multi(
+    raw: &[u8],
+    blocks: &[(f32, [i8; 32])],
+    n: usize,
+    out: &mut [f32],
+    acc: &mut [f32],
+) {
+    let nb = blocks.len() / n;
+    acc[..n].fill(0.0);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        for j in 0..nb {
+            let wb = &raw[j * 34..];
+            let dw = f16::from_le_bytes([wb[0], wb[1]]).to_f32();
+            let w0 = vld1q_s8(wb.as_ptr().add(2) as *const i8);
+            let w1 = vld1q_s8(wb.as_ptr().add(18) as *const i8);
+            for ti in 0..n {
+                let (dx, qx) = &blocks[ti * nb + j];
+                let x0 = vld1q_s8(qx.as_ptr());
+                let x1 = vld1q_s8(qx.as_ptr().add(16));
+                let p0 = vmlal_s8(
+                    vmull_s8(vget_low_s8(w0), vget_low_s8(x0)),
+                    vget_high_s8(w0),
+                    vget_high_s8(x0),
+                );
+                let p1 = vmlal_s8(
+                    vmull_s8(vget_low_s8(w1), vget_low_s8(x1)),
+                    vget_high_s8(w1),
+                    vget_high_s8(x1),
+                );
+                let sumi = vaddvq_s32(vaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1)));
+                acc[ti] += dw * dx * sumi as f32;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for j in 0..nb {
+            let wb = &raw[j * 34..];
+            let dw = f16::from_le_bytes([wb[0], wb[1]]).to_f32();
+            for ti in 0..n {
+                let (dx, qx) = &blocks[ti * nb + j];
+                let mut sumi = 0i32;
+                for l in 0..32 {
+                    sumi += wb[2 + l] as i8 as i32 * qx[l] as i32;
+                }
+                acc[ti] += dw * dx * sumi as f32;
+            }
+        }
+    }
+    out[..n].copy_from_slice(&acc[..n]);
+}
+
 struct SpecMeta {
     rb: usize,
     n: usize,
-    start: usize,
     act: Act,
 }
 
@@ -194,28 +289,26 @@ mod rowpool {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread::{self, JoinHandle};
 
-    use half::f16;
-
-    use super::{Act, MatSpec, SpecMeta, dot_kquant_row, row_dot_exact};
+    use super::{
+        Act, MatSpec, SpecMeta, dot_kquant_row, dot_kquant_row_multi, q8_0_row_multi, row_dot_exact,
+    };
 
     /// Never exceed this many threads, however many CPUs the host reports.
     const MAX_THREADS: usize = 32;
-    /// Aim for this many row batches per thread: enough for balance without
-    /// making the shared cursor a contention point.
-    const BATCHES_PER_THREAD: usize = 4;
 
     pub(super) struct RowJob<'a> {
         pub specs: &'a [MatSpec<'a>],
         pub meta: &'a [SpecMeta],
-        pub spec_of_row: &'a [usize],
-        pub flat: *mut f32,
-        pub n: usize,
-        pub rows: usize,
+        /// `(spec, row_start, row_end)` work units, most expensive first.
+        pub units: &'a [(usize, usize, usize)],
+        /// One token-major output buffer per spec.
+        pub outs: &'a [*mut f32],
         pub max_cols: usize,
+        pub max_n: usize,
     }
 
-    // Each row writes only `flat[row*n..(row+1)*n]`, so no two workers ever
-    // touch the same element even though they share the base pointer.
+    // Rows write disjoint elements of the per-spec token-major buffers, so no
+    // two workers ever touch the same element even though they share pointers.
     unsafe impl Sync for RowJob<'_> {}
     unsafe impl Send for RowJob<'_> {}
 
@@ -226,99 +319,81 @@ mod rowpool {
         fn segment(&self, si: usize, start: usize, end: usize, w: &mut [f32]) {
             let s = &self.specs[si];
             let m = &self.meta[si];
+            let stride = s.rows;
+            let base = self.outs[si];
+            // The buffer is token-major `[rows, n]`: row r of token ti lives at
+            // `ti * stride + r`. Writes go through the raw base pointer so the
+            // per-row ranges never form overlapping `&mut` slices; each element
+            // is written by exactly one row.
             match &m.act {
                 Act::Exact(xa) => {
                     for row in start..end {
-                        let r = row - m.start;
                         crate::quant::dequant(
                             s.ty,
-                            &s.raw[r * m.rb..(r + 1) * m.rb],
+                            &s.raw[row * m.rb..(row + 1) * m.rb],
                             &mut w[..s.cols],
                         )
                         .expect("validated matrix row");
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(self.flat.add(row * self.n), self.n)
-                        };
-                        for (ti, d) in dst.iter_mut().enumerate() {
-                            *d = row_dot_exact(&w[..s.cols], &xa[ti * s.cols..(ti + 1) * s.cols]);
+                        for ti in 0..m.n {
+                            let v =
+                                row_dot_exact(&w[..s.cols], &xa[ti * s.cols..(ti + 1) * s.cols]);
+                            unsafe { *base.add(ti * stride + row) = v };
                         }
                     }
                 }
                 Act::K(blocks) => {
                     let nb = s.cols / 256;
                     for row in start..end {
-                        let r = row - m.start;
-                        let row_raw = &s.raw[r * m.rb..(r + 1) * m.rb];
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(self.flat.add(row * self.n), self.n)
-                        };
-                        for (ti, d) in dst.iter_mut().enumerate() {
-                            *d = dot_kquant_row(s.ty, row_raw, &blocks[ti * nb..(ti + 1) * nb]);
+                        let row_raw = &s.raw[row * m.rb..(row + 1) * m.rb];
+                        if m.n == 1 {
+                            let v = dot_kquant_row(s.ty, row_raw, &blocks[..nb]);
+                            unsafe { *base.add(row) = v };
+                        } else {
+                            let (lanes, rest) = w.split_at_mut(m.n * 8);
+                            let obuf = &mut rest[..m.n];
+                            dot_kquant_row_multi(s.ty, row_raw, blocks, m.n, obuf, lanes);
+                            for (ti, &v) in obuf.iter().enumerate() {
+                                unsafe { *base.add(ti * stride + row) = v };
+                            }
                         }
                     }
                 }
                 Act::Q8_0(blocks) => {
-                    let nb = s.cols / 32;
                     for row in start..end {
-                        let r = row - m.start;
-                        let row_raw = &s.raw[r * m.rb..(r + 1) * m.rb];
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(self.flat.add(row * self.n), self.n)
-                        };
-                        for (ti, d) in dst.iter_mut().enumerate() {
-                            let mut acc = 0.0f32;
-                            for j in 0..nb {
-                                let wb = &row_raw[j * 34..];
-                                let dw = f16::from_le_bytes([wb[0], wb[1]]).to_f32();
-                                let (dx, qx) = &blocks[ti * nb + j];
-                                let mut sumi = 0i32;
-                                for l in 0..32 {
-                                    sumi += wb[2 + l] as i8 as i32 * qx[l] as i32;
-                                }
-                                acc += dw * dx * sumi as f32;
-                            }
-                            *d = acc;
+                        let row_raw = &s.raw[row * m.rb..(row + 1) * m.rb];
+                        let (lanes, rest) = w.split_at_mut(m.n * 8);
+                        let obuf = &mut rest[..m.n];
+                        q8_0_row_multi(row_raw, blocks, m.n, obuf, lanes);
+                        for (ti, &v) in obuf.iter().enumerate() {
+                            unsafe { *base.add(ti * stride + row) = v };
                         }
                     }
                 }
                 Act::DotQ8(qx, xa) => {
                     for row in start..end {
-                        let r = row - m.start;
-                        let row_raw = &s.raw[r * m.rb..(r + 1) * m.rb];
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(self.flat.add(row * self.n), self.n)
-                        };
-                        for (ti, d) in dst.iter_mut().enumerate() {
-                            *d = crate::cpu_moe::dot_q8(
-                                s.ty,
-                                row_raw,
-                                &qx[ti],
-                                &xa[ti * s.cols..(ti + 1) * s.cols],
-                            );
+                        let row_raw = &s.raw[row * m.rb..(row + 1) * m.rb];
+                        let obuf = &mut w[..m.n];
+                        crate::cpu_moe::dot_q8_multi(s.ty, row_raw, qx, xa, obuf, 1);
+                        for (ti, &v) in obuf.iter().enumerate() {
+                            unsafe { *base.add(ti * stride + row) = v };
                         }
                     }
                 }
             }
         }
 
-        fn run(&self, w: &mut Vec<f32>, next: &AtomicUsize, threads: usize) {
-            if w.len() < self.max_cols {
-                w.resize(self.max_cols, 0.0);
+        fn run(&self, w: &mut Vec<f32>, next: &AtomicUsize, _threads: usize) {
+            let need = self.max_cols.max(self.max_n * 9);
+            if w.len() < need {
+                w.resize(need, 0.0);
             }
-            let batch = (self.rows / (threads * BATCHES_PER_THREAD)).clamp(1, 64);
             loop {
-                let start = next.fetch_add(batch, Ordering::Relaxed);
-                if start >= self.rows {
+                let u = next.fetch_add(1, Ordering::Relaxed);
+                if u >= self.units.len() {
                     break;
                 }
-                let end = (start + batch).min(self.rows);
-                let mut row = start;
-                while row < end {
-                    let si = self.spec_of_row[row];
-                    let seg_end = end.min(self.meta[si].start + self.specs[si].rows);
-                    self.segment(si, row, seg_end, w);
-                    row = seg_end;
-                }
+                let (si, start, end) = self.units[u];
+                self.segment(si, start, end, w);
             }
         }
     }
@@ -511,8 +586,8 @@ mod rowpool {
 fn dispatch_specs(specs: &[MatSpec<'_>]) -> Result<Vec<Vec<f32>>> {
     ensure!(!specs.is_empty(), "empty matvec batch");
     let mut meta = Vec::with_capacity(specs.len());
-    let mut total_rows = 0usize;
     let mut max_cols = 0usize;
+    let mut max_n = 0usize;
     for s in specs {
         ensure!(
             s.cols > 0 && s.x.len().is_multiple_of(s.cols),
@@ -530,54 +605,59 @@ fn dispatch_specs(specs: &[MatSpec<'_>]) -> Result<Vec<Vec<f32>>> {
             rb,
             s.ty
         );
-        meta.push(SpecMeta {
-            rb,
-            n,
-            start: total_rows,
-            act: prepare_act(s.ty, s.x, s.cols),
-        });
-        total_rows += s.rows;
+        let act = prepare_act(s.ty, s.x, s.cols);
+        meta.push(SpecMeta { rb, n, act });
         max_cols = max_cols.max(s.cols);
+        max_n = max_n.max(n);
     }
-    let n = meta[0].n;
-    ensure!(
-        meta.iter().all(|m| m.n == n),
-        "matvec batch mixes token counts"
-    );
-    let mut spec_of_row = Vec::with_capacity(total_rows);
+    // Split every spec into row chunks and hand the most expensive chunks out
+    // first: a thread that draws a heavy chunk starts it early while the others
+    // drain the cheap ones, instead of everybody idling behind one straggler.
+    // The chunk count follows each spec's share of the total work, so a batch
+    // has a bounded number of units (few enough that the shared cursor stays
+    // cheap, many enough for balance).
+    let total_cost: f64 = specs
+        .iter()
+        .enumerate()
+        .map(|(si, s)| (s.rows * s.cols * meta[si].n) as f64)
+        .sum();
+    let mut units: Vec<(usize, usize, usize)> = Vec::new();
     for (si, s) in specs.iter().enumerate() {
-        spec_of_row.extend(std::iter::repeat_n(si, s.rows));
+        let cost = (s.rows * s.cols * meta[si].n) as f64;
+        let target = 128.0 * cost / total_cost.max(1.0);
+        let u = (target.round() as usize).clamp(1, s.rows);
+        let chunk = s.rows.div_ceil(u).max(1);
+        let mut r = 0;
+        while r < s.rows {
+            let e = (r + chunk).min(s.rows);
+            units.push((si, r, e));
+            r = e;
+        }
     }
-    let mut flat = vec![0.0f32; total_rows * n];
+    if max_n > 1 {
+        // Unequal per-row cost only exists once a spec carries several
+        // activation columns; a decode dispatch is small enough that sorting
+        // costs more than the straggler it removes.
+        let cost = |&(si, a, b): &(usize, usize, usize)| {
+            std::cmp::Reverse((b - a) * specs[si].cols * meta[si].n)
+        };
+        units.sort_by_key(cost);
+    }
+    let mut outs: Vec<Vec<f32>> = specs
+        .iter()
+        .enumerate()
+        .map(|(si, s)| vec![0.0f32; s.rows * meta[si].n])
+        .collect();
+    let ptrs: Vec<*mut f32> = outs.iter_mut().map(|v| v.as_mut_ptr()).collect();
     let job = rowpool::RowJob {
         specs,
         meta: &meta,
-        spec_of_row: &spec_of_row,
-        flat: flat.as_mut_ptr(),
-        n,
-        rows: total_rows,
+        units: &units,
+        outs: &ptrs,
         max_cols,
+        max_n,
     };
     rowpool::run(&job);
-    let mut outs = Vec::with_capacity(specs.len());
-    let mut off = 0usize;
-    for s in specs {
-        let len = s.rows * n;
-        let mut o = flat[off..off + len].to_vec();
-        if n > 1 {
-            // ggml's [rows, n] layout is rows-fastest, i.e. token-major after
-            // the transpose; every caller indexes a token's rows contiguously.
-            let mut tm = vec![0.0f32; len];
-            for r in 0..s.rows {
-                for ti in 0..n {
-                    tm[ti * s.rows + r] = o[r * n + ti];
-                }
-            }
-            o = tm;
-        }
-        outs.push(o);
-        off += len;
-    }
     Ok(outs)
 }
 
@@ -1291,9 +1371,14 @@ impl<'a> Model<'a> {
         let state = &mut st.ssm[li];
         let mut out = vec![0.0f32; value_dim * n];
         let scale = 1.0 / (hd as f32).sqrt();
-        for hv in 0..n_v {
+        let hd2 = hd * hd;
+        // Each value head owns its state matrix and its slice of `out`, so the
+        // heads are independent: the per-head inner loop is untouched and the
+        // result is bit-identical whether heads run one after another or in
+        // parallel.
+        let run_head = |hv: usize, s: &mut [f32], dst: &mut [f32]| {
             let kh = hv % n_k;
-            let s = &mut state[hv * hd * hd..(hv + 1) * hd * hd];
+            let mut delta = vec![0.0f32; hd];
             for t in 0..n {
                 let decay = gate[t * n_v + hv].exp();
                 for v in s.iter_mut() {
@@ -1303,7 +1388,6 @@ impl<'a> Model<'a> {
                 let q = &q_conv[t * key_dim + kh * hd..t * key_dim + (kh + 1) * hd];
                 let v = &v_conv[t * value_dim + hv * hd..t * value_dim + (hv + 1) * hd];
                 let b = beta_sigmoid[t * n_v + hv];
-                let mut delta = vec![0.0f32; hd];
                 for j in 0..hd {
                     let row = &s[j * hd..(j + 1) * hd];
                     let sum: f32 = row.iter().zip(k).map(|(a, b)| a * b).sum();
@@ -1318,8 +1402,34 @@ impl<'a> Model<'a> {
                 for j in 0..hd {
                     let row = &s[j * hd..(j + 1) * hd];
                     let sum: f32 = row.iter().zip(q).map(|(a, b)| a * b).sum();
-                    out[t * value_dim + hv * hd + j] = sum * scale;
+                    dst[t * hd + j] = sum * scale;
                 }
+            }
+        };
+        let scatter = |out: &mut [f32], hv: usize, part: &[f32]| {
+            for t in 0..n {
+                out[t * value_dim + hv * hd..t * value_dim + (hv + 1) * hd]
+                    .copy_from_slice(&part[t * hd..(t + 1) * hd]);
+            }
+        };
+        if n >= 8 && n_v > 1 {
+            let parts: Vec<Vec<f32>> = state
+                .par_chunks_mut(hd2)
+                .enumerate()
+                .map(|(hv, s)| {
+                    let mut o = vec![0.0f32; n * hd];
+                    run_head(hv, s, &mut o);
+                    o
+                })
+                .collect();
+            for (hv, part) in parts.iter().enumerate() {
+                scatter(&mut out, hv, part);
+            }
+        } else {
+            let mut buf = vec![0.0f32; n * hd];
+            for (hv, s) in state.chunks_mut(hd2).enumerate() {
+                run_head(hv, s, &mut buf);
+                scatter(&mut out, hv, &buf);
             }
         }
         trace_push(trace, format!("attn_output-{li}"), &out);
@@ -1461,7 +1571,11 @@ impl<'a> Model<'a> {
         }
         let scale = 1.0 / (hd as f32).sqrt();
         let mut attn = vec![0.0f32; q_width * n];
-        for t in 0..n {
+        let keys = &slot.keys;
+        let values = &slot.values;
+        // Token t only reads KV positions <= t, so tokens are independent
+        // (their output slices are disjoint) and the inner loop is unchanged.
+        let run_t = |t: usize, dst: &mut [f32]| {
             let cur = pos0 + t; // inclusive
             for h in 0..nh {
                 let kh = h / (nh / nkv);
@@ -1471,7 +1585,7 @@ impl<'a> Model<'a> {
                     if !sel.is_empty() && sel[p * n + t] == f32::NEG_INFINITY {
                         continue;
                     }
-                    let kk = &slot.keys[p * kv_dim + kh * hd..p * kv_dim + (kh + 1) * hd];
+                    let kk = &keys[p * kv_dim + kh * hd..p * kv_dim + (kh + 1) * hd];
                     let dot: f32 = qh.iter().zip(kk).map(|(a, b)| a * b).sum();
                     scores.push((p, dot * scale));
                 }
@@ -1482,14 +1596,23 @@ impl<'a> Model<'a> {
                 let exps: Vec<f32> = scores.iter().map(|s| (s.1 - max).exp()).collect();
                 let sum: f64 = exps.iter().map(|&e| e as f64).sum();
                 let inv = 1.0 / sum as f32;
-                let out = &mut attn[(t * nh + h) * hd..(t * nh + h) * hd + hd];
+                let out = &mut dst[h * hd..h * hd + hd];
                 for ((p, _), e) in scores.iter().zip(&exps) {
                     let w = e * inv;
-                    let vv = &slot.values[p * kv_dim + kh * hd..p * kv_dim + (kh + 1) * hd];
+                    let vv = &values[p * kv_dim + kh * hd..p * kv_dim + (kh + 1) * hd];
                     for (o, &v) in out.iter_mut().zip(vv) {
                         *o += w * v;
                     }
                 }
+            }
+        };
+        if n >= 8 && nh > 1 {
+            attn.par_chunks_mut(nh * hd)
+                .enumerate()
+                .for_each(|(t, dst)| run_t(t, dst));
+        } else {
+            for (t, dst) in attn.chunks_mut(nh * hd).enumerate() {
+                run_t(t, dst);
             }
         }
         trace_push(trace, format!("kqv_out-{li}"), &attn);
@@ -1629,110 +1752,146 @@ impl<'a> Model<'a> {
         let mut out = vec![0.0f32; hidden * n];
         let mut topk = vec![0.0f32; n_used * n];
         let mut topw = vec![0.0f32; n_used * n];
+        // Router over the whole prompt block in one matvec batch; the per-token
+        // softmax / top-k below is unchanged.
+        let router = self.mat(&format!("{b}ffn_gate_inp.weight"), x)?;
+        let mut order = vec![0usize; n * n_used];
+        let mut weights = vec![0.0f32; n * n_used];
         for t in 0..n {
-            let xt = &x[t * hidden..(t + 1) * hidden];
-            let logits = self.mat(&format!("{b}ffn_gate_inp.weight"), xt)?;
+            let logits = &router[t * n_exp..(t + 1) * n_exp];
             let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let exps: Vec<f32> = logits.iter().map(|&l| (l - max).exp()).collect();
             let sum: f64 = exps.iter().map(|&e| e as f64).sum();
             let probs: Vec<f32> = exps.iter().map(|&e| e / sum as f32).collect();
-            let mut order: Vec<usize> = (0..n_exp).collect();
-            order.sort_by(|&a, &bb| probs[bb].total_cmp(&probs[a]).then(a.cmp(&bb)));
-            order.truncate(n_used);
-            let wsum: f32 = order
-                .iter()
-                .map(|&e| probs[e])
-                .sum::<f32>()
-                .max(6.103_52e-5); // f16 smallest normal, as llama's clamp
-            for (r, &e) in order.iter().enumerate() {
+            let mut ord: Vec<usize> = (0..n_exp).collect();
+            ord.sort_by(|&a, &bb| probs[bb].total_cmp(&probs[a]).then(a.cmp(&bb)));
+            ord.truncate(n_used);
+            let wsum: f32 = ord.iter().map(|&e| probs[e]).sum::<f32>().max(6.103_52e-5); // f16 smallest normal, as llama's clamp
+            for (r, &e) in ord.iter().enumerate() {
+                order[t * n_used + r] = e;
                 topk[t * n_used + r] = e as f32;
                 topw[t * n_used + r] = probs[e] / wsum;
+                weights[t * n_used + r] = probs[e] / wsum;
             }
-            let weights: Vec<f32> = order.iter().map(|&e| probs[e] / wsum).collect();
-            // gate/up of every selected expert and of the shared expert share
-            // the same input, so they run as one dispatch
-            let mut gu = Vec::with_capacity(2 * order.len() + 2);
-            for &e in &order {
-                let (g_ty, g_raw, g_rows, g_cols) =
-                    self.expert(&format!("{b}ffn_gate_exps.weight"), e)?;
-                let (u_ty, u_raw, u_rows, u_cols) =
-                    self.expert(&format!("{b}ffn_up_exps.weight"), e)?;
-                ensure!(g_rows == u_rows && g_cols == u_cols && g_rows == inter);
-                gu.push(MatSpec {
-                    ty: g_ty,
-                    raw: g_raw,
-                    rows: g_rows,
-                    cols: g_cols,
-                    x: xt,
-                });
-                gu.push(MatSpec {
-                    ty: u_ty,
-                    raw: u_raw,
-                    rows: u_rows,
-                    cols: u_cols,
-                    x: xt,
-                });
+        }
+        // Bucket the (token, slot) pairs by expert so each expert's weight rows
+        // are read once for every token that uses it.
+        let mut buckets: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_exp];
+        for t in 0..n {
+            for r in 0..n_used {
+                buckets[order[t * n_used + r]].push((t, r));
             }
-            for name in [
-                format!("{b}ffn_gate_shexp.weight"),
-                format!("{b}ffn_up_shexp.weight"),
-            ] {
-                let (t, raw) = self.tensor(&name)?;
-                ensure!(t.dims.len() == 2, "{name}: expected a 2-D weight");
-                gu.push(MatSpec {
-                    ty: t.ty,
-                    raw,
-                    rows: t.dims[1] as usize,
-                    cols: t.dims[0] as usize,
-                    x: xt,
-                });
+        }
+        let mut used: Vec<usize> = Vec::new();
+        let mut gx: Vec<Vec<f32>> = Vec::new();
+        for (e, slots) in buckets.iter().enumerate() {
+            if slots.is_empty() {
+                continue;
             }
-            let gu = dispatch_specs(&gu)?;
-            let acts: Vec<Vec<f32>> = (0..order.len())
-                .map(|i| {
-                    gu[2 * i]
-                        .iter()
-                        .zip(&gu[2 * i + 1])
-                        .map(|(&g, &u)| silu(g) * u)
-                        .collect()
-                })
-                .collect();
-            let sact: Vec<f32> = gu[2 * order.len()]
-                .iter()
-                .zip(&gu[2 * order.len() + 1])
-                .map(|(&g, &u)| silu(g) * u)
-                .collect();
-            // every expert down projection plus the shared one: one dispatch
-            let mut down = Vec::with_capacity(order.len() + 1);
-            for (i, act) in acts.iter().enumerate() {
-                let (d_ty, d_raw, d_rows, d_cols) =
-                    self.expert(&format!("{b}ffn_down_exps.weight"), order[i])?;
-                ensure!(d_rows == hidden && d_cols == inter);
-                down.push(MatSpec {
-                    ty: d_ty,
-                    raw: d_raw,
-                    rows: d_rows,
-                    cols: d_cols,
-                    x: act,
-                });
+            let mut xs = Vec::with_capacity(hidden * slots.len());
+            for &(t, _) in slots {
+                xs.extend_from_slice(&x[t * hidden..(t + 1) * hidden]);
             }
-            let (dt, draw) = self.tensor(&format!("{b}ffn_down_shexp.weight"))?;
-            ensure!(dt.dims.len() == 2, "ffn_down_shexp: expected a 2-D weight");
-            down.push(MatSpec {
-                ty: dt.ty,
-                raw: draw,
-                rows: dt.dims[1] as usize,
-                cols: dt.dims[0] as usize,
-                x: &sact,
+            used.push(e);
+            gx.push(xs);
+        }
+        // gate/up of every selected expert (grouped across tokens) and of the
+        // shared expert: one dispatch.
+        let mut gu = Vec::new();
+        for (i, &e) in used.iter().enumerate() {
+            let (g_ty, g_raw, g_rows, g_cols) =
+                self.expert(&format!("{b}ffn_gate_exps.weight"), e)?;
+            let (u_ty, u_raw, u_rows, u_cols) =
+                self.expert(&format!("{b}ffn_up_exps.weight"), e)?;
+            ensure!(g_rows == u_rows && g_cols == u_cols && g_rows == inter);
+            gu.push(MatSpec {
+                ty: g_ty,
+                raw: g_raw,
+                rows: g_rows,
+                cols: g_cols,
+                x: &gx[i],
             });
-            let down = dispatch_specs(&down)?;
+            gu.push(MatSpec {
+                ty: u_ty,
+                raw: u_raw,
+                rows: u_rows,
+                cols: u_cols,
+                x: &gx[i],
+            });
+        }
+        for name in [
+            format!("{b}ffn_gate_shexp.weight"),
+            format!("{b}ffn_up_shexp.weight"),
+        ] {
+            let (t, raw) = self.tensor(&name)?;
+            ensure!(t.dims.len() == 2, "{name}: expected a 2-D weight");
+            gu.push(MatSpec {
+                ty: t.ty,
+                raw,
+                rows: t.dims[1] as usize,
+                cols: t.dims[0] as usize,
+                x,
+            });
+        }
+        let gu = dispatch_specs(&gu)?;
+        // One activation block per expert ([inter, count]) plus the mapping
+        // from (token, slot) to (spec, column).
+        let mut dact: Vec<Vec<f32>> = Vec::with_capacity(used.len());
+        let mut place = vec![(0usize, 0usize); n * n_used];
+        for (i, &e) in used.iter().enumerate() {
+            let slots = &buckets[e];
+            let g = &gu[2 * i];
+            let u = &gu[2 * i + 1];
+            let mut act = vec![0.0f32; inter * slots.len()];
+            for (c, &(t, r)) in slots.iter().enumerate() {
+                for j in 0..inter {
+                    act[c * inter + j] = silu(g[c * inter + j]) * u[c * inter + j];
+                }
+                place[t * n_used + r] = (i, c);
+            }
+            dact.push(act);
+        }
+        let sact: Vec<f32> = gu[2 * used.len()]
+            .iter()
+            .zip(&gu[2 * used.len() + 1])
+            .map(|(&g, &u)| silu(g) * u)
+            .collect();
+        // every expert down projection plus the shared one: one dispatch
+        let mut down = Vec::with_capacity(used.len() + 1);
+        for (i, &e) in used.iter().enumerate() {
+            let (d_ty, d_raw, d_rows, d_cols) =
+                self.expert(&format!("{b}ffn_down_exps.weight"), e)?;
+            ensure!(d_rows == hidden && d_cols == inter);
+            down.push(MatSpec {
+                ty: d_ty,
+                raw: d_raw,
+                rows: d_rows,
+                cols: d_cols,
+                x: &dact[i],
+            });
+        }
+        let (dt, draw) = self.tensor(&format!("{b}ffn_down_shexp.weight"))?;
+        ensure!(dt.dims.len() == 2, "ffn_down_shexp: expected a 2-D weight");
+        down.push(MatSpec {
+            ty: dt.ty,
+            raw: draw,
+            rows: dt.dims[1] as usize,
+            cols: dt.dims[0] as usize,
+            x: &sact,
+        });
+        let down = dispatch_specs(&down)?;
+        for t in 0..n {
             let mut acc = vec![0.0f32; hidden];
-            for (i, &w) in weights.iter().enumerate() {
-                for (a, &d) in acc.iter_mut().zip(&down[i]) {
+            // accumulate the selected experts in top-k order, as before
+            for r in 0..n_used {
+                let (si, c) = place[t * n_used + r];
+                let w = weights[t * n_used + r];
+                for (a, &d) in acc.iter_mut().zip(&down[si][c * hidden..(c + 1) * hidden]) {
                     *a += w * d;
                 }
             }
-            let sdown = &down[order.len()];
+            let sdown = &down[used.len()][t * hidden..(t + 1) * hidden];
+            let xt = &x[t * hidden..(t + 1) * hidden];
             let sgate = sigmoid(
                 gate_shexp_inp
                     .iter()
@@ -1889,6 +2048,48 @@ impl<'a> Model<'a> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    /// The fused multi-token IQ4_XS dot must reproduce each token's
+    /// single-token result bit for bit.
+    #[test]
+    fn iq4xs_multi_matches_single() {
+        use crate::cpu_moe::{QuantX, dot_q8, dot_q8_multi};
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let mut rnd = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as f32 / (1u64 << 31) as f32 - 1.0
+        };
+        let n = 3;
+        let cols = 512;
+        let xs: Vec<f32> = (0..n * cols).map(|_| rnd()).collect();
+        let qxs: Vec<QuantX> = (0..n)
+            .map(|ti| QuantX::from_f32(&xs[ti * cols..(ti + 1) * cols]))
+            .collect();
+        let mut src = vec![0u8; 2 * 136];
+        for b in src.iter_mut() {
+            *b = (s >> 24) as u8;
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+        }
+        for sb in 0..2 {
+            let d = half::f16::from_f32(0.01 + (sb as f32) * 0.02)
+                .to_bits()
+                .to_le_bytes();
+            src[sb * 136..sb * 136 + 2].copy_from_slice(&d);
+        }
+        let mut out = [0f32; 3];
+        dot_q8_multi(GgmlType::Iq4Xs, &src, &qxs, &xs, &mut out, 1);
+        for ti in 0..n {
+            let want = dot_q8(
+                GgmlType::Iq4Xs,
+                &src,
+                &qxs[ti],
+                &xs[ti * cols..(ti + 1) * cols],
+            );
+            assert_eq!(out[ti].to_bits(), want.to_bits(), "token {ti}");
+        }
+    }
 
     #[test]
     fn qwen4_apex_inventory() {

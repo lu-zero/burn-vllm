@@ -715,6 +715,273 @@ mod neon {
             sumf
         }
     }
+
+    // -- multi-token rows ---------------------------------------------------
+    //
+    // One weight row is unpacked once, then dotted against every token's Q8_K
+    // block. Each token keeps the exact accumulation order of its single-token
+    // kernel, so its result is bit-identical.
+
+    /// Unpack one Q6_K block into `a` (weight-32, 256 i8).
+    #[target_feature(enable = "neon")]
+    unsafe fn q6_k_unpack(wp: *const u8, a: &mut [i8; QK_K]) {
+        unsafe {
+            let lo4 = vdupq_n_u8(0x0f);
+            let hi2 = vdupq_n_u8(0x03);
+            let bias = vdupq_n_s8(32);
+            for nn in 0..2usize {
+                for h in 0..2usize {
+                    let ql = vld1q_u8(wp.add(nn * 64 + h * 16));
+                    let ql2 = vld1q_u8(wp.add(nn * 64 + 32 + h * 16));
+                    let qh = vld1q_u8(wp.add(128 + nn * 32 + h * 16));
+                    let av = [
+                        vsubq_s8(
+                            vreinterpretq_s8_u8(vorrq_u8(
+                                vandq_u8(ql, lo4),
+                                vshlq_n_u8(vandq_u8(qh, hi2), 4),
+                            )),
+                            bias,
+                        ),
+                        vsubq_s8(
+                            vreinterpretq_s8_u8(vorrq_u8(
+                                vandq_u8(ql2, lo4),
+                                vshlq_n_u8(vandq_u8(vshrq_n_u8(qh, 2), hi2), 4),
+                            )),
+                            bias,
+                        ),
+                        vsubq_s8(
+                            vreinterpretq_s8_u8(vorrq_u8(
+                                vshrq_n_u8(ql, 4),
+                                vshlq_n_u8(vandq_u8(vshrq_n_u8(qh, 4), hi2), 4),
+                            )),
+                            bias,
+                        ),
+                        vsubq_s8(
+                            vreinterpretq_s8_u8(vorrq_u8(
+                                vshrq_n_u8(ql2, 4),
+                                vshlq_n_u8(vandq_u8(vshrq_n_u8(qh, 6), hi2), 4),
+                            )),
+                            bias,
+                        ),
+                    ];
+                    for (p, &avp) in av.iter().enumerate() {
+                        let j = 8 * nn + 2 * p + h;
+                        vst1q_s8(a.as_mut_ptr().add(16 * j), avp);
+                    }
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn q6_k_row_multi(
+        w: &[u8],
+        q: &[Q8K],
+        n: usize,
+        out: &mut [f32],
+        scratch: &mut [f32],
+    ) {
+        unsafe {
+            let nb = q.len() / n;
+            scratch[..n * 8].fill(0.0);
+            let mut a = [0i8; QK_K];
+            for i in 0..nb {
+                let wp = w.as_ptr().add(i * Q6_K_SIZE);
+                q6_k_unpack(wp, &mut a);
+                let d = f16_at(w, i * Q6_K_SIZE + 208);
+                for ti in 0..n {
+                    let qb = &q[ti * nb + i];
+                    let mut aux_lo = [vdupq_n_s32(0); 4];
+                    let mut aux_hi = [vdupq_n_s32(0); 4];
+                    for j in 0..16usize {
+                        let a16 = vld1q_s8(a.as_ptr().add(16 * j));
+                        let qv = vld1q_s8(qb.qs.as_ptr().add(16 * j));
+                        let p16 = vmlal_s8(
+                            vmull_s8(vget_low_s8(a16), vget_low_s8(qv)),
+                            vget_high_s8(a16),
+                            vget_high_s8(qv),
+                        );
+                        let p = (j / 2) % 4;
+                        acc_scale(
+                            &mut aux_lo[p],
+                            &mut aux_hi[p],
+                            p16,
+                            *wp.add(192 + j) as i8 as i32,
+                        );
+                    }
+                    let aux = store(
+                        vaddq_s32(
+                            vaddq_s32(aux_lo[0], aux_lo[1]),
+                            vaddq_s32(aux_lo[2], aux_lo[3]),
+                        ),
+                        vaddq_s32(
+                            vaddq_s32(aux_hi[0], aux_hi[1]),
+                            vaddq_s32(aux_hi[2], aux_hi[3]),
+                        ),
+                    );
+                    let dq = d * qb.d;
+                    for l in 0..8 {
+                        scratch[ti * 8 + l] += dq * aux[l] as f32;
+                    }
+                }
+            }
+            for ti in 0..n {
+                let mut sumf = 0.0f32;
+                for l in 0..8 {
+                    sumf += scratch[ti * 8 + l];
+                }
+                out[ti] = sumf;
+            }
+        }
+    }
+
+    /// Unpack one Q4_K block's 4-bit weights (8 groups of 32, `a[g]`) and
+    /// scales/mins.
+    #[target_feature(enable = "neon")]
+    unsafe fn q4_k_unpack(
+        wp: *const u8,
+        a: &mut [u8; QK_K],
+        scales: &mut [u8; 16],
+        mins: &mut [u8; 8],
+    ) {
+        unsafe {
+            let (sc, mn) = unpack_scales(std::slice::from_raw_parts(wp.add(4), K_SCALE_SIZE));
+            *scales = sc;
+            *mins = mn;
+            let lo4 = vdupq_n_u8(0x0f);
+            for j in 0..4usize {
+                let v0 = vld1q_u8(wp.add(16 + 32 * j));
+                let v1 = vld1q_u8(wp.add(16 + 32 * j + 16));
+                vst1q_u8(a.as_mut_ptr().add((2 * j) * 32), vandq_u8(v0, lo4));
+                vst1q_u8(a.as_mut_ptr().add((2 * j) * 32 + 16), vandq_u8(v1, lo4));
+                vst1q_u8(a.as_mut_ptr().add((2 * j + 1) * 32), vshrq_n_u8(v0, 4));
+                vst1q_u8(a.as_mut_ptr().add((2 * j + 1) * 32 + 16), vshrq_n_u8(v1, 4));
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn q4_k_row_multi(
+        w: &[u8],
+        q: &[Q8K],
+        n: usize,
+        out: &mut [f32],
+        scratch: &mut [f32],
+    ) {
+        unsafe {
+            let nb = q.len() / n;
+            scratch[..n * 8].fill(0.0);
+            out[..n].fill(0.0);
+            let mut a = [0u8; QK_K];
+            let mut scales = [0u8; 16];
+            let mut mins = [0u8; 8];
+            for i in 0..nb {
+                let wp = w.as_ptr().add(i * Q4_K_SIZE);
+                q4_k_unpack(wp, &mut a, &mut scales, &mut mins);
+                let d = f16_at(w, i * Q4_K_SIZE);
+                let dmin = f16_at(w, i * Q4_K_SIZE + 2);
+                for ti in 0..n {
+                    let qb = &q[ti * nb + i];
+                    let sumi = bsum_min_term(qb, &mins);
+                    let mut aux_lo = vdupq_n_s32(0);
+                    let mut aux_hi = vdupq_n_s32(0);
+                    for (g, &sc) in scales.iter().take(8).enumerate() {
+                        let off = 64 * (g / 2) + 32 * (g % 2);
+                        acc_group(
+                            &mut aux_lo,
+                            &mut aux_hi,
+                            vld1q_u8(a.as_ptr().add(g * 32)),
+                            vld1q_u8(a.as_ptr().add(g * 32 + 16)),
+                            vld1q_s8(qb.qs.as_ptr().add(off)),
+                            vld1q_s8(qb.qs.as_ptr().add(off + 16)),
+                            sc as i32,
+                        );
+                    }
+                    let aux = store(aux_lo, aux_hi);
+                    let dq = d * qb.d;
+                    for l in 0..8 {
+                        scratch[ti * 8 + l] += dq * aux[l] as f32;
+                    }
+                    out[ti] -= dmin * qb.d * sumi as f32;
+                }
+            }
+            for ti in 0..n {
+                for l in 0..8 {
+                    out[ti] += scratch[ti * 8 + l];
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn q5_k_row_multi(
+        w: &[u8],
+        q: &[Q8K],
+        n: usize,
+        out: &mut [f32],
+        scratch: &mut [f32],
+    ) {
+        unsafe {
+            let nb = q.len() / n;
+            scratch[..n * 8].fill(0.0);
+            out[..n].fill(0.0);
+            let lo4 = vdupq_n_u8(0x0f);
+            let sixteen = vdupq_n_u8(16);
+            let mut a = [0u8; QK_K];
+            for i in 0..nb {
+                let wp = w.as_ptr().add(i * Q5_K_SIZE);
+                let (scales, mins) =
+                    unpack_scales(std::slice::from_raw_parts(wp.add(4), K_SCALE_SIZE));
+                let h0 = vld1q_u8(wp.add(16));
+                let h1 = vld1q_u8(wp.add(32));
+                for j in 0..4usize {
+                    let v0 = vld1q_u8(wp.add(48 + 32 * j));
+                    let v1 = vld1q_u8(wp.add(48 + 32 * j + 16));
+                    let bit = vdupq_n_u8(1u8 << (2 * j));
+                    let a0 = vaddq_u8(vandq_u8(v0, lo4), vandq_u8(vtstq_u8(h0, bit), sixteen));
+                    let a1 = vaddq_u8(vandq_u8(v1, lo4), vandq_u8(vtstq_u8(h1, bit), sixteen));
+                    vst1q_u8(a.as_mut_ptr().add((2 * j) * 32), a0);
+                    vst1q_u8(a.as_mut_ptr().add((2 * j) * 32 + 16), a1);
+                    let bit = vdupq_n_u8(1u8 << (2 * j + 1));
+                    let a0 = vaddq_u8(vshrq_n_u8(v0, 4), vandq_u8(vtstq_u8(h0, bit), sixteen));
+                    let a1 = vaddq_u8(vshrq_n_u8(v1, 4), vandq_u8(vtstq_u8(h1, bit), sixteen));
+                    vst1q_u8(a.as_mut_ptr().add((2 * j + 1) * 32), a0);
+                    vst1q_u8(a.as_mut_ptr().add((2 * j + 1) * 32 + 16), a1);
+                }
+                let d = f16_at(w, i * Q5_K_SIZE);
+                let dmin = f16_at(w, i * Q5_K_SIZE + 2);
+                for ti in 0..n {
+                    let qb = &q[ti * nb + i];
+                    let sumi = bsum_min_term(qb, &mins);
+                    let mut aux_lo = vdupq_n_s32(0);
+                    let mut aux_hi = vdupq_n_s32(0);
+                    for (g, &sc) in scales.iter().take(8).enumerate() {
+                        let off = 64 * (g / 2) + 32 * (g % 2);
+                        acc_group(
+                            &mut aux_lo,
+                            &mut aux_hi,
+                            vld1q_u8(a.as_ptr().add(g * 32)),
+                            vld1q_u8(a.as_ptr().add(g * 32 + 16)),
+                            vld1q_s8(qb.qs.as_ptr().add(off)),
+                            vld1q_s8(qb.qs.as_ptr().add(off + 16)),
+                            sc as i32,
+                        );
+                    }
+                    let aux = store(aux_lo, aux_hi);
+                    let dq = d * qb.d;
+                    for l in 0..8 {
+                        scratch[ti * 8 + l] += dq * aux[l] as f32;
+                    }
+                    out[ti] -= dmin * qb.d * sumi as f32;
+                }
+            }
+            for ti in 0..n {
+                for l in 0..8 {
+                    out[ti] += scratch[ti * 8 + l];
+                }
+            }
+        }
+    }
 }
 
 /// Q6_K (256 weights) × Q8_K (256 activations), one K-block.
@@ -759,6 +1026,103 @@ pub fn dot_q6_k_q8_k_row(w: &[u8], q: &[Q8K]) -> Result<f32> {
         }
         Ok(sumf)
     }
+}
+
+/// Multi-token Q6_K row: one weight row dotted against `n` activation columns.
+///
+/// `q` holds `n` token-major runs of `nb` blocks; `out[ti]` is bit-identical to
+/// [`dot_q6_k_q8_k_row`] on token `ti`'s blocks. `scratch` needs `8 * n` floats.
+pub fn dot_q6_k_q8_k_row_multi(
+    w: &[u8],
+    q: &[Q8K],
+    n: usize,
+    out: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<()> {
+    ensure_multi(w, q, n, out, scratch, Q6_K_SIZE, "Q6_K")?;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on AArch64.
+        unsafe { neon::q6_k_row_multi(w, q, n, out, scratch) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = scratch;
+        let nb = q.len() / n;
+        for ti in 0..n {
+            out[ti] = dot_q6_k_q8_k_row(w, &q[ti * nb..(ti + 1) * nb])?;
+        }
+    }
+    Ok(())
+}
+
+/// Multi-token Q4_K row; see [`dot_q6_k_q8_k_row_multi`].
+pub fn dot_q4_k_q8_k_row_multi(
+    w: &[u8],
+    q: &[Q8K],
+    n: usize,
+    out: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<()> {
+    ensure_multi(w, q, n, out, scratch, Q4_K_SIZE, "Q4_K")?;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on AArch64.
+        unsafe { neon::q4_k_row_multi(w, q, n, out, scratch) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = scratch;
+        let nb = q.len() / n;
+        for ti in 0..n {
+            out[ti] = dot_q4_k_q8_k_row(w, &q[ti * nb..(ti + 1) * nb])?;
+        }
+    }
+    Ok(())
+}
+
+/// Multi-token Q5_K row; see [`dot_q6_k_q8_k_row_multi`].
+pub fn dot_q5_k_q8_k_row_multi(
+    w: &[u8],
+    q: &[Q8K],
+    n: usize,
+    out: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<()> {
+    ensure_multi(w, q, n, out, scratch, Q5_K_SIZE, "Q5_K")?;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on AArch64.
+        unsafe { neon::q5_k_row_multi(w, q, n, out, scratch) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = scratch;
+        let nb = q.len() / n;
+        for ti in 0..n {
+            out[ti] = dot_q5_k_q8_k_row(w, &q[ti * nb..(ti + 1) * nb])?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_multi(
+    w: &[u8],
+    q: &[Q8K],
+    n: usize,
+    out: &[f32],
+    scratch: &[f32],
+    block: usize,
+    name: &str,
+) -> Result<()> {
+    if n == 0 || !q.len().is_multiple_of(n) || out.len() < n || scratch.len() < n * 8 {
+        bail!("bad {name} multi-row shape");
+    }
+    let nb = q.len() / n;
+    if w.len() < nb * block {
+        bail!("{name} row needs {} bytes, got {}", nb * block, w.len());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1068,6 +1432,78 @@ mod tests {
         assert!(dot_q6_k_q8_k(&padded, &q).is_ok());
     }
 
+    /// The multi-token row kernels must reproduce each token's single-token
+    /// result bit for bit.
+    #[test]
+    fn multi_row_matches_single_row() {
+        fn check(n: usize, nb: usize, w4: &[u8], w5: &[u8], w6: &[u8], q: &[Q8K]) {
+            let q = &q[..n * nb];
+            let mut out = vec![0f32; n];
+            let mut scratch = vec![0f32; n * 8];
+            out.fill(0.0);
+            dot_q4_k_q8_k_row_multi(w4, q, n, &mut out, &mut scratch).unwrap();
+            for ti in 0..n {
+                let want = dot_q4_k_q8_k_row(w4, &q[ti * nb..(ti + 1) * nb]).unwrap();
+                assert_eq!(out[ti].to_bits(), want.to_bits(), "q4 n {n} token {ti}");
+            }
+            out.fill(0.0);
+            dot_q5_k_q8_k_row_multi(w5, q, n, &mut out, &mut scratch).unwrap();
+            for ti in 0..n {
+                let want = dot_q5_k_q8_k_row(w5, &q[ti * nb..(ti + 1) * nb]).unwrap();
+                assert_eq!(out[ti].to_bits(), want.to_bits(), "q5 n {n} token {ti}");
+            }
+            out.fill(0.0);
+            dot_q6_k_q8_k_row_multi(w6, q, n, &mut out, &mut scratch).unwrap();
+            for ti in 0..n {
+                let want = dot_q6_k_q8_k_row(w6, &q[ti * nb..(ti + 1) * nb]).unwrap();
+                assert_eq!(out[ti].to_bits(), want.to_bits(), "q6 n {n} token {ti}");
+            }
+        }
+
+        let mut s = 0x2468_ace0_1357_9bdfu64;
+        for _ in 0..4 {
+            let nb = 2usize;
+            let mut q = Vec::with_capacity(181 * nb);
+            for ti in 0..181usize {
+                let mode = ((next_rand(&mut s) % 5) as i32 + ti as i32) % 5;
+                let sign = if next_rand(&mut s) & 1 == 0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                for _ in 0..nb {
+                    q.push(quantize_q8_k(&make_x(next_rand(&mut s), sign, mode)).unwrap());
+                }
+            }
+            let mut w4 = vec![0u8; nb * 144];
+            let mut w5 = vec![0u8; nb * 176];
+            let mut w6 = vec![0u8; nb * Q6_K_SIZE];
+            for w in [&mut w4[..], &mut w5[..], &mut w6[..]] {
+                for b in w.iter_mut() {
+                    *b = (next_rand(&mut s) >> 24) as u8;
+                }
+            }
+            for blk in 0..nb {
+                for w in [&mut w4[..], &mut w5[..]] {
+                    let d = f16::from_f32(0.02 + (next_rand(&mut s) % 100) as f32 * 0.01)
+                        .to_bits()
+                        .to_le_bytes();
+                    let m = f16::from_f32(0.01 + (next_rand(&mut s) % 100) as f32 * 0.005)
+                        .to_bits()
+                        .to_le_bytes();
+                    w[blk * 144..blk * 144 + 2].copy_from_slice(&d);
+                    w[blk * 144 + 2..blk * 144 + 4].copy_from_slice(&m);
+                }
+                let d = f16::from_f32(0.02 + (next_rand(&mut s) % 100) as f32 * 0.01)
+                    .to_bits()
+                    .to_le_bytes();
+                w6[blk * Q6_K_SIZE + 208..blk * Q6_K_SIZE + 210].copy_from_slice(&d);
+            }
+            for n in [1usize, 2, 3, 17, 181] {
+                check(n, nb, &w4, &w5, &w6, &q);
+            }
+        }
+    }
 
     #[test]
     fn randomized_dots_vs_scalar_oracle() {
