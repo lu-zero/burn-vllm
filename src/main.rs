@@ -14,6 +14,7 @@ mod inkling2;
 mod inkling2_lora;
 mod kernels;
 mod kolibri;
+mod kq_tile;
 mod mc_eval;
 mod model;
 mod olala;
