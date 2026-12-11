@@ -2,15 +2,30 @@
 //! strict error reporting.
 
 pub mod error;
+pub mod exl3;
+#[cfg(target_arch = "aarch64")]
+mod exl3_neon;
 pub mod ggml;
 pub mod gguf;
 pub mod iq_grids;
 pub mod models;
+pub mod safetensors;
 
-pub use error::{Error, LayoutError, ParseError, Result, ValidationError, ValueKind};
+pub use error::{
+    Error, Exl3Error, LayoutError, ParseError, Result, SafetensorsError, ValidationError, ValueKind,
+};
+pub use exl3::{
+    Codebook, Exl3Tensor, decode_codeword, dequantize_linear, reconstruct_inner, tile_codeword,
+    tile_row_major_index,
+};
 pub use ggml::{BlockLayout, GgmlType, dequant, dequant_to_vec, ksign, q3k_scale};
 pub use gguf::{Gguf, SplitNotice, TensorInfo, TensorSession, Value};
 pub use models::{
-    ContrastiveConfig, Inkling2Config, LlamaConfig, Qwen35Config, validate_contrastive,
-    validate_inkling2, validate_llama, validate_qwen35,
+    ContrastiveConfig, Inkling2Config, LlamaConfig, OlmicroConfig, OlmicroLayer, Qwen4Config,
+    Qwen35Config, olmicro_tensor_inventory, validate_contrastive, validate_inkling2,
+    validate_llama, validate_olmicro, validate_qwen4, validate_qwen35,
+};
+pub use safetensors::{
+    Dtype as SafetensorsDtype, SafeTensors, Safetensors, ShardedSafeTensors, StDtype, StTensor,
+    TensorInfo as SafetensorsTensorInfo, TensorView as SafetensorsTensorView,
 };

@@ -1,0 +1,15 @@
+[package]
+name = "photon-bridge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Run the PHOTON reference model from a burn-vllm checkout"
+
+[dependencies]
+photon-lm = "0.1"
+anyhow = "1"
+serde_json = "1"
+
+# Keep this crate on PHOTON's Burn pre-release line without changing the
+# burn-vllm root package's dependency graph.
+[workspace]

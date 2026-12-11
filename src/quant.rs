@@ -19,6 +19,25 @@ use lm_loader::iq_grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID};
 pub use lm_loader::{GgmlType, dequant, ksign, q3k_scale};
 use rayon::prelude::*;
 
+// These two GGML helpers moved into model-loader but are private there. The
+// NEON IQ4_NL/NVFP4 kernels need them locally; keep the values in sync.
+pub(crate) const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+pub(crate) fn ue4m3_half(e: u8) -> f32 {
+    if e == 0 || e == 0x7F {
+        return 0.0;
+    }
+    let (exp, man) = ((e >> 3) as i32 & 0xF, (e & 7) as f32);
+    let raw = if exp == 0 {
+        man * (-9f32).exp2()
+    } else {
+        (1.0 + man / 8.0) * ((exp - 7) as f32).exp2()
+    };
+    raw * 0.5
+}
+
 /// The comptime format id the CubeCL kernels dispatch on.
 pub fn gpu_fmt(ty: GgmlType) -> u32 {
     match ty {
@@ -29,7 +48,10 @@ pub fn gpu_fmt(ty: GgmlType) -> u32 {
         | GgmlType::Nvfp4
         | GgmlType::Iq2Xxs
         | GgmlType::Iq2Xs
-        | GgmlType::Iq4Nl => fmt::F32,
+        | GgmlType::Iq4Nl
+        | GgmlType::Iq4Xs => fmt::F32,
+        | GgmlType::Iq1S
+        | GgmlType::Iq1M => fmt::F32,
         GgmlType::Q8_0 => fmt::Q8_0,
         GgmlType::Mxfp4 => fmt::MXFP4,
         GgmlType::Q5K => fmt::Q5K,
@@ -130,7 +152,10 @@ pub fn repack(ty: GgmlType, src: &[u8]) -> Packed {
         | GgmlType::Nvfp4
         | GgmlType::Iq2Xxs
         | GgmlType::Iq2Xs
-        | GgmlType::Iq4Nl => {
+        | GgmlType::Iq4Nl
+        | GgmlType::Iq4Xs
+        | GgmlType::Iq1S
+        | GgmlType::Iq1M => {
             // Rare in practice (14 tensors in Inkling-2 APEX Balanced): dequantize on the
             // host and reuse the F32 GPU path instead of adding a dedicated kernel.
             let mut f = vec![0f32; numel];
@@ -284,8 +309,10 @@ mod tests {
         let p = repack(GgmlType::Q5_1, &block);
         assert_eq!(p.fmt, fmt::F32);
         assert_eq!(p.w0.len(), 32);
-        assert_eq!(f32::from_bits(p.w0[0]), -1.0);
-        assert_eq!(f32::from_bits(p.w0[1]), -0.5);
+        // ggml: y[j] = d * x + m, value j+16 from the high nibble of qs[j].
+        assert_eq!(f32::from_bits(p.w0[0]), 1.0);
+        assert_eq!(f32::from_bits(p.w0[1]), 1.0);
+        assert_eq!(f32::from_bits(p.w0[16]), 1.5);
     }
 
     #[test]
