@@ -258,6 +258,7 @@ pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX, x: &[f32]) -> O
         GgmlType::Q8_0 => neon::dot_q8_0_q8(src, qx),
         GgmlType::Q5_1 => neon::dot_q5_1_q8(src, qx),
         GgmlType::Iq4Nl => neon::dot_iq4nl_q8(src, qx),
+        GgmlType::Iq4Xs => neon::dot_iq4xs_q8(src, qx),
         GgmlType::Iq3S => neon::dot_iq3s_q8(src, qx),
         GgmlType::Iq2S => neon::dot_iq2s_q8(src, qx),
         GgmlType::Iq2Xxs => neon::dot_iq2xxs_q8(src, qx),
@@ -1527,39 +1528,11 @@ mod neon {
         out: &mut [f32],
         stride: usize,
     ) {
-        unsafe {
-            let n = qxs.len();
-            let nsb = qxs[0].d.len() / 8;
-            debug_assert!(src.len() >= nsb * 136);
-            for ti in 0..n {
-                out[ti * stride] = 0.0;
-            }
-            let values = vld1q_s8(IQ4NL_VALUES.as_ptr());
-            let lo4 = vdupq_n_u8(0x0F);
-            let zero = vdupq_n_s32(0);
-            for sb in 0..nsb {
-                let b = src.as_ptr().add(sb * 136);
-                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
-                let scales_h = u16::from_le_bytes([*b.add(2), *b.add(3)]);
-                let scales_l = std::slice::from_raw_parts(b.add(4), 4);
-                let qs = b.add(8);
-                for ib in 0..8usize {
-                    let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) as i32
-                        | (((scales_h >> (2 * ib)) & 3) as i32) << 4;
-                    let q4 = vld1q_u8(qs.add(ib * 16));
-                    let q0 = vqtbl1q_s8(values, vandq_u8(q4, lo4));
-                    let q1 = vqtbl1q_s8(values, vshrq_n_u8(q4, 4));
-                    let mult = d * (ls - 32) as f32;
-                    for (ti, qx) in qxs.iter().enumerate() {
-                        let off = sb * 256 + ib * 32;
-                        let x0 = vld1q_s8(qx.qs.as_ptr().add(off));
-                        let x1 = vld1q_s8(qx.qs.as_ptr().add(off + 16));
-                        let dot =
-                            vaddvq_s32(vaddq_s32(vdotq_s32(zero, q0, x0), vdotq_s32(zero, q1, x1)));
-                        out[ti * stride] += dot as f32 * (mult * *qx.d.as_ptr().add(sb * 8 + ib));
-                    }
-                }
-            }
+        // The multi-row form was written against the pre-merge single-row
+        // kernel and disagrees with the verified one; delegate per token until
+        // it is rewritten against `dot_iq4xs_q8`.
+        for (ti, qx) in qxs.iter().enumerate() {
+            out[ti * stride] = unsafe { dot_iq4xs_q8_dotprod(src, qx) };
         }
     }
 
