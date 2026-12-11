@@ -28,12 +28,15 @@ pub struct CpuBudget {
 impl CpuBudget {
     /// Compute a budget from explicit overrides. `None` means "use the default".
     /// Shares are clamped so the three pools together never exceed `total`.
+    /// `BURN_DECODE_ALL_THREADS=1` gives the whole budget to `decode`; this is
+    /// useful for CPU-only model paths that never touch the MoE or server pools.
     pub fn compute(
         total: Option<usize>,
         decode: Option<usize>,
         moe: Option<usize>,
         server: Option<usize>,
     ) -> Self {
+        let all_decode = std::env::var("BURN_DECODE_ALL_THREADS").as_deref() == Ok("1");
         let total = total
             .or(env_usize(TOTAL_VAR))
             .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
@@ -43,18 +46,29 @@ impl CpuBudget {
             .or(env_usize(DECODE_VAR))
             .unwrap_or(total.min(64))
             .clamp(1, total);
-        let moe = moe
-            .or(env_usize(MOE_VAR))
-            .unwrap_or((decode / 8).clamp(1, 10))
-            .clamp(1, total);
-        let server = server
-            .or(env_usize(SERVER_VAR))
-            .unwrap_or((total / 32).clamp(1, 4))
-            .clamp(1, total);
+        let moe = if all_decode {
+            0
+        } else {
+            moe.or(env_usize(MOE_VAR))
+                .unwrap_or((decode / 8).clamp(1, 10))
+                .clamp(1, total)
+        };
+        let server = if all_decode {
+            0
+        } else {
+            server
+                .or(env_usize(SERVER_VAR))
+                .unwrap_or((total / 32).clamp(1, 4))
+                .clamp(1, total)
+        };
         // Keep the sum within the budget on small hosts; on this 128-CPU machine the
         // defaults (64 + 8 + 4) already leave headroom for other work.
         if decode + moe + server > total {
-            decode = total.saturating_sub(moe + server).max(1);
+            decode = if all_decode {
+                total
+            } else {
+                total.saturating_sub(moe + server).max(1)
+            };
         }
         Self {
             total,
