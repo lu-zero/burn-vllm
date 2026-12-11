@@ -141,7 +141,6 @@ fn bsum_min_term(q: &Q8K, mins: &[u8; 8]) -> i32 {
 }
 
 /// ggml's `get_scale_min_k4`: unpack the 6-bit scale/min pair `j`.
-#[cfg(test)]
 #[inline]
 fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
@@ -1892,3 +1891,245 @@ unsafe fn dot_q6_k_q8_k_neon_block(w: &[u8], q: &Q8K) -> Result<f32> {
     Ok(d * isum as f32)
 }
 
+// Re-added from the merged branch: items missing from this side.
+/// `nearest_int(a * b)` as the oracle computes it: its build contracts the
+/// inlined `a*b + 12582912` into one fused rounding, so a product that lands
+/// exactly on `.5` only after rounding (exact value just below) rounds inward.
+/// The unfused form flips such codes by one, e.g. `-225.40256 * 0.2284801`.
+#[inline]
+fn nearest_int_prod(a: f32, b: f32) -> i32 {
+    let i = a.mul_add(b, 12582912.0f32).to_bits() as i32;
+    (i & 0x007fffff) - 0x00400000
+}
+
+/// Multi-block form: the f32 accumulator carries across blocks exactly as the
+/// gemv's per-column accumulator does.
+/// Runtime DotProd support for the NEON K-quant dots below.
+#[inline]
+pub(crate) fn dotprod_available() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("dotprod")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+/// NEON form of [`dot_q4_k_q8_k_repack_blocks`]: each 32-element sub-block's
+/// nibble dot runs as SDOTs over the packed bytes (exact integer sums, so lane
+/// and chunk order are free), and the per-sub-block fma sequence is the scalar
+/// reference's verbatim -- bit-equal output by construction.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_q4_k_q8_k_repack_blocks_neon(w_row: &[u8], q8s: &[Q8K]) -> f32 {
+    use core::arch::aarch64::*;
+    let lo_mask = vdupq_n_u8(0xF);
+    let mut acc = 0.0f32;
+    for (b, q) in q8s.iter().enumerate() {
+        let w = &w_row[b * Q4_K_SIZE..(b + 1) * Q4_K_SIZE];
+        let sb_scale = f16_at(w, 0) * q.d;
+        let sb_min = f16_at(w, 2) * q.d;
+        let scales = &w[4..4 + K_SCALE_SIZE];
+        let mut bias = 0i32;
+        for sb in 0..4 {
+            let (sc_lo, m_lo) = get_scale_min_k4(2 * sb, scales);
+            let (sc_hi, m_hi) = get_scale_min_k4(2 * sb + 1, scales);
+            // 32 packed bytes: low nibbles feed dot_lo, high nibbles dot_hi.
+            let bytes = &w[16 + sb * 32..16 + sb * 32 + 32];
+            let b0 = vld1q_u8(bytes.as_ptr());
+            let b1 = vld1q_u8(bytes.as_ptr().add(16));
+            let vlo = vreinterpretq_s8_u8(vandq_u8(b0, lo_mask));
+            let vlo2 = vreinterpretq_s8_u8(vandq_u8(b1, lo_mask));
+            let vhi = vreinterpretq_s8_u8(vshrq_n_u8(b0, 4));
+            let vhi2 = vreinterpretq_s8_u8(vshrq_n_u8(b1, 4));
+            let qlo = vld1q_s8(q.qs[64 * sb..].as_ptr());
+            let qlo2 = vld1q_s8(q.qs[64 * sb + 16..].as_ptr());
+            let qhi = vld1q_s8(q.qs[64 * sb + 32..].as_ptr());
+            let qhi2 = vld1q_s8(q.qs[64 * sb + 48..].as_ptr());
+            let dot_lo = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), vlo, qlo))
+                + vaddvq_s32(vdotq_s32(vdupq_n_s32(0), vlo2, qlo2));
+            let dot_hi = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), vhi, qhi))
+                + vaddvq_s32(vdotq_s32(vdupq_n_s32(0), vhi2, qhi2));
+            acc = sb_scale.mul_add((sc_lo as i32 * dot_lo) as f32, acc);
+            acc = sb_scale.mul_add((sc_hi as i32 * dot_hi) as f32, acc);
+            bias += (q.bsums[4 * sb] as i32 + q.bsums[4 * sb + 1] as i32) * m_lo as i32
+                + (q.bsums[4 * sb + 2] as i32 + q.bsums[4 * sb + 3] as i32) * m_hi as i32;
+        }
+        // vmlsq_f32 is a multiply followed by a subtract, not a fused multiply-add.
+        let corr = (bias as f32) * sb_min;
+        acc -= corr;
+    }
+    acc
+}
+
+/// NEON form of [`dot_q6_k_q8_k_repack_blocks`]: each 16-value group's 6-bit
+/// unpack (nibble | 2-bit high << 4) runs in NEON and its integer dot as one
+/// SDOT; the per-superblock scale/bias sequence is the scalar reference's
+/// verbatim -- bit-equal output by construction.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_q6_k_q8_k_repack_blocks_neon(w_row: &[u8], q8s: &[Q8K]) -> f32 {
+    use core::arch::aarch64::*;
+    let lo_mask = vdupq_n_u8(0xF);
+    let hi_mask = vdupq_n_u8(0x3);
+    let mut acc_f32 = 0.0f32;
+    for (b, q) in q8s.iter().enumerate() {
+        let w = &w_row[b * Q6_K_SIZE..(b + 1) * Q6_K_SIZE];
+        let scales: [i8; 16] = std::array::from_fn(|i| w[192 + i] as i8);
+        let mut bias = 0i32;
+        for i in 0..16 {
+            bias += scales[i] as i32 * q.bsums[i] as i32;
+        }
+        bias <<= 5;
+        let mut int_acc = 0i32;
+        for hf in 0..2 {
+            let ql = &w[hf * 64..hf * 64 + 64];
+            let qh = &w[128 + hf * 32..128 + hf * 32 + 32];
+            for g in 0..8 {
+                let (ql_off, high) = match g {
+                    0 | 1 => (16 * (g % 2), false),
+                    2 | 3 => (32 + 16 * (g % 2), false),
+                    4 | 5 => (16 * (g % 2), true),
+                    _ => (32 + 16 * (g % 2), true),
+                };
+                let qh_off = 16 * (g % 2);
+                let qlv = vld1q_u8(ql.as_ptr().add(ql_off));
+                let lo = if high {
+                    vshrq_n_u8(qlv, 4)
+                } else {
+                    vandq_u8(qlv, lo_mask)
+                };
+                let qhv = vld1q_u8(qh.as_ptr().add(qh_off));
+                let hishifted = match g {
+                    0 | 1 => qhv,
+                    2 | 3 => vshrq_n_u8(qhv, 2),
+                    4 | 5 => vshrq_n_u8(qhv, 4),
+                    _ => vshrq_n_u8(qhv, 6),
+                };
+                let hi = vshlq_n_u8(vandq_u8(hishifted, hi_mask), 4);
+                let val = vreinterpretq_s8_u8(vorrq_u8(lo, hi));
+                let qv = vld1q_s8(q.qs.as_ptr().add(hf * 128 + g * 16));
+                let dot = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), val, qv));
+                int_acc += dot * scales[hf * 8 + g] as i32;
+            }
+        }
+        int_acc -= bias;
+        let sb_scale = f16_at(w, 208) * q.d;
+        acc_f32 += (int_acc as f32) * sb_scale;
+    }
+    acc_f32
+}
+
+pub fn dot_q4_k_q8_k_repack_blocks(w_row: &[u8], q8s: &[Q8K]) -> Result<f32> {
+    if w_row.len() < q8s.len() * Q4_K_SIZE {
+        bail!(
+            "Q4_K row needs {} bytes, got {}",
+            q8s.len() * Q4_K_SIZE,
+            w_row.len()
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    if dotprod_available() {
+        // SAFETY: DotProd support detected at runtime.
+        return Ok(unsafe { dot_q4_k_q8_k_repack_blocks_neon(w_row, q8s) });
+    }
+    Ok(dot_q4_k_q8_k_repack_blocks_scalar(w_row, q8s))
+}
+
+/// Portable scalar reference for [`dot_q4_k_q8_k_repack_blocks`].
+fn dot_q4_k_q8_k_repack_blocks_scalar(w_row: &[u8], q8s: &[Q8K]) -> f32 {
+    let mut acc = 0.0f32;
+    for (b, q) in q8s.iter().enumerate() {
+        let w = &w_row[b * Q4_K_SIZE..(b + 1) * Q4_K_SIZE];
+        let sb_scale = f16_at(w, 0) * q.d;
+        let sb_min = f16_at(w, 2) * q.d;
+        let scales = &w[4..4 + K_SCALE_SIZE];
+        let mut bias = 0i32;
+        for sb in 0..4 {
+            let (sc_lo, m_lo) = get_scale_min_k4(2 * sb, scales);
+            let (sc_hi, m_hi) = get_scale_min_k4(2 * sb + 1, scales);
+            let mut dot_lo = 0i32;
+            let mut dot_hi = 0i32;
+            for j in 0..32 {
+                let byte = w[16 + sb * 32 + j];
+                dot_lo += (byte & 0xF) as i32 * q.qs[64 * sb + j] as i32;
+                dot_hi += (byte >> 4) as i32 * q.qs[64 * sb + 32 + j] as i32;
+            }
+            acc = sb_scale.mul_add((sc_lo as i32 * dot_lo) as f32, acc);
+            acc = sb_scale.mul_add((sc_hi as i32 * dot_hi) as f32, acc);
+            bias += (q.bsums[4 * sb] as i32 + q.bsums[4 * sb + 1] as i32) * m_lo as i32
+                + (q.bsums[4 * sb + 2] as i32 + q.bsums[4 * sb + 3] as i32) * m_hi as i32;
+        }
+        // vmlsq_f32 is a multiply followed by a subtract, not a fused multiply-add.
+        let corr = (bias as f32) * sb_min;
+        acc -= corr;
+    }
+    acc
+}
+
+pub fn dot_q6_k_q8_k_repack_blocks(w_row: &[u8], q8s: &[Q8K]) -> Result<f32> {
+    if w_row.len() < q8s.len() * Q6_K_SIZE {
+        bail!(
+            "Q6_K row needs {} bytes, got {}",
+            q8s.len() * Q6_K_SIZE,
+            w_row.len()
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    if dotprod_available() {
+        // SAFETY: DotProd support detected at runtime.
+        return Ok(unsafe { dot_q6_k_q8_k_repack_blocks_neon(w_row, q8s) });
+    }
+    Ok(dot_q6_k_q8_k_repack_blocks_scalar(w_row, q8s))
+}
+
+/// Portable scalar reference for [`dot_q6_k_q8_k_repack_blocks`].
+fn dot_q6_k_q8_k_repack_blocks_scalar(w_row: &[u8], q8s: &[Q8K]) -> f32 {
+    let mut acc_f32 = 0.0f32;
+    for (b, q) in q8s.iter().enumerate() {
+        let w = &w_row[b * Q6_K_SIZE..(b + 1) * Q6_K_SIZE];
+        let scales: [i8; 16] = std::array::from_fn(|i| w[192 + i] as i8);
+        let mut bias = 0i32;
+        for i in 0..16 {
+            bias += scales[i] as i32 * q.bsums[i] as i32;
+        }
+        bias <<= 5;
+        let mut int_acc = 0i32;
+        for hf in 0..2 {
+            let ql = &w[hf * 64..hf * 64 + 64];
+            let qh = &w[128 + hf * 32..128 + hf * 32 + 32];
+            for g in 0..8 {
+                let (ql_off, high) = match g {
+                    0 | 1 => (16 * (g % 2), false),
+                    2 | 3 => (32 + 16 * (g % 2), false),
+                    4 | 5 => (16 * (g % 2), true),
+                    _ => (32 + 16 * (g % 2), true),
+                };
+                let qh_off = 16 * (g % 2);
+                let hshift = match g {
+                    0 | 1 => 0u32,
+                    2 | 3 => 2,
+                    4 | 5 => 4,
+                    _ => 6,
+                };
+                let mut dot = 0i32;
+                for j in 0..16 {
+                    let lo = if high {
+                        (ql[ql_off + j] >> 4) as i32
+                    } else {
+                        (ql[ql_off + j] & 0xF) as i32
+                    };
+                    let hi = (((qh[qh_off + j] >> hshift) & 3) << 4) as i32;
+                    dot += (lo | hi) * q.qs[hf * 128 + g * 16 + j] as i32;
+                }
+                int_acc += dot * scales[hf * 8 + g] as i32;
+            }
+        }
+        int_acc -= bias;
+        let sb_scale = f16_at(w, 208) * q.d;
+        acc_f32 += (int_acc as f32) * sb_scale;
+    }
+    acc_f32
+}
