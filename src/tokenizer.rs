@@ -1,12 +1,17 @@
 //! Byte-level BPE tokenizer built from GGUF `tokenizer.ggml.*` metadata (gpt2 model,
 //! qwen35 pre-tokenizer) or from a Hugging Face `tokenizer.json` (Tekken / Clipstral).
+//! (HuggingFace `tokenizer.json` inputs also cover Olmicro.)
 
 use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
 use lm_loader::Gguf;
 use std::collections::HashMap;
+use std::path::Path;
 
 const QWEN35_PRE: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// GPT-NeoX / OLMo pre-tokenizer regex, used when a `tokenizer.json` does not carry one.
+const OLMO_PRE: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub struct Tokenizer {
     tokens: Vec<String>,
@@ -261,9 +266,119 @@ impl Tokenizer {
             }
         }
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let byte_to_char = bytes_to_unicode();
+        let char_to_byte = byte_to_char
+            .iter()
+            .enumerate()
+            .map(|(b, &c)| (c, b as u8))
+            .collect();
         let (prefix_ids, suffix_ids) = hf_sequence_specials(&json["post_processor"]);
         let eos = suffix_ids.last().copied().unwrap_or(2);
+        Ok(Self {
+            tokens,
+            vocab,
+            merges,
+            specials,
+            is_special,
+            byte_to_char,
+            char_to_byte,
+            pre: Regex::new(&pre)?,
+            ignore_merges: model["ignore_merges"].as_bool().unwrap_or(false),
+            eos,
+            prefix_ids,
+            suffix_ids,
+        })
+    }
 
+    /// Encode one sequence with the model's special prefix/suffix tokens (`<s>` ... `</s>`).
+
+    /// Build from a HuggingFace `tokenizer.json` (byte-level BPE). `eos` comes from the
+    /// checkpoint's `config.json`, which is the only place these base models declare it.
+    pub fn from_hf_json_with_eos(path: impl AsRef<Path>, eos: u32) -> Result<Self> {
+        let text = std::fs::read_to_string(path.as_ref())
+            .with_context(|| format!("reading {}", path.as_ref().display()))?;
+        Self::from_hf_json_str(&text, eos)
+    }
+
+    pub fn from_hf_json_str(text: &str, eos: u32) -> Result<Self> {
+        let v: serde_json::Value = serde_json::from_str(text).context("parsing tokenizer.json")?;
+        let model = v.get("model").context("tokenizer.json: no model")?;
+        let vocab_json = model
+            .get("vocab")
+            .and_then(|x| x.as_object())
+            .context("tokenizer.json: no model.vocab")?;
+        let added: Vec<(String, u64, bool)> = v
+            .get("added_tokens")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| {
+                        Some((
+                            t.get("content")?.as_str()?.to_owned(),
+                            t.get("id")?.as_u64()?,
+                            t.get("special").and_then(|s| s.as_bool()).unwrap_or(false),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let max_id = vocab_json
+            .values()
+            .filter_map(|x| x.as_u64())
+            .chain(added.iter().map(|(_, id, _)| *id))
+            .max()
+            .context("tokenizer.json: empty vocabulary")?;
+        let n = usize::try_from(max_id + 1).context("tokenizer.json: vocabulary too large")?;
+        let mut tokens = vec![String::new(); n];
+        for (tok, id) in vocab_json {
+            if let Some(id) = id.as_u64() {
+                tokens[id as usize] = tok.clone();
+            }
+        }
+        let mut is_special = vec![false; n];
+        for (content, id, _) in &added {
+            tokens[*id as usize] = content.clone();
+            is_special[*id as usize] = true;
+        }
+        let vocab: HashMap<String, u32> = tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.is_empty())
+            .map(|(i, t)| (t.clone(), i as u32))
+            .collect();
+        let mut merges = HashMap::new();
+        if let Some(list) = model.get("merges").and_then(|x| x.as_array()) {
+            for (rank, m) in list.iter().enumerate() {
+                let (a, b) = match m {
+                    serde_json::Value::String(s) => s.split_once(' ').context("bad merge")?,
+                    serde_json::Value::Array(pair) if pair.len() == 2 => (
+                        pair[0].as_str().context("merge not a string")?,
+                        pair[1].as_str().context("merge not a string")?,
+                    ),
+                    _ => bail!("tokenizer.json: unsupported merge entry {m:?}"),
+                };
+                let joined = format!("{a}{b}");
+                if let (Some(&ia), Some(&ib), Some(&im)) =
+                    (vocab.get(a), vocab.get(b), vocab.get(&joined))
+                {
+                    merges.entry((ia, ib)).or_insert((rank as u32, im));
+                }
+            }
+        }
+        let mut specials: Vec<(String, u32)> = added
+            .iter()
+            .filter(|(content, _, _)| !content.is_empty())
+            .map(|(content, id, _)| (content.clone(), *id as u32))
+            .collect();
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let ignore_merges = model
+            .get("ignore_merges")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let pre_src = v
+            .pointer("/pre_tokenizer/pretokenizers/0/pattern/Regex")
+            .and_then(|x| x.as_str())
+            .unwrap_or(OLMO_PRE);
         let byte_to_char = bytes_to_unicode();
         let char_to_byte = byte_to_char
             .iter()
@@ -278,11 +393,11 @@ impl Tokenizer {
             is_special,
             byte_to_char,
             char_to_byte,
-            pre: Regex::new(&pre)?,
-            ignore_merges: model["ignore_merges"].as_bool().unwrap_or(false),
+            pre: Regex::new(pre_src).context("tokenizer.json: bad pre-tokenizer regex")?,
+            ignore_merges,
             eos,
-            prefix_ids,
-            suffix_ids,
+            prefix_ids: Vec::new(),
+            suffix_ids: Vec::new(),
         })
     }
 
@@ -384,6 +499,39 @@ impl Tokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hf_json_roundtrip() {
+        let byte_to_char = bytes_to_unicode();
+        let mut vocab = serde_json::Map::new();
+        for (b, c) in byte_to_char.iter().enumerate() {
+            vocab.insert(c.to_string(), serde_json::json!(b));
+        }
+        vocab.insert("ab".into(), serde_json::json!(256));
+        vocab.insert("<|eot|>".into(), serde_json::json!(257));
+        let json = serde_json::json!({
+            "model": {
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": [["a", "b"]],
+                "ignore_merges": false,
+            },
+            "added_tokens": [{"id": 257, "content": "<|eot|>", "special": true}],
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": OLMO_PRE}, "behavior": "Removed", "invert": true},
+            ]},
+        })
+        .to_string();
+        let tok = Tokenizer::from_hf_json_str(&json, 257).unwrap();
+        assert_eq!(tok.encode("ab").unwrap(), vec![256]);
+        assert_eq!(tok.encode("a b").unwrap(), vec![97, 32, 98]);
+        assert_eq!(*tok.encode("x<|eot|>").unwrap().last().unwrap(), 257);
+        for text in ["Hello, world!", "naïve café 東京", "1234567 x=y+z;\r\n"] {
+            let ids = tok.encode(text).unwrap();
+            let bytes: Vec<u8> = ids.iter().flat_map(|&i| tok.token_bytes(i)).collect();
+            assert_eq!(String::from_utf8(bytes).unwrap(), text);
+        }
+    }
 
     #[test]
     fn roundtrip() {
