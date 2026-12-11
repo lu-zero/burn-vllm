@@ -368,6 +368,8 @@ pub(crate) fn neon_gemv_q8_0_4(_rep: &[u8], _nblocks: usize, _a: &Q8_0A) -> Opti
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX, x: &[f32]) -> Option<f32> {
     match ty {
+        GgmlType::Q6K => neon::dot_q6k_q8(src, qx),
+        GgmlType::Q4K => neon::dot_q4k_q8(src, qx),
         GgmlType::Q3K => neon::dot_q3k_q8(src, qx),
         GgmlType::Q8_0 => neon::dot_q8_0_q8(src, qx),
         GgmlType::Q5K => neon::dot_q5k_q8(src, qx),
