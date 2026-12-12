@@ -258,6 +258,7 @@ pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX, x: &[f32]) -> O
         GgmlType::Q8_0 => neon::dot_q8_0_q8(src, qx),
         GgmlType::Q5_1 => neon::dot_q5_1_q8(src, qx),
         GgmlType::Iq4Nl => neon::dot_iq4nl_q8(src, qx),
+        GgmlType::Iq4Xs => neon::dot_iq4xs_q8(src, qx),
         GgmlType::Iq3S => neon::dot_iq3s_q8(src, qx),
         GgmlType::Iq2S => neon::dot_iq2s_q8(src, qx),
         GgmlType::Iq2Xxs => neon::dot_iq2xxs_q8(src, qx),
@@ -1516,6 +1517,25 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 /// The accumulation order mirrors `dot_scalar` so results are bit-identical.
 #[cfg(target_arch = "aarch64")]
 mod neon {
+
+    /// Multi-token IQ4_XS: unpack each weight chunk once and dot it against
+    /// every token's Q8 activation. Each token accumulates in the same
+    /// `(sb, ib)` order as [`dot_iq4xs_q8_dotprod`], so results are identical.
+    #[target_feature(enable = "dotprod")]
+    pub(super) unsafe fn dot_iq4xs_q8_multi(
+        src: &[u8],
+        qxs: &[QuantX],
+        out: &mut [f32],
+        stride: usize,
+    ) {
+        // The multi-row form was written against the pre-merge single-row
+        // kernel and disagrees with the verified one; delegate per token until
+        // it is rewritten against `dot_iq4xs_q8`.
+        for (ti, qx) in qxs.iter().enumerate() {
+            out[ti * stride] = unsafe { dot_iq4xs_q8_dotprod(src, qx) };
+        }
+    }
+
 
 
     #[inline]
@@ -3977,3 +3997,24 @@ fn nearest_int_fused(scale: f32, v: f32) -> i32 {
     ((val.to_bits() & 0x007f_ffff) as i32) - 0x0040_0000
 }
 
+// Re-added from the merged branch: items missing from this side.
+pub fn dot_q8_multi(
+    ty: GgmlType,
+    src: &[u8],
+    qxs: &[QuantX],
+    xs: &[f32],
+    out: &mut [f32],
+    stride: usize,
+) {
+    let n = qxs.len();
+    #[cfg(target_arch = "aarch64")]
+    if ty == GgmlType::Iq4Xs && neon::dotprod_available() {
+        // SAFETY: the runtime check above confirmed DotProd support.
+        unsafe { neon::dot_iq4xs_q8_multi(src, qxs, out, stride) };
+        return;
+    }
+    let cols = xs.len() / n.max(1);
+    for ti in 0..n {
+        out[ti * stride] = dot_q8(ty, src, &qxs[ti], &xs[ti * cols..(ti + 1) * cols]);
+    }
+}

@@ -62,6 +62,7 @@ impl GgmlType {
         Self::Bf16,
         Self::Mxfp4,
         Self::Nvfp4,
+        Self::Iq4Xs,
     ];
 
     /// Decode a raw `ggml_type` u32 discriminant.
@@ -624,6 +625,8 @@ fn iq2xs_block(b: &[u8], y: &mut [f32]) {
     }
 }
 
+/// IQ4_XS: f16 `d`, u16 high scale bits, 4 low-scale bytes, then 128 nibble bytes
+/// (256 values over eight 32-value sub-blocks, each with a 6-bit biased scale).
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,6 +891,22 @@ mod tests {
             iq2xs_out[0],
             0.125 * (IQ2XS_GRID[0].to_le_bytes()[0]) as f32
         );
+    }
+
+    #[test]
+    fn iq4_xs_dequant_scales() {
+        assert_eq!(GgmlType::from_u32(23).unwrap(), GgmlType::Iq4Xs);
+        assert_eq!(GgmlType::Iq4Xs.block(), (256, 136));
+
+        let mut block = [0u8; 136];
+        block[0..2].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        block[4] = 2; // sub-block 0 low scale = 2 -> dl = (2 - 32) = -30
+        block[8] = 0x10; // element 0 low nibble 0 -> -127, element 16 high nibble 1 -> -104
+        let out = dequant_to_vec(GgmlType::Iq4Xs, &block, 256).unwrap();
+        assert_eq!(out[0], -30.0 * -127.0);
+        assert_eq!(out[16], -30.0 * -104.0);
+        // sub-block 1 has a zero scale -> dl = -32, and a zero nibble -> -127
+        assert_eq!(out[32], -32.0 * -127.0);
     }
 
     #[test]
