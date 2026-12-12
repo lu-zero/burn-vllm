@@ -115,9 +115,9 @@ impl SafeTensors {
             .into());
         }
         let header_len = u64::from_le_bytes(mmap[..8].try_into().unwrap()) as usize;
-        let data_start = 8usize.checked_add(header_len).ok_or_else(|| {
-            Exl3Error(format!("{}: header length overflow", path.display()))
-        })?;
+        let data_start = 8usize
+            .checked_add(header_len)
+            .ok_or_else(|| Exl3Error(format!("{}: header length overflow", path.display())))?;
         if data_start > mmap.len() {
             return Err(Exl3Error(format!(
                 "{}: header ends at {data_start}, file is {} bytes",
@@ -128,9 +128,9 @@ impl SafeTensors {
         }
         let header: serde_json::Value = serde_json::from_slice(&mmap[8..data_start])
             .map_err(|err| Exl3Error(format!("{}: header JSON: {err}", path.display())))?;
-        let object = header.as_object().ok_or_else(|| {
-            Exl3Error(format!("{}: header is not a JSON object", path.display()))
-        })?;
+        let object = header
+            .as_object()
+            .ok_or_else(|| Exl3Error(format!("{}: header is not a JSON object", path.display())))?;
 
         let mut tensors = Vec::new();
         let mut index = HashMap::new();
@@ -164,18 +164,16 @@ impl SafeTensors {
                 .as_array()
                 .ok_or_else(|| Exl3Error(format!("{name}: missing data_offsets")))?;
             if offsets.len() != 2 {
-                return Err(Exl3Error(format!(
-                    "{name}: data_offsets must have two entries"
-                ))
-                .into());
+                return Err(
+                    Exl3Error(format!("{name}: data_offsets must have two entries")).into(),
+                );
             }
             let start = offsets[0].as_u64().unwrap_or(0) as usize;
             let end = offsets[1].as_u64().unwrap_or(0) as usize;
             if end < start || data_start + end > mmap.len() {
-                return Err(Exl3Error(format!(
-                    "{name}: data [{start}, {end}) outside the file"
-                ))
-                .into());
+                return Err(
+                    Exl3Error(format!("{name}: data [{start}, {end}) outside the file")).into(),
+                );
             }
             index.insert(name.clone(), tensors.len());
             tensors.push(TensorInfo {
@@ -266,9 +264,9 @@ impl ShardedSafeTensors {
         let index_path = directory.join("model.safetensors.index.json");
         let index: serde_json::Value = serde_json::from_slice(&fs::read(&index_path)?)
             .map_err(|err| Exl3Error(format!("{}: {err}", index_path.display())))?;
-        let weight_map = index["weight_map"].as_object().ok_or_else(|| {
-            Exl3Error(format!("{}: missing weight_map", index_path.display()))
-        })?;
+        let weight_map = index["weight_map"]
+            .as_object()
+            .ok_or_else(|| Exl3Error(format!("{}: missing weight_map", index_path.display())))?;
 
         let mut files = Vec::<String>::new();
         for file in weight_map.values() {
@@ -293,10 +291,11 @@ impl ShardedSafeTensors {
         for (name, file) in weight_map {
             let file = file.as_str().unwrap();
             let shard = file_index[file];
-            let tensor =
-                shards[shard].index.get(name).copied().ok_or_else(|| {
-                    Exl3Error(format!("{name}: missing from shard {file}"))
-                })?;
+            let tensor = shards[shard]
+                .index
+                .get(name)
+                .copied()
+                .ok_or_else(|| Exl3Error(format!("{name}: missing from shard {file}")))?;
             tensors.insert(name.clone(), (shard, tensor));
         }
         Ok(Self {
@@ -321,7 +320,6 @@ impl ShardedSafeTensors {
         self.shards[shard].tensor_at(index)
     }
 }
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StDtype {
@@ -624,4 +622,3 @@ impl Safetensors {
         self.read_f32(self.tensor(name)?)
     }
 }
-

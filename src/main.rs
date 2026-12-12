@@ -1,3 +1,4 @@
+mod bienenelfe;
 mod cpu_moe;
 mod embed;
 mod fused;
@@ -417,6 +418,48 @@ fn main() -> Result<()> {
         let secs = started.elapsed().as_secs_f64();
         eprintln!(
             "qwen4exp: {generated} tokens in {secs:.2}s ({:.2} tok/s)",
+            generated as f64 / secs.max(1e-6)
+        );
+        return Ok(());
+    }
+
+    if gguf.architecture()? == "bienenelfe1" {
+        let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
+        let text = if args.raw {
+            args.prompts[0].clone()
+        } else {
+            generate::chat_prompt([("user", args.prompts[0].as_str())], !args.no_think)
+        };
+        let prompt = match std::env::var("BIENENELFE_PROMPT_IDS") {
+            Ok(v) => v
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+                .collect(),
+            Err(_) => tok.encode(&text)?,
+        };
+        let model = bienenelfe::Model::new(&gguf)?;
+        let mut st = bienenelfe::State::new(model.config());
+        eprintln!(
+            "bienenelfe1: {} layers, {} experts, prompt {} tokens",
+            model.config().n_layers,
+            model.config().n_experts,
+            prompt.len()
+        );
+        let started = Instant::now();
+        let mut sampler = sampler::Sampler::new(args.sampling());
+        let mut logits = model.forward(&mut st, &prompt)?;
+        let mut generated = 0usize;
+        for _ in 0..args.n {
+            let next = sampler.sample(&logits);
+            print!("{}", String::from_utf8_lossy(&tok.token_bytes(next)));
+            std::io::stdout().flush().ok();
+            generated += 1;
+            logits = model.forward(&mut st, &[next])?;
+        }
+        println!();
+        let secs = started.elapsed().as_secs_f64();
+        eprintln!(
+            "bienenelfe1: {generated} tokens in {secs:.2}s ({:.2} tok/s)",
             generated as f64 / secs.max(1e-6)
         );
         return Ok(());

@@ -664,11 +664,17 @@ pub fn validate_qwen4_with_ple(g: &Gguf, ple: Option<&Gguf>) -> Result<Qwen4Conf
         // The table may live in its own shard, so read it from there when the
         // main file does not carry it (the last arm keeps the original error).
         let dims = if g.tensors.contains_key("per_layer_token_embd.weight") {
-            session.take_with_rank("per_layer_token_embd.weight", 2)?.dims.clone()
+            session
+                .take_with_rank("per_layer_token_embd.weight", 2)?
+                .dims
+                .clone()
         } else if let Some(pl) = ple {
             pl.tensor("per_layer_token_embd.weight")?.dims.to_vec()
         } else {
-            session.take_with_rank("per_layer_token_embd.weight", 2)?.dims.clone()
+            session
+                .take_with_rank("per_layer_token_embd.weight", 2)?
+                .dims
+                .clone()
         };
         if dims[0] != cfg.ple_head_dim as u64 || dims[1] < cfg.ple_rows_min() {
             return Err(ValidationError::ShapeMismatch {

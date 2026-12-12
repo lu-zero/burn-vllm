@@ -1536,8 +1536,6 @@ mod neon {
         }
     }
 
-
-
     #[inline]
     fn f16_at(b: &[u8], off: usize) -> f32 {
         f16::from_le_bytes([b[off], b[off + 1]]).to_f32()
@@ -1766,8 +1764,6 @@ mod neon {
             acc
         }
     }
-
-
 
     /// Widening load of four F16 values as F32 (`vcvt_f32_f16(vld1_f16(..))`;
     /// the F16 load intrinsic is still unstable, the conversion is exact either way).
@@ -2339,10 +2335,6 @@ mod neon {
         }
     }
 
-
-
-
-
     /// IQ4_XS superblocks against our per-32 Q8 activations. The 4-bit codes index the
     /// non-linear `kvalues_iq4nl` table before the signed dot.
     pub fn dot_iq4xs_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
@@ -2354,8 +2346,9 @@ mod neon {
     }
 
     /// `kvalues_iq4nl` from ggml (also `KVALUES_IQ4NL` in the model-loader crate).
-    const IQ4NL_VALUES: [i8; 16] =
-        [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+    const IQ4NL_VALUES: [i8; 16] = [
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    ];
 
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq4xs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
@@ -2382,10 +2375,8 @@ mod neon {
                     let q1 = vqtbl1q_s8(values, vshrq_n_u8(q4, 4));
                     let x0 = vld1q_s8(qp);
                     let x1 = vld1q_s8(qp.add(16));
-                    let dot = vaddvq_s32(vaddq_s32(
-                        vdotq_s32(zero, q0, x0),
-                        vdotq_s32(zero, q1, x1),
-                    ));
+                    let dot =
+                        vaddvq_s32(vaddq_s32(vdotq_s32(zero, q0, x0), vdotq_s32(zero, q1, x1)));
                     sum += dot as f32 * (d * (ls - 32) as f32 * *dp.add(sb * 8 + ib));
                     qp = qp.add(32);
                 }
@@ -3861,7 +3852,6 @@ pub(crate) struct Q8K {
     pub(crate) bsums: Vec<i16>,
 }
 
-
 pub(crate) fn quantize_q8_k(x: &[f32]) -> Q8K {
     let nb = x.len() / 256;
     let mut out = Q8K {
@@ -3900,14 +3890,12 @@ pub(crate) fn quantize_q8_k(x: &[f32]) -> Q8K {
     out
 }
 
-
 /// Per-32 Q8_0 activation (ggml `quantize_row_q8_0_ref`), with `d` kept as the f16
 /// value the block actually stores.
 pub(crate) struct Q8_0A {
     pub(crate) d: Vec<f32>,
     pub(crate) qs: Vec<i8>,
 }
-
 
 pub(crate) fn quantize_q8_0(x: &[f32]) -> Q8_0A {
     let nb = x.len() / 32;
@@ -3935,7 +3923,6 @@ pub(crate) fn neon_dot_f32(x: &[f32], y: &[f32]) -> Option<f32> {
     Some(unsafe { neon::dot_f32(x, y) })
 }
 
-
 /// NEON `y += x * v`: `None` on non-aarch64 hosts.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn neon_mad_f32(y: &mut [f32], x: &[f32], v: f32) -> Option<()> {
@@ -3943,31 +3930,26 @@ pub(crate) fn neon_mad_f32(y: &mut [f32], x: &[f32], v: f32) -> Option<()> {
     Some(())
 }
 
-
 /// Repacked 8x8/4x8 GEMV kernels: `None` without DotProd (or off aarch64).
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn neon_gemv_q4k_8(rep: &[u8], nblocks: usize, q8: &Q8K) -> Option<Vec<f32>> {
     neon::dotprod_available().then(|| unsafe { neon::gemv_q4k_8(rep, nblocks, q8) })
 }
 
-
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn neon_gemv_q5k_8(rep: &[u8], nblocks: usize, q8: &Q8K) -> Option<Vec<f32>> {
     neon::dotprod_available().then(|| unsafe { neon::gemv_q5k_8(rep, nblocks, q8) })
 }
-
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn neon_gemv_q6k_8(rep: &[u8], nblocks: usize, q8: &Q8K) -> Option<Vec<f32>> {
     neon::dotprod_available().then(|| unsafe { neon::gemv_q6k_8(rep, nblocks, q8) })
 }
 
-
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn neon_gemv_q8_0_4(rep: &[u8], nblocks: usize, a: &Q8_0A) -> Option<Vec<f32>> {
     neon::dotprod_available().then(|| unsafe { neon::gemv_q8_0_4(rep, nblocks, a) })
 }
-
 
 /// NEON integer sums for the 4-row GEMM's per-row f32 tail: `None` without DotProd.
 #[cfg(target_arch = "aarch64")]
@@ -3984,7 +3966,6 @@ pub(crate) fn neon_gemm_row(ty: GgmlType, w: &[u8], q8: &Q8K) -> Option<f32> {
         }
     })
 }
-
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn neon_gemm_row_q8_0(w: &[u8], a: &Q8_0A) -> Option<f32> {

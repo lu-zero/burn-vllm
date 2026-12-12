@@ -1,5 +1,6 @@
 //! Backend-neutral model configuration parsing and strict GGUF tensor inventory validation.
 
+pub mod bienenelfe;
 pub mod contrastive;
 pub mod inkling2;
 pub mod llama;
@@ -7,6 +8,7 @@ pub mod olmicro;
 pub mod qwen35;
 pub mod qwen4;
 
+pub use bienenelfe::{BienenelfeConfig, ExpertGating, validate_bienenelfe};
 pub use contrastive::{ContrastiveConfig, validate_contrastive};
 pub use inkling2::{Inkling2Config, validate_inkling2};
 pub use llama::{LlamaConfig, validate_llama};
