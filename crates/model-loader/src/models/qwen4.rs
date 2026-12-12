@@ -624,6 +624,13 @@ fn take_merged(
 /// Every tensor of the file must be consumed exactly once: missing, unexpected,
 /// mis-shaped or mis-typed tensors all fail.
 pub fn validate_qwen4(g: &Gguf) -> Result<Qwen4Config> {
+    validate_qwen4_with_ple(g, None)
+}
+
+/// [`validate_qwen4`] with the PLE n-gram table allowed in its own GGUF: the
+/// GSQ-RCO releases ship it as shard 2 of the split (`--ple` in llama.cpp), so
+/// the main file does not carry `per_layer_token_embd.weight`.
+pub fn validate_qwen4_with_ple(g: &Gguf, ple: Option<&Gguf>) -> Result<Qwen4Config> {
     g.require_model_file()?;
     g.require_architecture(&["qwen4exp"])?;
     let cfg = Qwen4Config::from_gguf(g)?;
@@ -653,13 +660,21 @@ pub fn validate_qwen4(g: &Gguf) -> Result<Qwen4Config> {
     take_w(&mut session, "output_hc_down.weight", &[hc_dim, hc_lr])?;
     take_w(&mut session, "output_hc_up.weight", &[hc_lr, hc_dim])?;
     if cfg.ple_heads > 0 {
-        // flat [ple_head_dim, n_rows] gather target; the converter pads the rows
-        let t = session.take_with_rank("per_layer_token_embd.weight", 2)?;
-        if t.dims[0] != cfg.ple_head_dim as u64 || t.dims[1] < cfg.ple_rows_min() {
+        // flat [ple_head_dim, n_rows] gather target; the converter pads the rows.
+        // The table may live in its own shard, so read it from there when the
+        // main file does not carry it (the last arm keeps the original error).
+        let dims = if g.tensors.contains_key("per_layer_token_embd.weight") {
+            session.take_with_rank("per_layer_token_embd.weight", 2)?.dims.clone()
+        } else if let Some(pl) = ple {
+            pl.tensor("per_layer_token_embd.weight")?.dims.to_vec()
+        } else {
+            session.take_with_rank("per_layer_token_embd.weight", 2)?.dims.clone()
+        };
+        if dims[0] != cfg.ple_head_dim as u64 || dims[1] < cfg.ple_rows_min() {
             return Err(ValidationError::ShapeMismatch {
-                name: t.name.clone(),
+                name: "per_layer_token_embd.weight".into(),
                 expected: vec![cfg.ple_head_dim as u64, cfg.ple_rows_min()],
-                actual: t.dims.clone(),
+                actual: dims,
             }
             .into());
         }
