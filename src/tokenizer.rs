@@ -130,9 +130,9 @@ impl Tokenizer {
             bail!("unsupported tokenizer model {model}");
         }
         let pre = g.meta_str("tokenizer.ggml.pre").unwrap_or("default");
-        // inkling2 has its own GPT-2-style regex; its BPE merges must be skipped when a
-        // piece is already a vocab token.
-        let ignore_merges = pre == "inkling2";
+        // inkling2 and qwen4 use a GPT-2-style BPE whose merges are skipped when a
+        // pre-tokenized piece is already a vocab token; both share the qwen35 regex.
+        let ignore_merges = pre == "inkling2" || pre == "qwen4";
         if pre != "qwen35" && pre != "qwen2" && !ignore_merges {
             eprintln!("warning: pre-tokenizer {pre:?} not recognized, using qwen35 regex");
         }

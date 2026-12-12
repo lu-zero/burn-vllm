@@ -229,7 +229,8 @@ impl VecBackend for Neon {
     }
 
     fn dot_q8(&self, ty: GgmlType, src: &[u8], qx: &QuantX, x: &[f32]) -> f32 {
-        crate::cpu_moe::neon_dot_q8(ty, src, qx).unwrap_or_else(|| Self::fallback(ty, src, qx, x))
+        crate::cpu_moe::neon_dot_q8(ty, src, qx, x)
+            .unwrap_or_else(|| Self::fallback(ty, src, qx, x))
     }
 
     fn quantize_into(&self, x: &[f32], qs: &mut [i8], d: &mut [f32], bsum: &mut [f32]) {
