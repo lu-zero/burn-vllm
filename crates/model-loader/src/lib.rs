@@ -23,7 +23,7 @@ pub use gguf::{Gguf, SplitNotice, TensorInfo, TensorSession, Value};
 pub use models::{
     ContrastiveConfig, Inkling2Config, LlamaConfig, OlmicroConfig, OlmicroLayer, Qwen4Config,
     Qwen35Config, olmicro_tensor_inventory, validate_contrastive, validate_inkling2,
-    validate_llama, validate_olmicro, validate_qwen4, validate_qwen35,
+    validate_llama, validate_olmicro, validate_qwen4, validate_qwen4_with_ple, validate_qwen35,
 };
 pub use safetensors::{
     Dtype as SafetensorsDtype, SafeTensors, Safetensors, ShardedSafeTensors, StDtype, StTensor,

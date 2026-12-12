@@ -23,6 +23,17 @@ pub use lm_loader::Qwen4Config as Config;
 
 /// Validate the global and per-layer tensor inventory of a Qwen4 checkpoint.
 pub fn validate(g: &Gguf) -> Result<()> {
+    validate_with_ple(g, None)
+}
+
+/// [`validate`] with the PLE n-gram table allowed in its own GGUF shard.
+pub fn validate_with_ple(g: &Gguf, ple: Option<&Gguf>) -> Result<()> {
+    lm_loader::validate_qwen4_with_ple(g, ple)?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn validate_main_only(g: &Gguf) -> Result<()> {
     lm_loader::validate_qwen4(g)?;
     Ok(())
 }
@@ -887,14 +898,22 @@ impl State {
 
 pub struct Model<'a> {
     g: &'a Gguf,
+    // The PLE n-gram table may sit in its own GGUF shard (llama.cpp --ple).
+    ple: Option<&'a Gguf>,
     cfg: Config,
 }
 
 impl<'a> Model<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
-        validate(g)?;
+        Self::new_with_ple(g, None)
+    }
+
+    /// [`Self::new`] with the PLE n-gram table read from its own GGUF shard.
+    pub fn new_with_ple(g: &'a Gguf, ple: Option<&'a Gguf>) -> Result<Self> {
+        validate_with_ple(g, ple)?;
         Ok(Self {
             g,
+            ple,
             cfg: Config::from_gguf(g)?,
         })
     }
@@ -1029,7 +1048,13 @@ impl<'a> Model<'a> {
     /// Gather PLE table rows into `[hidden, n]` (`head_dim * heads` per token).
     fn gather_ple(&self, rows: &[i32], n: usize) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
-        let (t, raw) = self.tensor("per_layer_token_embd.weight")?;
+        let src = if self.g.tensors.contains_key("per_layer_token_embd.weight") {
+            self.g
+        } else {
+            self.ple.unwrap_or(self.g)
+        };
+        let t = src.tensor("per_layer_token_embd.weight")?;
+        let raw = src.bytes(t);
         let hd = cfg.ple_head_dim;
         let width = hd * cfg.ple_heads;
         ensure!(t.dims[0] as usize == hd, "PLE table head width mismatch");
