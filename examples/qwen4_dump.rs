@@ -46,6 +46,7 @@ struct Opts {
     split: Option<usize>,
     n_gen: usize,
     prompt_ids: Vec<u32>,
+    ple: Option<PathBuf>,
 }
 
 impl Opts {
@@ -58,6 +59,7 @@ impl Opts {
             split: None,
             n_gen: 0,
             prompt_ids: PROMPT_IDS.to_vec(),
+            ple: None,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -69,6 +71,7 @@ impl Opts {
                 "--top" => o.top = val().parse().unwrap(),
                 "--split" => o.split = Some(val().parse().unwrap()),
                 "--gen" => o.n_gen = val().parse().unwrap(),
+                "--ple" => o.ple = Some(PathBuf::from(val())),
                 "--prompt-ids" => {
                     o.prompt_ids = val()
                         .split(',')
@@ -84,8 +87,12 @@ impl Opts {
 
 fn main() {
     let opts = Opts::parse();
-    let g = Gguf::open(&opts.model).expect("open GGUF");
-    let model = Model::new(&g).expect("load Qwen4 model");
+    let g = Gguf::open_allow_split(&opts.model).expect("open GGUF");
+    let ple_g = opts
+        .ple
+        .as_ref()
+        .map(|p| Gguf::open_allow_split(p).expect("open PLE GGUF"));
+    let model = Model::new_with_ple(&g, ple_g.as_ref()).expect("load Qwen4 model");
     let mut st = State::new(model.config());
     let mut trace = qwen4::Trace::default();
     let t0 = std::time::Instant::now();
