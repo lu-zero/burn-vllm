@@ -29,7 +29,7 @@ winnow-args = "0.6.8"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 axum = "0.8.9"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "sync"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 
 [profile.dev]
