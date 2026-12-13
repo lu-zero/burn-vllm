@@ -78,6 +78,104 @@ pub fn auto_vram_reserve(total_vram_bytes: u64) -> u64 {
     }
 }
 
+/// Result of planning which dense layers and whether `lm_head` stay resident in VRAM vs
+/// stream from disk on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DenseResidencyPlan {
+    /// Layers `0..resident_layers` stay permanently in VRAM; `resident_layers..n_layers` stream.
+    pub resident_layers: usize,
+    /// `true` when `lm_head` fits permanently in VRAM; `false` streams `lm_head` in row chunks.
+    pub lm_head_resident: bool,
+    /// Total GPU bytes consumed by resident dense weights + resident `lm_head` (plus one
+    /// streaming layer scratch allowance if any layer streams).
+    pub resident_bytes: usize,
+}
+
+/// Plan dense-layer and `lm_head` residency within `vram_for_dense` bytes.
+///
+/// - When `explicit_gpu_layers` is `Some(k)`, at most `k` layers stay resident (clamped to
+///   `layer_bytes.len()`).
+/// - When any layer streams, reserves 1 layer's max GPU footprint as transient streaming scratch
+///   so streamed uploads never OOM.
+/// - `lm_head` stays resident only if it fits alongside all resident layers (or when
+///   `stream_lm_head` is not forced); otherwise it streams in <=64 MiB row chunks.
+pub fn plan_dense_residency(
+    vram_for_dense: usize,
+    layer_bytes: &[usize],
+    lm_head_bytes: usize,
+    explicit_gpu_layers: Option<usize>,
+    force_stream_lm_head: bool,
+) -> DenseResidencyPlan {
+    let n_layers = layer_bytes.len();
+    let cap_layers = explicit_gpu_layers.map_or(n_layers, |k| k.min(n_layers));
+    let all_layers_sum: usize = layer_bytes.iter().sum();
+
+    // Fast path: everything fits and no explicit cap/stream override was requested.
+    if cap_layers == n_layers
+        && !force_stream_lm_head
+        && all_layers_sum.saturating_add(lm_head_bytes) <= vram_for_dense
+    {
+        return DenseResidencyPlan {
+            resident_layers: n_layers,
+            lm_head_resident: true,
+            resident_bytes: all_layers_sum + lm_head_bytes,
+        };
+    }
+
+    // Streaming path: reserve room for at least one transient streamed layer (if any layer streams)
+    // and one <=64 MiB lm_head chunk if lm_head streams.
+    let max_layer = layer_bytes.iter().copied().max().unwrap_or(0);
+    let lm_chunk_reserve: usize = (64 * MIB) as usize;
+
+    // First try keeping lm_head resident if not forced to stream and it leaves room for streaming.
+    let try_plan = |keep_lm: bool| -> DenseResidencyPlan {
+        let lm_cost = if keep_lm {
+            lm_head_bytes
+        } else {
+            lm_chunk_reserve.min(lm_head_bytes)
+        };
+        let mut budget = vram_for_dense.saturating_sub(lm_cost);
+        // Reserve one transient layer slot unless all layers will fit resident.
+        let need_stream_scratch =
+            cap_layers < n_layers || all_layers_sum > budget;
+        if need_stream_scratch {
+            budget = budget.saturating_sub(max_layer);
+        }
+        let mut used = 0usize;
+        let mut count = 0usize;
+        for &lb in layer_bytes.iter().take(cap_layers) {
+            if used.saturating_add(lb) <= budget {
+                used += lb;
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        let transient = if count < n_layers { max_layer } else { 0 };
+        DenseResidencyPlan {
+            resident_layers: count,
+            lm_head_resident: keep_lm,
+            resident_bytes: used + lm_cost + transient,
+        }
+    };
+
+    if force_stream_lm_head {
+        return try_plan(false);
+    }
+    let with_lm = try_plan(true);
+    let without_lm = try_plan(false);
+    // Keep lm_head resident only if it fits cleanly AND doesn't force streaming when all layers
+    // would otherwise stay resident (or if it fits with >=1 resident layer or 0 layers fit either way).
+    if lm_head_bytes <= vram_for_dense.saturating_sub(max_layer)
+        && (with_lm.resident_layers == without_lm.resident_layers
+            || with_lm.resident_layers * 4 >= n_layers * 3)
+    {
+        with_lm
+    } else {
+        without_lm
+    }
+}
+
 /// Choose per-layer VRAM expert slots. Unlike legacy `clamp(topk, n_experts)`, this permits
 /// `0` slots when VRAM can only fit the dense trunk and KV cache.
 pub fn choose_expert_slots(
@@ -733,5 +831,27 @@ Buffers:          512000 kB
         // MXFP4 stays compact on GPU (4 words w0 + 1/4 word w1 per 32 elems).
         let mxfp4 = gpu_tensor_bytes(GgmlType::Mxfp4, 1024);
         assert!(mxfp4 < 1024);
+    }
+
+    #[test]
+    fn dense_residency_planner_streams_overflow_layers_and_lm_head() {
+        // 32 layers x 1 GiB + 2 GiB lm_head = 34 GiB model on 6 GiB VRAM budget:
+        let layers = vec![GIB as usize; 32];
+        let plan = plan_dense_residency(6 * GIB as usize, &layers, 2 * GIB as usize, None, false);
+        assert!(!plan.lm_head_resident);
+        // 6 GiB - 64 MiB lm chunk - 1 GiB transient layer = ~4.9 GiB -> 4 resident layers.
+        assert_eq!(plan.resident_layers, 4);
+        assert!(plan.resident_bytes <= 6 * GIB as usize);
+
+        // Model fits entirely in VRAM -> all resident, lm_head resident.
+        let small = vec![100 * MIB as usize; 10];
+        let full = plan_dense_residency(4 * GIB as usize, &small, 500 * MIB as usize, None, false);
+        assert_eq!(full.resident_layers, 10);
+        assert!(full.lm_head_resident);
+
+        // Explicit --gpu-layers 0 streams every layer.
+        let zero = plan_dense_residency(4 * GIB as usize, &small, 500 * MIB as usize, Some(0), true);
+        assert_eq!(zero.resident_layers, 0);
+        assert!(!zero.lm_head_resident);
     }
 }

@@ -60,7 +60,7 @@ use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, RadixTree};
 use crate::tier::{
     self, AdaptPolicy, ExpertBytes, RamExpertCache, TierSource, auto_vram_reserve,
     choose_expert_slots, gpu_expert_slice_bytes, gpu_tensor_bytes, host_available_ram,
-    plan_ram_expert_budget, should_drop_page_cache,
+    plan_dense_residency, plan_ram_expert_budget, should_drop_page_cache,
 };
 use anyhow::{Context, Result, bail, ensure};
 use lm_loader::{Gguf, TensorInfo, TensorSession, ValidationError};
@@ -103,9 +103,107 @@ enum GdnProj {
     },
 }
 
+/// Host-side repacked 2-D quantized weight ready for transient GPU upload.
+struct PackedWeight {
+    fmt: u32,
+    n: usize,
+    k: usize,
+    w0: Vec<u32>,
+    w1: Vec<u32>,
+}
+
+impl PackedWeight {
+    fn from_gguf(g: &Gguf, info: &TensorInfo, drop_pc: bool) -> Result<Self> {
+        let raw = g.read_tensor_all(info)?;
+        let p = quant::repack(info.ty, &raw);
+        if drop_pc {
+            g.advise_dontneed(info, 0, info.nbytes);
+        }
+        Ok(Self {
+            fmt: p.fmt,
+            k: info.dims[0] as usize,
+            n: info.dims[1] as usize,
+            w0: p.w0,
+            w1: p.w1,
+        })
+    }
+
+    fn try_concat_from_gguf(
+        g: &Gguf,
+        infos: &[&TensorInfo],
+        drop_pc: bool,
+    ) -> Result<Option<Self>> {
+        let ty = infos[0].ty;
+        let k = infos[0].dims[0] as usize;
+        let f = quant::gpu_fmt(ty);
+        if infos.iter().any(|t| t.ty != ty || t.dims[0] as usize != k) {
+            return Ok(None);
+        }
+        let align = match f {
+            fmt::Q8_0 => 2,
+            fmt::MXFP4 => 4,
+            _ => 1,
+        };
+        if infos
+            .iter()
+            .any(|t| ((t.dims[1] as usize * k) / 32) % align != 0)
+        {
+            return Ok(None);
+        }
+        let mut w0 = Vec::new();
+        let mut w1 = Vec::new();
+        let mut total_n = 0usize;
+        let has_per_block_w1 = matches!(f, fmt::Q8_0 | fmt::MXFP4);
+        for &t in infos {
+            let raw = g.read_tensor_all(t)?;
+            let p = quant::repack(t.ty, &raw);
+            if drop_pc {
+                g.advise_dontneed(t, 0, t.nbytes);
+            }
+            w0.extend_from_slice(&p.w0);
+            if has_per_block_w1 {
+                w1.extend_from_slice(&p.w1);
+            } else if w1.is_empty() {
+                w1 = p.w1;
+            }
+            total_n += t.dims[1] as usize;
+        }
+        Ok(Some(Self {
+            fmt: f,
+            k,
+            n: total_n,
+            w0,
+            w1,
+        }))
+    }
+
+    fn upload(self, gpu: &Gpu) -> QWeight {
+        QWeight {
+            fmt: self.fmt,
+            n: self.n,
+            k: self.k,
+            w0: gpu.upload_u32(&self.w0),
+            w1: gpu.upload_u32(&self.w1),
+        }
+    }
+}
+
+enum GdnWeights {
+    Resident {
+        proj: GdnProj,
+        out: QWeight,
+    },
+    Streamed {
+        qkv: TensorInfo,
+        z: TensorInfo,
+        alpha: TensorInfo,
+        beta: TensorInfo,
+        out: TensorInfo,
+    },
+}
+
 struct GdnW {
-    proj: GdnProj,
-    out: QWeight,
+    w: GdnWeights,
     conv_w: Buf,
     ssm_a: Buf,
     dt_bias: Buf,
@@ -122,9 +220,21 @@ enum AttnProj {
     },
 }
 
+enum AttnWeights {
+    Resident {
+        proj: AttnProj,
+        o: QWeight,
+    },
+    Streamed {
+        q: TensorInfo,
+        k: TensorInfo,
+        v: TensorInfo,
+        o: TensorInfo,
+    },
+}
+
 struct AttnW {
-    proj: AttnProj,
-    o: QWeight,
+    w: AttnWeights,
     q_norm: Buf,
     k_norm: Buf,
 }
@@ -132,6 +242,181 @@ struct AttnW {
 enum Mixer {
     Gdn(GdnW),
     Attn(AttnW),
+}
+
+enum PreparedAttnProj {
+    Fused(PackedWeight),
+    Split {
+        q: PackedWeight,
+        k: PackedWeight,
+        v: PackedWeight,
+    },
+}
+
+impl PreparedAttnProj {
+    fn upload(self, gpu: &Gpu) -> AttnProj {
+        match self {
+            Self::Fused(p) => AttnProj::Fused(p.upload(gpu)),
+            Self::Split { q, k, v } => AttnProj::Split {
+                q: q.upload(gpu),
+                k: k.upload(gpu),
+                v: v.upload(gpu),
+            },
+        }
+    }
+}
+
+enum PreparedGdnProj {
+    Fused(PackedWeight),
+    Split {
+        qkv: PackedWeight,
+        z: PackedWeight,
+        alpha: PackedWeight,
+        beta: PackedWeight,
+    },
+}
+
+impl PreparedGdnProj {
+    fn upload(self, gpu: &Gpu) -> GdnProj {
+        match self {
+            Self::Fused(p) => GdnProj::Fused(p.upload(gpu)),
+            Self::Split {
+                qkv,
+                z,
+                alpha,
+                beta,
+            } => GdnProj::Split {
+                qkv: qkv.upload(gpu),
+                z: z.upload(gpu),
+                alpha: alpha.upload(gpu),
+                beta: beta.upload(gpu),
+            },
+        }
+    }
+}
+
+enum PreparedMixer {
+    Attn {
+        proj: PreparedAttnProj,
+        o: PackedWeight,
+    },
+    Gdn {
+        proj: PreparedGdnProj,
+        out: PackedWeight,
+    },
+}
+
+struct PreparedDense {
+    gate: PackedWeight,
+    up: PackedWeight,
+    down: PackedWeight,
+}
+
+impl PreparedDense {
+    fn upload(self, gpu: &Gpu) -> DenseW {
+        DenseW {
+            gate: self.gate.upload(gpu),
+            up: self.up.upload(gpu),
+            down: self.down.upload(gpu),
+        }
+    }
+}
+
+/// Spec cloned onto a background thread to stream and repack one non-resident layer while
+/// the previous layer runs on the GPU.
+#[derive(Clone)]
+struct StreamLayerSpec {
+    mixer: Option<StreamMixerSpec>,
+    dense: Option<[TensorInfo; 3]>,
+    shared: Option<[TensorInfo; 3]>,
+}
+
+#[derive(Clone)]
+enum StreamMixerSpec {
+    Attn {
+        q: TensorInfo,
+        k: TensorInfo,
+        v: TensorInfo,
+        o: TensorInfo,
+    },
+    Gdn {
+        qkv: TensorInfo,
+        z: TensorInfo,
+        alpha: TensorInfo,
+        beta: TensorInfo,
+        out: TensorInfo,
+    },
+}
+
+struct PreparedLayer {
+    mixer: Option<PreparedMixer>,
+    dense: Option<PreparedDense>,
+    shared: Option<PreparedDense>,
+}
+
+impl StreamLayerSpec {
+    fn prepare(&self, g: &Gguf, drop_pc: bool) -> Result<PreparedLayer> {
+        let mixer = match &self.mixer {
+            None => None,
+            Some(StreamMixerSpec::Attn { q, k, v, o }) => {
+                let proj = match PackedWeight::try_concat_from_gguf(g, &[q, k, v], drop_pc)? {
+                    Some(p) => PreparedAttnProj::Fused(p),
+                    None => PreparedAttnProj::Split {
+                        q: PackedWeight::from_gguf(g, q, drop_pc)?,
+                        k: PackedWeight::from_gguf(g, k, drop_pc)?,
+                        v: PackedWeight::from_gguf(g, v, drop_pc)?,
+                    },
+                };
+                Some(PreparedMixer::Attn {
+                    proj,
+                    o: PackedWeight::from_gguf(g, o, drop_pc)?,
+                })
+            }
+            Some(StreamMixerSpec::Gdn {
+                qkv,
+                z,
+                alpha,
+                beta,
+                out,
+            }) => {
+                let proj =
+                    match PackedWeight::try_concat_from_gguf(g, &[qkv, z, alpha, beta], drop_pc)? {
+                        Some(p) => PreparedGdnProj::Fused(p),
+                        None => PreparedGdnProj::Split {
+                            qkv: PackedWeight::from_gguf(g, qkv, drop_pc)?,
+                            z: PackedWeight::from_gguf(g, z, drop_pc)?,
+                            alpha: PackedWeight::from_gguf(g, alpha, drop_pc)?,
+                            beta: PackedWeight::from_gguf(g, beta, drop_pc)?,
+                        },
+                    };
+                Some(PreparedMixer::Gdn {
+                    proj,
+                    out: PackedWeight::from_gguf(g, out, drop_pc)?,
+                })
+            }
+        };
+        let dense = match &self.dense {
+            None => None,
+            Some([gate, up, down]) => Some(PreparedDense {
+                gate: PackedWeight::from_gguf(g, gate, drop_pc)?,
+                up: PackedWeight::from_gguf(g, up, drop_pc)?,
+                down: PackedWeight::from_gguf(g, down, drop_pc)?,
+            }),
+        };
+        let shared = match &self.shared {
+            None => None,
+            Some([gate, up, down]) => Some(PreparedDense {
+                gate: PackedWeight::from_gguf(g, gate, drop_pc)?,
+                up: PackedWeight::from_gguf(g, up, drop_pc)?,
+                down: PackedWeight::from_gguf(g, down, drop_pc)?,
+            }),
+        };
+        Ok(PreparedLayer {
+            mixer,
+            dense,
+            shared,
+        })
+    }
 }
 
 /// One expert tensor stack ([n_experts, rows, k]) mapped to a slot pool on the device.
@@ -483,12 +768,15 @@ pub struct MtpW {
     head_norm: Buf,
 }
 
+enum SharedMoeSlot {
+    Resident(DenseW),
+    Streamed([TensorInfo; 3]),
+}
+
 struct MoeW {
     /// Router [n_experts + 1, hidden] in f32; the last row is the shared-expert gate.
     router: QWeight,
-    gate_sh: QWeight,
-    up_sh: QWeight,
-    down_sh: QWeight,
+    shared: SharedMoeSlot,
     experts: ExpertStore,
 }
 
@@ -496,6 +784,16 @@ struct DenseW {
     gate: QWeight,
     up: QWeight,
     down: QWeight,
+}
+
+enum DenseSlot {
+    Resident(DenseW),
+    Streamed([TensorInfo; 3]),
+}
+
+enum LmHead {
+    Resident(QWeight),
+    Streamed(TensorInfo),
 }
 
 struct Layer {
@@ -512,10 +810,12 @@ pub struct Model {
     /// Per-layer routed-MoE weights (empty for dense models).
     moes: Vec<MoeW>,
     /// Per-layer dense FFN weights (empty for MoE models).
-    denses: Vec<DenseW>,
+    denses: Vec<DenseSlot>,
+    /// `true` when every transformer layer's dense weights reside in VRAM.
+    all_dense_resident: bool,
     mtp: Option<MtpW>,
     out_norm: Buf,
-    lm_head: QWeight,
+    lm_head: LmHead,
     embd: TensorInfo,
     pub kv_pool: KvPool,
     pub radix: RadixTree,
@@ -636,6 +936,11 @@ pub struct LoadOptions {
     pub expert_slots: Option<usize>,
     /// VRAM budget in bytes for weights + cache (None = device-reported total).
     pub vram_budget: Option<u64>,
+    /// Cap the number of dense/trunk layers kept permanently in VRAM (`None` = auto-fit;
+    /// remaining layers stream from disk on demand with overlapped background repack).
+    pub gpu_layers: Option<usize>,
+    /// Force chunked disk streaming of `lm_head` (<=64 MiB transient VRAM).
+    pub stream_lm_head: bool,
     /// Host RAM budget in bytes for the RAM expert cache (`None` = auto from available RAM;
     /// `Some(0)` = pure disk streaming).
     pub ram_budget: Option<u64>,
@@ -656,6 +961,8 @@ impl Default for LoadOptions {
         Self {
             expert_slots: None,
             vram_budget: None,
+            gpu_layers: None,
+            stream_lm_head: false,
             ram_budget: None,
             drop_page_cache: None,
             prefetch_threads: 4,
@@ -785,10 +1092,20 @@ impl Model {
         let g = &gguf;
         let blk = |i: usize, s: &str| format!("blk.{i}.{s}");
 
-        // Size the expert pools and RAM/disk tiers using exact GPU-layout byte sizes.
+        // Size dense layers, lm_head, expert pools, and RAM/disk tiers using exact GPU-layout bytes.
+        let head_name = if g.contains_tensor("output.weight") {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        let lm_head_gpu_bytes = g
+            .tensor(head_name)
+            .map(|t| gpu_tensor_bytes(t.ty, t.numel() as usize))
+            .unwrap_or(0);
         let mut expert_gpu_bytes_all = 0usize;
         let mut expert_raw_bytes_all = 0u64;
-        let mut dense_gpu_bytes = 0usize;
+        let mut layer_dense_gpu_bytes = vec![0usize; cfg.n_layers];
+        let mut fixed_misc_gpu_bytes = 0usize;
         let mtp_prefix = format!("blk.{}.", cfg.n_layers);
         for t in g.tensors.values() {
             let is_mtp = cfg.n_mtp > 0 && t.name.starts_with(&mtp_prefix);
@@ -799,8 +1116,19 @@ impl Model {
                     let per_numel = (t.numel() as usize) / cfg.n_experts;
                     expert_gpu_bytes_all += gpu_expert_slice_bytes(t.ty, per_numel) * cfg.n_experts;
                 }
-            } else if t.name != "token_embd.weight" {
-                dense_gpu_bytes += gpu_tensor_bytes(t.ty, t.numel() as usize);
+            } else if t.name == "token_embd.weight" || t.name == "output.weight" {
+                // Handled separately as `lm_head_gpu_bytes` (embeddings stay on host/disk).
+            } else {
+                let gb = gpu_tensor_bytes(t.ty, t.numel() as usize);
+                if let Some(rest) = t.name.strip_prefix("blk.")
+                    && let Some((idx_s, _)) = rest.split_once('.')
+                    && let Ok(li) = idx_s.parse::<usize>()
+                    && li < cfg.n_layers
+                {
+                    layer_dense_gpu_bytes[li] += gb;
+                } else {
+                    fixed_misc_gpu_bytes += gb;
+                }
             }
         }
         let expert_gpu_per_slot_all_layers = if cfg.n_experts > 0 {
@@ -830,6 +1158,19 @@ impl Model {
             * (cfg.ssm_nv * cfg.ssm_dk * cfg.ssm_dk + (cfg.conv_k - 1) * cfg.conv_dim())
             * 4;
         let scratch_reserve = auto_vram_reserve(total_vram as u64) as usize;
+        let vram_for_dense = effective_vram
+            .saturating_sub(kv_bytes + snap_bytes + fixed_misc_gpu_bytes + scratch_reserve);
+        let dense_plan = plan_dense_residency(
+            vram_for_dense,
+            &layer_dense_gpu_bytes,
+            lm_head_gpu_bytes,
+            opts.gpu_layers,
+            opts.stream_lm_head,
+        );
+        let resident_layers = dense_plan.resident_layers;
+        let lm_head_resident = dense_plan.lm_head_resident;
+        let all_dense_resident = resident_layers == cfg.n_layers;
+
         // Reserve room for the shared 2x8 prefill staging ring when not all experts fit.
         let stage_slots = if cfg.n_experts > 0 {
             8usize.min(cfg.n_experts)
@@ -841,8 +1182,11 @@ impl Model {
         } else {
             0
         };
-        let base_reserve =
-            (dense_gpu_bytes as f64 * 1.03) as usize + kv_bytes + snap_bytes + scratch_reserve;
+        let base_reserve = (dense_plan.resident_bytes as f64 * 1.03) as usize
+            + kv_bytes
+            + snap_bytes
+            + fixed_misc_gpu_bytes
+            + scratch_reserve;
         let slots = if cfg.n_experts == 0 {
             0
         } else {
@@ -891,9 +1235,12 @@ impl Model {
             g.advise_sequential();
         }
         eprintln!(
-            "vram budget {:.2} GiB: dense {:.2} GiB, kv {:.2} GiB, experts {}/{} slots/layer ({:.2} GiB), ram cache {:.2} GiB, io {} (drop_pc={})",
+            "vram budget {:.2} GiB: dense {}/{} layers + lm_head {} ({:.2} GiB), kv {:.2} GiB, experts {}/{} slots/layer ({:.2} GiB), ram cache {:.2} GiB, io {} (drop_pc={})",
             total_vram as f64 / (1u64 << 30) as f64,
-            dense_gpu_bytes as f64 / (1u64 << 30) as f64,
+            resident_layers,
+            cfg.n_layers,
+            if lm_head_resident { "vram" } else { "stream" },
+            dense_plan.resident_bytes as f64 / (1u64 << 30) as f64,
             kv_bytes as f64 / (1u64 << 30) as f64,
             slots,
             cfg.n_experts,
@@ -915,25 +1262,39 @@ impl Model {
             .memory_persistent_allocation((), |_| -> Result<()> {
                 for i in 0..cfg.n_layers + cfg.n_mtp {
                     let is_mtp = i >= cfg.n_layers;
+                    let keep_resident = is_mtp || i < resident_layers;
                     let mixer = if cfg.is_full_attn(i) || is_mtp {
                         let qn = blk(i, "attn_q.weight");
                         let kn = blk(i, "attn_k.weight");
                         let vn = blk(i, "attn_v.weight");
-                        let proj = match try_upload_concat_weights(
-                            gpu_ref,
-                            &mut session,
-                            &[&qn, &kn, &vn],
-                        )? {
-                            Some(fused) => AttnProj::Fused(fused),
-                            None => AttnProj::Split {
-                                q: upload_weight(gpu_ref, &mut session, &qn)?,
-                                k: upload_weight(gpu_ref, &mut session, &kn)?,
-                                v: upload_weight(gpu_ref, &mut session, &vn)?,
-                            },
+                        let on = blk(i, "attn_output.weight");
+                        let w = if keep_resident {
+                            let proj = match try_upload_concat_weights(
+                                gpu_ref,
+                                &mut session,
+                                &[&qn, &kn, &vn],
+                            )? {
+                                Some(fused) => AttnProj::Fused(fused),
+                                None => AttnProj::Split {
+                                    q: upload_weight(gpu_ref, &mut session, &qn)?,
+                                    k: upload_weight(gpu_ref, &mut session, &kn)?,
+                                    v: upload_weight(gpu_ref, &mut session, &vn)?,
+                                },
+                            };
+                            AttnWeights::Resident {
+                                proj,
+                                o: upload_weight(gpu_ref, &mut session, &on)?,
+                            }
+                        } else {
+                            AttnWeights::Streamed {
+                                q: session.take_with_rank(&qn, 2)?.clone(),
+                                k: session.take_with_rank(&kn, 2)?.clone(),
+                                v: session.take_with_rank(&vn, 2)?.clone(),
+                                o: session.take_with_rank(&on, 2)?.clone(),
+                            }
                         };
                         Mixer::Attn(AttnW {
-                            proj,
-                            o: upload_weight(gpu_ref, &mut session, &blk(i, "attn_output.weight"))?,
+                            w,
                             q_norm: upload_f32(
                                 gpu_ref,
                                 &mut session,
@@ -950,22 +1311,36 @@ impl Model {
                         let zn = blk(i, "attn_gate.weight");
                         let an = blk(i, "ssm_alpha.weight");
                         let bn = blk(i, "ssm_beta.weight");
-                        let proj = match try_upload_concat_weights(
-                            gpu_ref,
-                            &mut session,
-                            &[&qkvn, &zn, &an, &bn],
-                        )? {
-                            Some(fused) => GdnProj::Fused(fused),
-                            None => GdnProj::Split {
-                                qkv: upload_weight(gpu_ref, &mut session, &qkvn)?,
-                                z: upload_weight(gpu_ref, &mut session, &zn)?,
-                                alpha: upload_weight(gpu_ref, &mut session, &an)?,
-                                beta: upload_weight(gpu_ref, &mut session, &bn)?,
-                            },
+                        let on = blk(i, "ssm_out.weight");
+                        let w = if keep_resident {
+                            let proj = match try_upload_concat_weights(
+                                gpu_ref,
+                                &mut session,
+                                &[&qkvn, &zn, &an, &bn],
+                            )? {
+                                Some(fused) => GdnProj::Fused(fused),
+                                None => GdnProj::Split {
+                                    qkv: upload_weight(gpu_ref, &mut session, &qkvn)?,
+                                    z: upload_weight(gpu_ref, &mut session, &zn)?,
+                                    alpha: upload_weight(gpu_ref, &mut session, &an)?,
+                                    beta: upload_weight(gpu_ref, &mut session, &bn)?,
+                                },
+                            };
+                            GdnWeights::Resident {
+                                proj,
+                                out: upload_weight(gpu_ref, &mut session, &on)?,
+                            }
+                        } else {
+                            GdnWeights::Streamed {
+                                qkv: session.take_with_rank(&qkvn, 2)?.clone(),
+                                z: session.take_with_rank(&zn, 2)?.clone(),
+                                alpha: session.take_with_rank(&an, 2)?.clone(),
+                                beta: session.take_with_rank(&bn, 2)?.clone(),
+                                out: session.take_with_rank(&on, 2)?.clone(),
+                            }
                         };
                         Mixer::Gdn(GdnW {
-                            proj,
-                            out: upload_weight(gpu_ref, &mut session, &blk(i, "ssm_out.weight"))?,
+                            w,
                             conv_w: upload_f32(
                                 gpu_ref,
                                 &mut session,
@@ -977,11 +1352,23 @@ impl Model {
                         })
                     };
                     if cfg.n_experts == 0 {
-                        denses.push(DenseW {
-                            gate: upload_weight(gpu_ref, &mut session, &blk(i, "ffn_gate.weight"))?,
-                            up: upload_weight(gpu_ref, &mut session, &blk(i, "ffn_up.weight"))?,
-                            down: upload_weight(gpu_ref, &mut session, &blk(i, "ffn_down.weight"))?,
-                        });
+                        let gn = blk(i, "ffn_gate.weight");
+                        let un = blk(i, "ffn_up.weight");
+                        let dn = blk(i, "ffn_down.weight");
+                        let slot = if keep_resident {
+                            DenseSlot::Resident(DenseW {
+                                gate: upload_weight(gpu_ref, &mut session, &gn)?,
+                                up: upload_weight(gpu_ref, &mut session, &un)?,
+                                down: upload_weight(gpu_ref, &mut session, &dn)?,
+                            })
+                        } else {
+                            DenseSlot::Streamed([
+                                session.take_with_rank(&gn, 2)?.clone(),
+                                session.take_with_rank(&un, 2)?.clone(),
+                                session.take_with_rank(&dn, 2)?.clone(),
+                            ])
+                        };
+                        denses.push(slot);
                     } else {
                         let router_only = f32_tensor(&mut session, &blk(i, "ffn_gate_inp.weight"))?;
                         let mut router = router_only.clone();
@@ -1041,23 +1428,25 @@ impl Model {
                             freq: vec![0.0; ne],
                             decay_ticks: 0,
                         };
+                        let gsn = blk(i, "ffn_gate_shexp.weight");
+                        let usn = blk(i, "ffn_up_shexp.weight");
+                        let dsn = blk(i, "ffn_down_shexp.weight");
+                        let shared = if keep_resident {
+                            SharedMoeSlot::Resident(DenseW {
+                                gate: upload_weight(gpu_ref, &mut session, &gsn)?,
+                                up: upload_weight(gpu_ref, &mut session, &usn)?,
+                                down: upload_weight(gpu_ref, &mut session, &dsn)?,
+                            })
+                        } else {
+                            SharedMoeSlot::Streamed([
+                                session.take_with_rank(&gsn, 2)?.clone(),
+                                session.take_with_rank(&usn, 2)?.clone(),
+                                session.take_with_rank(&dsn, 2)?.clone(),
+                            ])
+                        };
                         moes.push(MoeW {
                             router,
-                            gate_sh: upload_weight(
-                                gpu_ref,
-                                &mut session,
-                                &blk(i, "ffn_gate_shexp.weight"),
-                            )?,
-                            up_sh: upload_weight(
-                                gpu_ref,
-                                &mut session,
-                                &blk(i, "ffn_up_shexp.weight"),
-                            )?,
-                            down_sh: upload_weight(
-                                gpu_ref,
-                                &mut session,
-                                &blk(i, "ffn_down_shexp.weight"),
-                            )?,
+                            shared,
                             experts,
                         });
                     }
@@ -1097,20 +1486,16 @@ impl Model {
                 }
                 Ok(())
             })?;
-        // Smaller dense Qwen3.5 checkpoints tie the LM head to the embedding table and
-        // omit `output.weight`. Fall back to the embedding tensor in that case.
-        let head_name = if g.contains_tensor("output.weight") {
-            "output.weight"
-        } else {
-            "token_embd.weight"
-        };
         let (out_norm, lm_head) =
             gpu.client
                 .memory_persistent_allocation((), |_| -> Result<_> {
-                    Ok((
-                        upload_f32(gpu_ref, &mut session, "output_norm.weight")?,
-                        upload_weight(gpu_ref, &mut session, head_name)?,
-                    ))
+                    let on = upload_f32(gpu_ref, &mut session, "output_norm.weight")?;
+                    let lh = if lm_head_resident {
+                        LmHead::Resident(upload_weight(gpu_ref, &mut session, head_name)?)
+                    } else {
+                        LmHead::Streamed(session.take_with_rank(head_name, 2)?.clone())
+                    };
+                    Ok((on, lh))
                 })?;
         let embd = session.take_with_rank("token_embd.weight", 2)?.clone();
         session.finish()?;
@@ -1152,6 +1537,7 @@ impl Model {
             layers,
             moes,
             denses,
+            all_dense_resident,
             mtp,
             out_norm,
             lm_head,
@@ -1455,8 +1841,10 @@ impl Model {
         let gm = self.gemm_min_m;
         self.prefetcher.new_epoch();
         let x = self.gpu.upload_f32(&self.embed(tokens));
-        let pipelined =
-            c.n_experts > 0 && (2..=64).contains(&t) && std::env::var_os("BURN_NO_PIPE").is_none();
+        let pipelined = self.all_dense_resident
+            && c.n_experts > 0
+            && (2..=64).contains(&t)
+            && std::env::var_os("BURN_NO_PIPE").is_none();
         let mut pending_promo: Option<(usize, usize, usize)> = None;
         if pipelined {
             self.layers_pipelined(&x, t, st, opts.snap, &mut pending_promo)?;
@@ -1465,8 +1853,23 @@ impl Model {
                 off: 0,
                 save_last: false,
             });
+            let mut next_prep: Option<std::thread::JoinHandle<Result<PreparedLayer>>> =
+                self.spawn_layer_prep(0);
             for li in 0..c.n_layers {
-                self.mix(li, &x, t, st.pos, st, snap);
+                let prepared = next_prep
+                    .take()
+                    .map(|h| h.join().expect("layer stream prep thread"))
+                    .transpose()?;
+                // Kick off disk read + repack for layer `li + 1` in the background while
+                // the GPU executes layer `li`.
+                if li + 1 < c.n_layers {
+                    next_prep = self.spawn_layer_prep(li + 1);
+                }
+                let (prep_mixer, prep_dense, prep_shared) = match prepared {
+                    Some(p) => (p.mixer, p.dense, p.shared),
+                    None => (None, None, None),
+                };
+                self.mix_with(li, &x, t, st.pos, st, snap, prep_mixer);
                 self.prof.tick(
                     &self.gpu,
                     if matches!(self.layers[li].mixer, Mixer::Gdn(_)) {
@@ -1479,11 +1882,25 @@ impl Model {
                     .gpu
                     .rmsnorm(&x, &self.layers[li].post_norm, t, c.hidden, c.eps);
                 if self.cfg.n_experts == 0 {
-                    let d = &self.denses[li];
-                    let a = self.gpu.linear_swiglu(&d.gate, &d.up, &h2, t, gm);
-                    self.gpu.linear_acc(&d.down, &a, t, &x, gm);
+                    match &self.denses[li] {
+                        DenseSlot::Resident(d) => {
+                            let a = self.gpu.linear_swiglu(&d.gate, &d.up, &h2, t, gm);
+                            self.gpu.linear_acc(&d.down, &a, t, &x, gm);
+                        }
+                        DenseSlot::Streamed(_) => {
+                            let d = prep_dense
+                                .expect("prepared dense layer")
+                                .upload(&self.gpu);
+                            let a = self.gpu.linear_swiglu(&d.gate, &d.up, &h2, t, gm);
+                            self.gpu.linear_acc(&d.down, &a, t, &x, gm);
+                        }
+                    }
                 } else {
-                    self.moe(li, &h2, &x, t, &mut pending_promo)?;
+                    let streamed_sh = prep_shared.map(|p| p.upload(&self.gpu));
+                    self.moe_with(li, &h2, &x, t, &mut pending_promo, streamed_sh.as_ref())?;
+                }
+                if next_prep.is_some() {
+                    self.gpu.flush();
                 }
                 self.prof.tick(&self.gpu, 2);
             }
@@ -1509,34 +1926,10 @@ impl Model {
                 (self.gpu.rmsnorm(&last, &self.out_norm, 1, hidden, c.eps), 1)
             }
         };
-        let logits = self.gpu.alloc(rows * c.vocab);
-        self.gpu.qmatmul(&self.lm_head, &xn, rows, &logits, false);
-        // Overlap any final-layer promotion repack with the ~2 ms lm_head matmul.
-        if let Some((prev_li, prev_e, prev_slot)) = pending_promo.take() {
-            self.gpu.flush();
-            let tl = Instant::now();
-            let packed = self.moes[prev_li].experts.repack_one(
-                prev_li,
-                &self.gguf,
-                &self.ram_cache,
-                self.drop_page_cache,
-                &self.tier_counters,
-                prev_e,
-            )?;
-            self.moes[prev_li]
-                .experts
-                .commit_one(&self.gpu, prev_e, prev_slot, packed);
-            self.moes[prev_li].experts.stamp[prev_slot] = self.clock;
-            self.stats.upload_secs += tl.elapsed().as_secs_f64();
-            self.stats.promotions += 1;
-        }
+        let (logits_out, tokens_out) =
+            self.project_lm_head(&xn, rows, opts.greedy, &mut pending_promo)?;
         self.tier_counters.flush_into(&mut self.stats);
         self.prof.tick(&self.gpu, 7);
-        let (logits_out, tokens_out) = if opts.greedy {
-            (Vec::new(), self.gpu.argmax_rows(&logits, rows, c.vocab))
-        } else {
-            (self.gpu.read_f32(&logits), Vec::new())
-        };
         Ok(FwdOut {
             logits: logits_out,
             tokens: tokens_out,
@@ -1544,10 +1937,200 @@ impl Model {
         })
     }
 
+    /// Build a [`StreamLayerSpec`] if layer `li` has any disk-streamed dense weights,
+    /// and spawn a background thread to read + repack them while the GPU runs `li - 1`.
+    fn spawn_layer_prep(&self, li: usize) -> Option<std::thread::JoinHandle<Result<PreparedLayer>>> {
+        let mixer = match &self.layers[li].mixer {
+            Mixer::Attn(AttnW {
+                w: AttnWeights::Streamed { q, k, v, o },
+                ..
+            }) => Some(StreamMixerSpec::Attn {
+                q: q.clone(),
+                k: k.clone(),
+                v: v.clone(),
+                o: o.clone(),
+            }),
+            Mixer::Gdn(GdnW {
+                w:
+                    GdnWeights::Streamed {
+                        qkv,
+                        z,
+                        alpha,
+                        beta,
+                        out,
+                    },
+                ..
+            }) => Some(StreamMixerSpec::Gdn {
+                qkv: qkv.clone(),
+                z: z.clone(),
+                alpha: alpha.clone(),
+                beta: beta.clone(),
+                out: out.clone(),
+            }),
+            _ => None,
+        };
+        let dense = if self.cfg.n_experts == 0 {
+            match &self.denses[li] {
+                DenseSlot::Streamed(s) => Some(s.clone()),
+                DenseSlot::Resident(_) => None,
+            }
+        } else {
+            None
+        };
+        let shared = if self.cfg.n_experts > 0 {
+            match &self.moes[li].shared {
+                SharedMoeSlot::Streamed(s) => Some(s.clone()),
+                SharedMoeSlot::Resident(_) => None,
+            }
+        } else {
+            None
+        };
+        if mixer.is_none() && dense.is_none() && shared.is_none() {
+            return None;
+        }
+        let spec = StreamLayerSpec {
+            mixer,
+            dense,
+            shared,
+        };
+        let gguf = Arc::clone(&self.gguf);
+        let drop_pc = self.drop_page_cache;
+        Some(std::thread::spawn(move || spec.prepare(&gguf, drop_pc)))
+    }
+
+    /// Project `xn` (`[rows, hidden]`) through `lm_head` (either resident on GPU or streamed
+    /// from disk in <=64 MiB vocabulary row chunks), returning `(logits, greedy_tokens)`.
+    fn project_lm_head(
+        &mut self,
+        xn: &Buf,
+        rows: usize,
+        greedy: bool,
+        pending_promo: &mut Option<(usize, usize, usize)>,
+    ) -> Result<(Vec<f32>, Vec<u32>)> {
+        let vocab = self.cfg.vocab;
+        match &self.lm_head {
+            LmHead::Resident(w) => {
+                let logits = self.gpu.alloc(rows * vocab);
+                self.gpu.qmatmul(w, xn, rows, &logits, false);
+                // Overlap any final-layer promotion repack with the ~2 ms lm_head matmul.
+                if let Some((prev_li, prev_e, prev_slot)) = pending_promo.take() {
+                    self.gpu.flush();
+                    let tl = Instant::now();
+                    let packed = self.moes[prev_li].experts.repack_one(
+                        prev_li,
+                        &self.gguf,
+                        &self.ram_cache,
+                        self.drop_page_cache,
+                        &self.tier_counters,
+                        prev_e,
+                    )?;
+                    self.moes[prev_li]
+                        .experts
+                        .commit_one(&self.gpu, prev_e, prev_slot, packed);
+                    self.moes[prev_li].experts.stamp[prev_slot] = self.clock;
+                    self.stats.upload_secs += tl.elapsed().as_secs_f64();
+                    self.stats.promotions += 1;
+                }
+                if greedy {
+                    Ok((Vec::new(), self.gpu.argmax_rows(&logits, rows, vocab)))
+                } else {
+                    Ok((self.gpu.read_f32(&logits), Vec::new()))
+                }
+            }
+            LmHead::Streamed(info) => {
+                let info = info.clone();
+                if let Some((prev_li, prev_e, prev_slot)) = pending_promo.take() {
+                    let tl = Instant::now();
+                    let packed = self.moes[prev_li].experts.repack_one(
+                        prev_li,
+                        &self.gguf,
+                        &self.ram_cache,
+                        self.drop_page_cache,
+                        &self.tier_counters,
+                        prev_e,
+                    )?;
+                    self.moes[prev_li]
+                        .experts
+                        .commit_one(&self.gpu, prev_e, prev_slot, packed);
+                    self.moes[prev_li].experts.stamp[prev_slot] = self.clock;
+                    self.stats.upload_secs += tl.elapsed().as_secs_f64();
+                    self.stats.promotions += 1;
+                }
+                let k = info.dims[0] as usize;
+                let row_bytes = info.ty.row_bytes(k)?;
+                let gpu_row_bytes = gpu_tensor_bytes(info.ty, k).max(1);
+                let target_chunk_bytes = 64usize << 20;
+                let mut chunk_rows = (target_chunk_bytes / gpu_row_bytes).clamp(256, vocab);
+                if chunk_rows < vocab {
+                    chunk_rows = (chunk_rows / 256).max(1) * 256;
+                }
+                let mut best_val = if greedy {
+                    vec![f32::NEG_INFINITY; rows]
+                } else {
+                    Vec::new()
+                };
+                let mut best_tok = if greedy { vec![0u32; rows] } else { Vec::new() };
+                let mut all_logits = if greedy {
+                    Vec::new()
+                } else {
+                    vec![0.0f32; rows * vocab]
+                };
+                let mut r0 = 0usize;
+                while r0 < vocab {
+                    let r1 = (r0 + chunk_rows).min(vocab);
+                    let cn = r1 - r0;
+                    let off = r0 * row_bytes;
+                    let len = cn * row_bytes;
+                    if r1 < vocab {
+                        let next_cn = (r1 + chunk_rows).min(vocab) - r1;
+                        self.gguf
+                            .advise_willneed(&info, r1 * row_bytes, next_cn * row_bytes);
+                    }
+                    let raw = self.gguf.read_tensor_bytes(&info, off, len)?;
+                    let p = quant::repack(info.ty, &raw);
+                    if self.drop_page_cache {
+                        self.gguf.advise_dontneed(&info, off, len);
+                    }
+                    let chunk_w = QWeight {
+                        fmt: p.fmt,
+                        n: cn,
+                        k,
+                        w0: self.gpu.upload_u32(&p.w0),
+                        w1: self.gpu.upload_u32(&p.w1),
+                    };
+                    let chunk_out = self.gpu.alloc(rows * cn);
+                    self.gpu.qmatmul(&chunk_w, xn, rows, &chunk_out, false);
+                    let chunk_host = self.gpu.read_f32(&chunk_out);
+                    if greedy {
+                        for row in 0..rows {
+                            let slice = &chunk_host[row * cn..(row + 1) * cn];
+                            for (j, &v) in slice.iter().enumerate() {
+                                if v > best_val[row] {
+                                    best_val[row] = v;
+                                    best_tok[row] = (r0 + j) as u32;
+                                }
+                            }
+                        }
+                    } else {
+                        for row in 0..rows {
+                            all_logits[row * vocab + r0..row * vocab + r1]
+                                .copy_from_slice(&chunk_host[row * cn..(row + 1) * cn]);
+                        }
+                    }
+                    r0 = r1;
+                }
+                Ok((all_logits, best_tok))
+            }
+        }
+    }
+
     /// Project Q/K/V and run `attn_prep_paged`; returns `(q, qg_buf, qg_stride)`.
+    #[allow(clippy::too_many_arguments)]
     fn attn_proj_prep(
         &self,
-        w: &AttnW,
+        proj: &AttnProj,
+        q_norm: &Buf,
+        k_norm: &Buf,
         h: &Buf,
         t: usize,
         ai: usize,
@@ -1558,7 +2141,7 @@ impl Model {
         let gm = self.gemm_min_m;
         let gpu = &self.gpu;
         let (kp, vp) = (&self.kv_pool.k_pools[ai], &self.kv_pool.v_pools[ai]);
-        match &w.proj {
+        match proj {
             AttnProj::Fused(w_qkv) => {
                 let qkv = gpu.linear(w_qkv, h, t, gm);
                 let qg_w = c.n_heads * 2 * c.head_dim;
@@ -1573,8 +2156,8 @@ impl Model {
                     &qkv,
                     stride,
                     qg_w + kv_w,
-                    &w.q_norm,
-                    &w.k_norm,
+                    q_norm,
+                    k_norm,
                     kp,
                     vp,
                     &st.page_table_buf,
@@ -1602,8 +2185,8 @@ impl Model {
                     &qg,
                     &k,
                     &v,
-                    &w.q_norm,
-                    &w.k_norm,
+                    q_norm,
+                    k_norm,
                     kp,
                     vp,
                     &st.page_table_buf,
@@ -1622,15 +2205,42 @@ impl Model {
         }
     }
 
-    /// Enqueue layer `li`'s token mixer for the `t` rows of `x` (absolute position `pos`),
-    /// accumulating into `x`.
+    /// Enqueue layer `li`'s token mixer (resident path).
     fn mix(&self, li: usize, x: &Buf, t: usize, pos: usize, st: &State, snap: Option<Snap>) {
+        self.mix_with(li, x, t, pos, st, snap, None);
+    }
+
+    /// Enqueue layer `li`'s token mixer for the `t` rows of `x` (absolute position `pos`),
+    /// uploading `prepared` transient GPU weights when layer `li` is disk-streamed.
+    #[allow(clippy::too_many_arguments)]
+    fn mix_with(
+        &self,
+        li: usize,
+        x: &Buf,
+        t: usize,
+        pos: usize,
+        st: &State,
+        snap: Option<Snap>,
+        prepared: Option<PreparedMixer>,
+    ) {
         let c = &self.cfg;
         let gm = self.gemm_min_m;
         let gpu = &self.gpu;
         let h = gpu.rmsnorm(x, &self.layers[li].attn_norm, t, c.hidden, c.eps);
         match &self.layers[li].mixer {
             Mixer::Gdn(w) => {
+                let owned_tmp = match (&w.w, prepared) {
+                    (GdnWeights::Resident { .. }, _) => None,
+                    (GdnWeights::Streamed { .. }, Some(PreparedMixer::Gdn { proj, out })) => {
+                        Some((proj.upload(gpu), out.upload(gpu)))
+                    }
+                    _ => unreachable!("missing prepared GDN weights for streamed layer"),
+                };
+                let (proj, out_w) = match (&w.w, &owned_tmp) {
+                    (GdnWeights::Resident { proj, out }, _) => (proj, out),
+                    (_, Some((proj, out))) => (proj, out),
+                    _ => unreachable!(),
+                };
                 let ssm_sz = c.ssm_nv * c.ssm_dk * c.ssm_dk;
                 let conv_sz = (c.conv_k - 1) * c.conv_dim();
                 // Snapshot views starting at this micro-batch's first token.
@@ -1650,7 +2260,7 @@ impl Model {
                 let snap_cnt = snap.map_or(0, |s| if s.save_last { t } else { t - 1 });
                 let state_conv = st.conv[li].as_ref().unwrap();
                 let state_ssm = st.ssm[li].as_ref().unwrap();
-                let o = match &w.proj {
+                let o = match proj {
                     GdnProj::Fused(w_all) => {
                         let all = gpu.linear(w_all, &h, t, gm);
                         let cdim = c.conv_dim();
@@ -1724,12 +2334,25 @@ impl Model {
                         )
                     }
                 };
-                gpu.linear_acc(&w.out, &o, t, x, gm);
+                gpu.linear_acc(out_w, &o, t, x, gm);
             }
             Mixer::Attn(w) => {
+                let owned_tmp = match (&w.w, prepared) {
+                    (AttnWeights::Resident { .. }, _) => None,
+                    (AttnWeights::Streamed { .. }, Some(PreparedMixer::Attn { proj, o })) => {
+                        Some((proj.upload(gpu), o.upload(gpu)))
+                    }
+                    _ => unreachable!("missing prepared Attn weights for streamed layer"),
+                };
+                let (proj, o_w) = match (&w.w, &owned_tmp) {
+                    (AttnWeights::Resident { proj, o }, _) => (proj, o),
+                    (_, Some((proj, o))) => (proj, o),
+                    _ => unreachable!(),
+                };
                 let ai = self.attn_idx[li].expect("full-attn layer index");
                 let (kp, vp) = (&self.kv_pool.k_pools[ai], &self.kv_pool.v_pools[ai]);
-                let (q, qg, qg_stride) = self.attn_proj_prep(w, &h, t, ai, pos, st);
+                let (q, qg, qg_stride) =
+                    self.attn_proj_prep(proj, &w.q_norm, &w.k_norm, &h, t, ai, pos, st);
                 let o = gpu.attention_paged_strided(
                     &q,
                     &qg,
@@ -1744,7 +2367,7 @@ impl Model {
                     pos,
                     KV_PAGE_SIZE,
                 );
-                gpu.linear_acc(&w.o, &o, t, x, gm);
+                gpu.linear_acc(o_w, &o, t, x, gm);
             }
         }
     }
@@ -2021,9 +2644,23 @@ impl Model {
         pending_promo: &mut Option<(usize, usize, usize)>,
         prev_finish: Option<(&Buf, MoeJob, Option<Buf>)>,
     ) -> MoeJob {
+        self.moe_begin_host_with(li, h2, t, pack_host, r, pending_promo, prev_finish, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_begin_host_with(
+        &mut self,
+        li: usize,
+        h2: &Buf,
+        t: usize,
+        pack_host: &[u32],
+        r: Routed,
+        pending_promo: &mut Option<(usize, usize, usize)>,
+        prev_finish: Option<(&Buf, MoeJob, Option<Buf>)>,
+        streamed_sh: Option<&DenseW>,
+    ) -> MoeJob {
         let c = &self.cfg;
         let (topk, inter, hidden) = (c.topk, c.expert_inter, c.hidden);
-        let gm = self.gemm_min_m;
         let npairs = t * topk;
         let ids_host = &pack_host[..npairs];
         let wts_host: &[f32] = bytemuck::cast_slice(&pack_host[npairs..2 * npairs]);
@@ -2088,9 +2725,7 @@ impl Model {
         if let Some((px, pjob, pcpu)) = prev_finish {
             self.moe_combine_job(px, &pjob, pcpu.as_ref());
         }
-        let w = &self.moes[li];
-        let a = self.gpu.linear_swiglu(&w.gate_sh, &w.up_sh, h2, t, gm);
-        let sh = self.gpu.linear(&w.down_sh, &a, t, gm);
+        let sh = self.run_shared_expert(li, h2, t, streamed_sh);
         let y = self.gpu.alloc(npairs * hidden);
         if let Some(desc_buf) = desc_buf {
             let act = self.gpu.alloc(npairs * inter);
@@ -2187,6 +2822,23 @@ impl Model {
         self.moe_combine_job(x, &job, cpu.as_ref());
     }
 
+    fn run_shared_expert(
+        &self,
+        li: usize,
+        h2: &Buf,
+        t: usize,
+        streamed_sh: Option<&DenseW>,
+    ) -> Buf {
+        let gm = self.gemm_min_m;
+        let sh_w = match (&self.moes[li].shared, streamed_sh) {
+            (SharedMoeSlot::Resident(d), _) => d,
+            (SharedMoeSlot::Streamed(_), Some(d)) => d,
+            _ => unreachable!("missing streamed shared expert weights"),
+        };
+        let a = self.gpu.linear_swiglu(&sh_w.gate, &sh_w.up, h2, t, gm);
+        self.gpu.linear(&sh_w.down, &a, t, gm)
+    }
+
     fn moe(
         &mut self,
         li: usize,
@@ -2195,6 +2847,18 @@ impl Model {
         t: usize,
         pending_promo: &mut Option<(usize, usize, usize)>,
     ) -> Result<()> {
+        self.moe_with(li, h2, x, t, pending_promo, None)
+    }
+
+    fn moe_with(
+        &mut self,
+        li: usize,
+        h2: &Buf,
+        x: &Buf,
+        t: usize,
+        pending_promo: &mut Option<(usize, usize, usize)>,
+        streamed_sh: Option<&DenseW>,
+    ) -> Result<()> {
         let c = &self.cfg.clone();
         let (ne, topk, inter, hidden) = (c.n_experts, c.topk, c.expert_inter, c.hidden);
         let gm = self.gemm_min_m;
@@ -2202,12 +2866,10 @@ impl Model {
 
         if self.moes[li].experts.resident(ne) && t <= 2 {
             // Fully resident: no host round-trip, one tile per (token, k) pair.
+            let logits = self.gpu.linear(&self.moes[li].router, h2, t, gm);
+            let (ids, wts) = self.gpu.moe_route(&logits, t, ne, ne + 1, topk);
+            let sh = self.run_shared_expert(li, h2, t, streamed_sh);
             let gpu = &self.gpu;
-            let w = &self.moes[li];
-            let logits = gpu.linear(&w.router, h2, t, gm);
-            let (ids, wts) = gpu.moe_route(&logits, t, ne, ne + 1, topk);
-            let a = gpu.linear_swiglu(&w.gate_sh, &w.up_sh, h2, t, gm);
-            let sh = gpu.linear(&w.down_sh, &a, t, gm);
             let act = gpu.alloc(npairs * inter);
             let y = gpu.alloc(npairs * hidden);
             let desc = gpu.moe_direct_desc(&ids, npairs);
@@ -2224,7 +2886,16 @@ impl Model {
             let r = self.moe_route_enqueue(li, h2, t);
             let pack_host = self.moe_sync(&r, pending_promo)?;
             if t > 1 {
-                let mut job = self.moe_begin_host(li, h2, t, &pack_host, r, pending_promo, None);
+                let mut job = self.moe_begin_host_with(
+                    li,
+                    h2,
+                    t,
+                    &pack_host,
+                    r,
+                    pending_promo,
+                    None,
+                    streamed_sh,
+                );
                 if !job.misses.is_empty() {
                     self.gpu.flush();
                 }
@@ -2284,9 +2955,7 @@ impl Model {
                 //    first while the wgpu command encoder is empty (zero extra submit).
                 let desc_buf =
                     (hit_tiles > 0).then(|| self.gpu.upload_u32(&hit_desc[..hit_tiles * MOE_DESC]));
-                let w = &self.moes[li];
-                let a = self.gpu.linear_swiglu(&w.gate_sh, &w.up_sh, h2, 1, gm);
-                let sh = self.gpu.linear(&w.down_sh, &a, 1, gm);
+                let sh = self.run_shared_expert(li, h2, 1, streamed_sh);
 
                 let y = self.gpu.alloc(npairs * hidden);
                 if let Some(desc_buf) = desc_buf {
@@ -2380,13 +3049,11 @@ impl Model {
         // 2. Stream missed experts through the shared double-buffered `PrefillStage` ring,
         //    overlapping round `r+1`'s disk read + repack with round `r`'s GPU execution.
         self.prof.tick(&self.gpu, 2);
+        let logits = self.gpu.linear(&self.moes[li].router, h2, t, gm);
+        let (ids, wts) = self.gpu.moe_route(&logits, t, ne, ne + 1, topk);
+        self.prof.tick(&self.gpu, 2);
+        let sh = self.run_shared_expert(li, h2, t, streamed_sh);
         let gpu = &self.gpu;
-        let w = &self.moes[li];
-        let logits = gpu.linear(&w.router, h2, t, gm);
-        let (ids, wts) = gpu.moe_route(&logits, t, ne, ne + 1, topk);
-        self.prof.tick(gpu, 2);
-        let a = gpu.linear_swiglu(&w.gate_sh, &w.up_sh, h2, t, gm);
-        let sh = gpu.linear(&w.down_sh, &a, t, gm);
         self.prof.tick(gpu, 3);
         let act = gpu.alloc(npairs * inter);
         let y = gpu.alloc(npairs * hidden);
