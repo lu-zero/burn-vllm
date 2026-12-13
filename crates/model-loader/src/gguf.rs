@@ -1,9 +1,12 @@
 //! Backend-neutral GGUF (v2/v3) reader over a read-only mmap or byte buffer,
 //! with strict metadata, shape/dtype, and tensor consumption validation.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::path::Path;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use memmap2::Mmap;
 
@@ -126,9 +129,11 @@ pub struct TensorInfo {
     /// ggml order: `dims[0]` is the contiguous (row) dimension.
     pub dims: Vec<u64>,
     pub ty: GgmlType,
-    /// Absolute byte offset into the file.
+    /// Absolute byte offset into the shard file.
     pub offset: usize,
     pub nbytes: usize,
+    /// Zero-based shard index for multi-shard GGUFs (`0` for single-file GGUFs).
+    pub shard_idx: usize,
 }
 
 impl TensorInfo {
@@ -192,18 +197,201 @@ impl TensorInfo {
     }
 }
 
-enum Backing {
-    Mmap(Mmap),
+#[cfg(target_os = "linux")]
+mod os_hints {
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+
+    const POSIX_FADV_SEQUENTIAL: i32 = 2;
+    const POSIX_FADV_WILLNEED: i32 = 3;
+    const POSIX_FADV_DONTNEED: i32 = 4;
+    const MADV_SEQUENTIAL: i32 = 2;
+
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+    }
+
+    pub fn fadvise_willneed(file: &File, offset: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        // SAFETY: `fd` is an open file descriptor owned by `file`.
+        unsafe {
+            let _ = posix_fadvise(file.as_raw_fd(), offset as i64, len as i64, POSIX_FADV_WILLNEED);
+        }
+    }
+
+    pub fn fadvise_dontneed(file: &File, offset: usize, len: usize) {
+        // SAFETY: `fd` is an open file descriptor owned by `file`. `len == 0` means to EOF.
+        unsafe {
+            let _ = posix_fadvise(file.as_raw_fd(), offset as i64, len as i64, POSIX_FADV_DONTNEED);
+        }
+    }
+
+    pub fn fadvise_sequential(file: &File) {
+        // SAFETY: `fd` is an open file descriptor owned by `file`.
+        unsafe {
+            let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_SEQUENTIAL);
+        }
+    }
+
+    pub fn madvise_sequential(ptr: *const u8, len: usize) {
+        if len == 0 {
+            return;
+        }
+        // SAFETY: `ptr..ptr+len` is a valid read-only file mapping from `memmap2::Mmap`.
+        unsafe {
+            let _ = madvise(ptr as *mut std::ffi::c_void, len, MADV_SEQUENTIAL);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod os_hints {
+    use std::fs::File;
+    pub fn fadvise_willneed(_file: &File, _offset: usize, _len: usize) {}
+    pub fn fadvise_dontneed(_file: &File, _offset: usize, _len: usize) {}
+    pub fn fadvise_sequential(_file: &File) {}
+    pub fn madvise_sequential(_ptr: *const u8, _len: usize) {}
+}
+
+fn read_exact_at_file(file: &File, offset: usize, dst: &mut [u8]) -> std::io::Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(dst, offset as u64)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0usize;
+        while done < dst.len() {
+            let n = file.seek_read(&mut dst[done..], (offset + done) as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF in seek_read",
+                ));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+enum ShardBacking {
+    Mmap { mmap: Mmap, file: Arc<File> },
+    /// Pure file-descriptor streaming (no `mmap`): reads tensor ranges via lock-free `pread`
+    /// without mapping the whole model into virtual address space.
+    File { file: Arc<File>, len: usize },
     Owned(Vec<u8>),
 }
 
-impl Backing {
-    fn as_slice(&self) -> &[u8] {
+impl ShardBacking {
+    fn len(&self) -> usize {
         match self {
-            Self::Mmap(m) => m,
-            Self::Owned(v) => v,
+            Self::Mmap { mmap, .. } => mmap.len(),
+            Self::File { len, .. } => *len,
+            Self::Owned(v) => v.len(),
         }
     }
+
+    fn as_slice(&self) -> Option<&[u8]> {
+        match self {
+            Self::Mmap { mmap, .. } => Some(mmap),
+            Self::File { .. } => None,
+            Self::Owned(v) => Some(v),
+        }
+    }
+
+    fn is_streaming(&self) -> bool {
+        matches!(self, Self::File { .. })
+    }
+
+    fn read_exact_at(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Mmap { mmap, .. } => {
+                dst.copy_from_slice(&mmap[offset..offset + dst.len()]);
+                Ok(())
+            }
+            Self::File { file, .. } => {
+                read_exact_at_file(file, offset, dst).map_err(|e| Error::io(None, e))
+            }
+            Self::Owned(v) => {
+                dst.copy_from_slice(&v[offset..offset + dst.len()]);
+                Ok(())
+            }
+        }
+    }
+
+    fn advise_willneed(&self, offset: usize, len: usize) {
+        match self {
+            Self::Mmap { file, .. } | Self::File { file, .. } => {
+                os_hints::fadvise_willneed(file, offset, len);
+            }
+            Self::Owned(_) => {}
+        }
+    }
+
+    fn advise_dontneed(&self, offset: usize, len: usize) {
+        match self {
+            Self::Mmap { file, .. } | Self::File { file, .. } => {
+                os_hints::fadvise_dontneed(file, offset, len);
+            }
+            Self::Owned(_) => {}
+        }
+    }
+
+    fn advise_sequential(&self) {
+        match self {
+            Self::Mmap { mmap, file } => {
+                os_hints::fadvise_sequential(file);
+                os_hints::madvise_sequential(mmap.as_ptr(), mmap.len());
+            }
+            Self::File { file, .. } => {
+                os_hints::fadvise_sequential(file);
+            }
+            Self::Owned(_) => {}
+        }
+    }
+}
+
+/// Discover all sibling shard paths for a split GGUF named `<prefix>-NNNNN-of-MMMMM.gguf`.
+fn discover_shard_paths(path: &Path, split_count: u64) -> Option<Vec<PathBuf>> {
+    let fname = path.file_name()?.to_str()?;
+    let stem = fname.strip_suffix(".gguf")?;
+    let (before_of, count_str) = stem.rsplit_once("-of-")?;
+    if count_str.is_empty() || !count_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed_count: u64 = count_str.parse().ok()?;
+    if parsed_count != split_count || split_count < 2 {
+        return None;
+    }
+    let (prefix, idx_str) = before_of.rsplit_once('-')?;
+    if idx_str.is_empty() || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed_idx: u64 = idx_str.parse().ok()?;
+    if parsed_idx == 0 || parsed_idx > split_count {
+        return None;
+    }
+    let idx_w = idx_str.len();
+    let cnt_w = count_str.len();
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut paths = Vec::with_capacity(split_count as usize);
+    for k in 1..=split_count {
+        let candidate = dir.join(format!("{prefix}-{k:0idx_w$}-of-{split_count:0cnt_w$}.gguf"));
+        if !candidate.is_file() {
+            return None;
+        }
+        paths.push(candidate);
+    }
+    Some(paths)
 }
 
 /// Split-shard notice derived from metadata: `None` unless the file declares
@@ -226,9 +414,10 @@ fn gguf_split_notice(
     })
 }
 
-/// Parsed GGUF (v2/v3) file backed by an immutable memory map or owned byte buffer.
+/// Parsed GGUF (v2/v3) file or multi-shard set backed by memory maps, file-descriptor
+/// `pread` streams, or an owned byte buffer.
 pub struct Gguf {
-    backing: Backing,
+    shards: Vec<ShardBacking>,
     version: u32,
     alignment: usize,
     data_offset: usize,
@@ -252,80 +441,163 @@ pub struct SplitNotice {
     pub tensors_declared: Option<u64>,
 }
 
+enum HeaderSource<'a> {
+    Slice(&'a [u8]),
+    File {
+        reader: BufReader<&'a File>,
+        len: usize,
+    },
+}
+
 struct Cursor<'a> {
-    buf: &'a [u8],
+    src: HeaderSource<'a>,
     pos: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
+    fn from_slice(buf: &'a [u8]) -> Self {
+        Self {
+            src: HeaderSource::Slice(buf),
+            pos: 0,
+        }
     }
 
-    fn take(&mut self, n: usize) -> std::result::Result<&'a [u8], ParseError> {
+    fn from_file(file: &'a File, len: usize) -> Self {
+        Self {
+            src: HeaderSource::File {
+                reader: BufReader::with_capacity(256 * 1024, file),
+                len,
+            },
+            pos: 0,
+        }
+    }
+
+    fn total_len(&self) -> usize {
+        match &self.src {
+            HeaderSource::Slice(b) => b.len(),
+            HeaderSource::File { len, .. } => *len,
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.total_len().saturating_sub(self.pos)
+    }
+
+    fn read_fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let end = self
+            .pos
+            .checked_add(N)
+            .ok_or(ParseError::Overflow { context: "cursor" })?;
+        if end > self.total_len() {
+            return Err(ParseError::UnexpectedEof {
+                offset: self.pos,
+                needed: N,
+                available: self.remaining(),
+            }
+            .into());
+        }
+        let mut out = [0u8; N];
+        match &mut self.src {
+            HeaderSource::Slice(buf) => out.copy_from_slice(&buf[self.pos..end]),
+            HeaderSource::File { reader, .. } => {
+                reader.read_exact(&mut out).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                        Error::Parse(ParseError::UnexpectedEof {
+                            offset: self.pos,
+                            needed: N,
+                            available: self.remaining(),
+                        })
+                    } else {
+                        Error::io(None, e)
+                    }
+                })?;
+            }
+        }
+        self.pos = end;
+        Ok(out)
+    }
+
+    fn read_vec(&mut self, n: usize) -> Result<Vec<u8>> {
         let end = self
             .pos
             .checked_add(n)
             .ok_or(ParseError::Overflow { context: "cursor" })?;
-        if end > self.buf.len() {
+        if end > self.total_len() {
             return Err(ParseError::UnexpectedEof {
                 offset: self.pos,
                 needed: n,
-                available: self.buf.len().saturating_sub(self.pos),
-            });
+                available: self.remaining(),
+            }
+            .into());
         }
-        let s = &self.buf[self.pos..end];
+        let mut out = vec![0u8; n];
+        match &mut self.src {
+            HeaderSource::Slice(buf) => out.copy_from_slice(&buf[self.pos..end]),
+            HeaderSource::File { reader, .. } => {
+                reader.read_exact(&mut out).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                        Error::Parse(ParseError::UnexpectedEof {
+                            offset: self.pos,
+                            needed: n,
+                            available: self.remaining(),
+                        })
+                    } else {
+                        Error::io(None, e)
+                    }
+                })?;
+            }
+        }
         self.pos = end;
-        Ok(s)
+        Ok(out)
     }
 
-    fn u32(&mut self) -> std::result::Result<u32, ParseError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.read_fixed::<4>()?))
     }
 
-    fn u64(&mut self) -> std::result::Result<u64, ParseError> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.read_fixed::<8>()?))
     }
 
-    fn usize_len(&mut self, context: &'static str) -> std::result::Result<usize, ParseError> {
+    fn usize_len(&mut self, context: &'static str) -> Result<usize> {
         let v = self.u64()?;
-        usize::try_from(v).map_err(|_| ParseError::Overflow { context })
+        Ok(usize::try_from(v).map_err(|_| ParseError::Overflow { context })?)
     }
 
-    fn string_utf8(&mut self, context: &'static str) -> std::result::Result<String, ParseError> {
+    fn string_utf8(&mut self, context: &'static str) -> Result<String> {
         let n = self.usize_len(context)?;
         let offset = self.pos;
-        let bytes = self.take(n)?;
-        std::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|_| ParseError::InvalidUtf8 { context, offset })
+        let bytes = self.read_vec(n)?;
+        String::from_utf8(bytes).map_err(|_| ParseError::InvalidUtf8 { context, offset }.into())
     }
 
-    fn string_lossy(&mut self) -> std::result::Result<String, ParseError> {
+    fn string_lossy(&mut self) -> Result<String> {
         let n = self.usize_len("string value length")?;
-        Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
+        let bytes = self.read_vec(n)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    fn value(&mut self, ty: u32, depth: usize) -> std::result::Result<Value, ParseError> {
+    fn value(&mut self, ty: u32, depth: usize) -> Result<Value> {
         Ok(match ty {
-            0 => Value::U8(self.take(1)?[0]),
-            1 => Value::I8(self.take(1)?[0] as i8),
-            2 => Value::U16(u16::from_le_bytes(self.take(2)?.try_into().unwrap())),
-            3 => Value::I16(i16::from_le_bytes(self.take(2)?.try_into().unwrap())),
+            0 => Value::U8(self.read_fixed::<1>()?[0]),
+            1 => Value::I8(self.read_fixed::<1>()?[0] as i8),
+            2 => Value::U16(u16::from_le_bytes(self.read_fixed::<2>()?)),
+            3 => Value::I16(i16::from_le_bytes(self.read_fixed::<2>()?)),
             4 => Value::U32(self.u32()?),
             5 => Value::I32(self.u32()? as i32),
             6 => Value::F32(f32::from_bits(self.u32()?)),
-            7 => Value::Bool(self.take(1)?[0] != 0),
+            7 => Value::Bool(self.read_fixed::<1>()?[0] != 0),
             8 => Value::Str(self.string_lossy()?),
             9 => {
                 if depth >= MAX_ARRAY_DEPTH {
                     return Err(ParseError::NestingTooDeep {
                         max_depth: MAX_ARRAY_DEPTH,
-                    });
+                    }
+                    .into());
                 }
                 let et = self.u32()?;
                 if et > 12 {
-                    return Err(ParseError::UnknownValueType { tag: et });
+                    return Err(ParseError::UnknownValueType { tag: et }.into());
                 }
                 let n = self.usize_len("array length")?;
                 let mut v = Vec::with_capacity(n.min(self.remaining()).min(4096));
@@ -337,7 +609,7 @@ impl<'a> Cursor<'a> {
             10 => Value::U64(self.u64()?),
             11 => Value::I64(self.u64()? as i64),
             12 => Value::F64(f64::from_bits(self.u64()?)),
-            tag => return Err(ParseError::UnknownValueType { tag }),
+            tag => return Err(ParseError::UnknownValueType { tag }.into()),
         })
     }
 }
@@ -353,43 +625,199 @@ fn align_up(pos: usize, align: usize) -> std::result::Result<usize, ParseError> 
     }
 }
 
+struct ParsedShard {
+    backing: ShardBacking,
+    version: u32,
+    alignment: usize,
+    data_offset: usize,
+    meta: HashMap<String, Value>,
+    tensors: HashMap<String, TensorInfo>,
+    split: Option<SplitNotice>,
+}
+
 impl Gguf {
-    /// Open and validate a single-file GGUF (v2/v3) via read-only `mmap`.
+    /// Open and validate a GGUF (v2/v3) via read-only `mmap`.
+    /// If the file is part of a split set (`split.count > 1`) and all sibling shards are
+    /// present in the same directory (`<prefix>-00001-of-0000N.gguf`), loads and merges
+    /// the complete multi-shard model automatically.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_options(path.as_ref(), false)
+        Self::open_mode(path.as_ref(), false, false)
     }
 
-    /// Open and validate a GGUF (v2/v3) via read-only `mmap`, allowing split shards (`split.count > 1`).
+    /// Open and validate a GGUF (v2/v3) in pure file-descriptor (`pread`) streaming mode
+    /// without mapping the file into virtual address space. Automatically merges sibling
+    /// shards when opening a split GGUF.
+    pub fn open_streaming(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_mode(path.as_ref(), true, false)
+    }
+
+    /// Open an explicit list of GGUF shard paths and merge them into a single [`Gguf`].
+    pub fn open_shards<P: AsRef<Path>>(paths: &[P], streaming: bool) -> Result<Self> {
+        if paths.is_empty() {
+            return Err(ParseError::UnexpectedEof {
+                offset: 0,
+                needed: 4,
+                available: 0,
+            }
+            .into());
+        }
+        let mut parsed = Vec::with_capacity(paths.len());
+        for p in paths {
+            parsed.push(Self::open_single_shard(p.as_ref(), streaming)?);
+        }
+        if parsed.len() == 1 {
+            return Self::from_single_parsed(parsed.remove(0), false);
+        }
+        Self::merge_shards(parsed)
+    }
+
+    /// Open and validate a GGUF (v2/v3) via read-only `mmap`, allowing a single split shard
+    /// (`split.count > 1`) to be inspected in isolation.
     pub fn open_allow_split(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_options(path.as_ref(), true)
+        Self::open_mode(path.as_ref(), false, true)
     }
 
     /// Parse and validate a single-file GGUF (v2/v3) from an owned byte buffer.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        Self::parse(Backing::Owned(bytes), false)
+        let parsed = Self::parse_shard(ShardBacking::Owned(bytes))?;
+        Self::from_single_parsed(parsed, false)
     }
 
     /// Parse and validate a GGUF (v2/v3) from an owned byte buffer, allowing split shards.
     pub fn from_bytes_allow_split(bytes: Vec<u8>) -> Result<Self> {
-        Self::parse(Backing::Owned(bytes), true)
+        let parsed = Self::parse_shard(ShardBacking::Owned(bytes))?;
+        Self::from_single_parsed(parsed, true)
     }
 
-    fn open_with_options(path: &Path, allow_split: bool) -> Result<Self> {
+    fn open_single_shard(path: &Path, streaming: bool) -> Result<ParsedShard> {
         let file = File::open(path).map_err(|e| Error::io(Some(path.to_path_buf()), e))?;
-        // SAFETY: the model file is treated as immutable for the process lifetime.
-        let mmap =
-            unsafe { Mmap::map(&file) }.map_err(|e| Error::io(Some(path.to_path_buf()), e))?;
-        Self::parse(Backing::Mmap(mmap), allow_split)
+        let backing = if streaming {
+            let meta = file
+                .metadata()
+                .map_err(|e| Error::io(Some(path.to_path_buf()), e))?;
+            let len = usize::try_from(meta.len()).map_err(|_| ParseError::Overflow {
+                context: "file length",
+            })?;
+            ShardBacking::File {
+                file: Arc::new(file),
+                len,
+            }
+        } else {
+            // SAFETY: the model file is treated as immutable for the process lifetime.
+            let mmap =
+                unsafe { Mmap::map(&file) }.map_err(|e| Error::io(Some(path.to_path_buf()), e))?;
+            ShardBacking::Mmap {
+                mmap,
+                file: Arc::new(file),
+            }
+        };
+        Self::parse_shard(backing)
     }
 
-    fn parse(backing: Backing, allow_split: bool) -> Result<Self> {
-        let buf_len = backing.as_slice().len();
+    fn open_mode(path: &Path, streaming: bool, allow_split: bool) -> Result<Self> {
+        let first = Self::open_single_shard(path, streaming)?;
+        if !allow_split
+            && let Some(notice) = first.split
+            && notice.count > 1
+            && let Some(shard_paths) = discover_shard_paths(path, notice.count)
+        {
+            let mut shards = Vec::with_capacity(shard_paths.len());
+            let first_idx = notice.no as usize;
+            let mut first_opt = Some(first);
+            for (idx, sp) in shard_paths.iter().enumerate() {
+                if idx == first_idx
+                    && let Some(s) = first_opt.take()
+                {
+                    shards.push(s);
+                } else {
+                    shards.push(Self::open_single_shard(sp, streaming)?);
+                }
+            }
+            return Self::merge_shards(shards);
+        }
+        Self::from_single_parsed(first, allow_split)
+    }
+
+    fn from_single_parsed(parsed: ParsedShard, allow_split: bool) -> Result<Self> {
+        let gguf = Self {
+            shards: vec![parsed.backing],
+            version: parsed.version,
+            alignment: parsed.alignment,
+            data_offset: parsed.data_offset,
+            meta: parsed.meta,
+            tensors: parsed.tensors,
+            split: parsed.split,
+        };
+        if !allow_split
+            && let Some((split_no, split_count)) = gguf.split_info()
+            && split_count > 1
+        {
+            return Err(ValidationError::UnsupportedSplitFile {
+                split_no,
+                split_count,
+            }
+            .into());
+        }
+        Ok(gguf)
+    }
+
+    fn merge_shards(mut parsed: Vec<ParsedShard>) -> Result<Self> {
+        parsed.sort_by_key(|s| s.split.map_or(0, |n| n.no));
+        let expected_count = parsed.len() as u64;
+        for (idx, s) in parsed.iter().enumerate() {
+            if let Some(n) = s.split
+                && (n.count != expected_count || n.no != idx as u64)
+            {
+                return Err(ValidationError::UnsupportedSplitFile {
+                    split_no: n.no,
+                    split_count: n.count,
+                }
+                .into());
+            }
+        }
+        let version = parsed[0].version;
+        let alignment = parsed[0].alignment;
+        let data_offset = parsed[0].data_offset;
+        let mut meta = HashMap::new();
+        let mut tensors = HashMap::new();
+        let mut shards = Vec::with_capacity(parsed.len());
+        for (shard_idx, s) in parsed.into_iter().enumerate() {
+            if shard_idx == 0 {
+                meta = s.meta;
+            } else {
+                for (k, v) in s.meta {
+                    meta.entry(k).or_insert(v);
+                }
+            }
+            for (name, mut info) in s.tensors {
+                if tensors.contains_key(&name) {
+                    return Err(ParseError::DuplicateTensor { name }.into());
+                }
+                info.shard_idx = shard_idx;
+                tensors.insert(name, info);
+            }
+            shards.push(s.backing);
+        }
+        Ok(Self {
+            shards,
+            version,
+            alignment,
+            data_offset,
+            meta,
+            tensors,
+            split: None,
+        })
+    }
+
+    fn parse_shard(backing: ShardBacking) -> Result<ParsedShard> {
+        let buf_len = backing.len();
         let (version, alignment, data_offset, meta, tensors) = {
-            let mut c = Cursor {
-                buf: backing.as_slice(),
-                pos: 0,
+            let mut c = match &backing {
+                ShardBacking::Mmap { mmap, .. } => Cursor::from_slice(mmap),
+                ShardBacking::Owned(v) => Cursor::from_slice(v),
+                ShardBacking::File { file, len } => Cursor::from_file(file, *len),
             };
-            let magic: [u8; 4] = c.take(4)?.try_into().unwrap();
+            let magic = c.read_fixed::<4>()?;
             if &magic != b"GGUF" {
                 return Err(ParseError::InvalidMagic { found: magic }.into());
             }
@@ -505,6 +933,7 @@ impl Gguf {
                         ty,
                         offset,
                         nbytes,
+                        shard_idx: 0,
                     },
                 );
             }
@@ -512,28 +941,16 @@ impl Gguf {
             (version, alignment, data_offset, meta, tensors)
         };
 
-        let gguf = Self {
+        let split = gguf_split_notice(&meta, tensors.len());
+        Ok(ParsedShard {
             backing,
             version,
             alignment,
             data_offset,
-            split: gguf_split_notice(&meta, tensors.len()),
             meta,
             tensors,
-        };
-
-        if !allow_split
-            && let Some((split_no, split_count)) = gguf.split_info()
-            && split_count > 1
-        {
-            return Err(ValidationError::UnsupportedSplitFile {
-                split_no,
-                split_count,
-            }
-            .into());
-        }
-
-        Ok(gguf)
+            split,
+        })
     }
 
     /// GGUF format version (`2` or `3`).
@@ -551,9 +968,24 @@ impl Gguf {
         self.data_offset
     }
 
-    /// Total byte length of the backing file or buffer.
+    /// Total byte length across all backing shard files or buffers.
     pub fn file_len(&self) -> usize {
-        self.backing.as_slice().len()
+        self.shards.iter().map(ShardBacking::len).sum()
+    }
+
+    /// Total byte length across all shards as `u64`.
+    pub fn total_file_bytes(&self) -> u64 {
+        self.shards.iter().map(|s| s.len() as u64).sum()
+    }
+
+    /// Number of backing shard files (`1` for single-file GGUFs).
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// `true` when opened in file-descriptor (`pread`) streaming mode without `mmap`.
+    pub fn is_streaming(&self) -> bool {
+        self.shards.iter().any(ShardBacking::is_streaming)
     }
 
     /// `(split.no, split.count)` if `split.count` metadata is present.
@@ -811,20 +1243,134 @@ impl Gguf {
         Ok(())
     }
 
-    /// Raw encoded bytes for `info`.
+    /// Raw encoded bytes for `info` (requires mmap or owned backing; use [`Self::read_tensor_bytes`]
+    /// or [`Self::read_range_into`] when opened via [`Self::open_streaming`]).
     pub fn bytes(&self, info: &TensorInfo) -> &[u8] {
-        &self.backing.as_slice()[info.offset..info.offset + info.nbytes]
+        let slice = self.shards[info.shard_idx]
+            .as_slice()
+            .expect("Gguf::bytes called on a file-streamed GGUF; use read_tensor_bytes/read_range_into");
+        &slice[info.offset..info.offset + info.nbytes]
+    }
+
+    /// Return a borrowed slice of `info` when backed by mmap/memory, or `None` when file-streamed.
+    pub fn bytes_slice(&self, info: &TensorInfo) -> Option<&[u8]> {
+        self.shards[info.shard_idx]
+            .as_slice()
+            .map(|s| &s[info.offset..info.offset + info.nbytes])
+    }
+
+    /// Read `[rel_offset .. rel_offset + dst.len()]` of tensor `info` into `dst`.
+    /// Uses lock-free positional `pread` when backed by a file descriptor.
+    pub fn read_range_into(
+        &self,
+        info: &TensorInfo,
+        rel_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        let end = rel_offset
+            .checked_add(dst.len())
+            .ok_or(ParseError::Overflow {
+                context: "tensor slice read",
+            })?;
+        if end > info.nbytes {
+            return Err(ParseError::TensorOutOfBounds {
+                name: info.name.clone(),
+                offset: info.offset.saturating_add(rel_offset),
+                nbytes: dst.len(),
+                file_len: self.shards[info.shard_idx].len(),
+            }
+            .into());
+        }
+        self.shards[info.shard_idx].read_exact_at(info.offset + rel_offset, dst)
+    }
+
+    /// Return `[rel_offset .. rel_offset + len]` of tensor `info` zero-copy when mmap'd,
+    /// or freshly read via `pread` when file-streamed.
+    pub fn read_tensor_bytes(
+        &self,
+        info: &TensorInfo,
+        rel_offset: usize,
+        len: usize,
+    ) -> Result<Cow<'_, [u8]>> {
+        let end = rel_offset.checked_add(len).ok_or(ParseError::Overflow {
+            context: "tensor slice read",
+        })?;
+        if end > info.nbytes {
+            return Err(ParseError::TensorOutOfBounds {
+                name: info.name.clone(),
+                offset: info.offset.saturating_add(rel_offset),
+                nbytes: len,
+                file_len: self.shards[info.shard_idx].len(),
+            }
+            .into());
+        }
+        if let Some(slice) = self.shards[info.shard_idx].as_slice() {
+            Ok(Cow::Borrowed(
+                &slice[info.offset + rel_offset..info.offset + end],
+            ))
+        } else {
+            let mut buf = vec![0u8; len];
+            self.shards[info.shard_idx].read_exact_at(info.offset + rel_offset, &mut buf)?;
+            Ok(Cow::Owned(buf))
+        }
+    }
+
+    /// Return all bytes of tensor `info` zero-copy when mmap'd, or via `pread` when file-streamed.
+    pub fn read_tensor_all(&self, info: &TensorInfo) -> Result<Cow<'_, [u8]>> {
+        self.read_tensor_bytes(info, 0, info.nbytes)
+    }
+
+    /// Advise the OS to asynchronously read ahead `[rel_offset .. rel_offset + len]` of `info`.
+    pub fn advise_willneed(&self, info: &TensorInfo, rel_offset: usize, len: usize) {
+        if rel_offset >= info.nbytes {
+            return;
+        }
+        let clamped = len.min(info.nbytes - rel_offset);
+        self.shards[info.shard_idx].advise_willneed(info.offset + rel_offset, clamped);
+    }
+
+    /// Advise the OS that clean cached pages for `[rel_offset .. rel_offset + len]` of `info`
+    /// may be evicted from the page cache.
+    pub fn advise_dontneed(&self, info: &TensorInfo, rel_offset: usize, len: usize) {
+        if rel_offset >= info.nbytes {
+            return;
+        }
+        let clamped = len.min(info.nbytes - rel_offset);
+        self.shards[info.shard_idx].advise_dontneed(info.offset + rel_offset, clamped);
+    }
+
+    /// Advise the OS to read ahead sequentially across all shard files (prevents Linux
+    /// read-ahead collapse when mapped models exceed page cache).
+    pub fn advise_sequential(&self) {
+        for s in &self.shards {
+            s.advise_sequential();
+        }
+    }
+
+    /// Advise the OS that clean page cache pages across all shards may be dropped.
+    pub fn advise_drop_all(&self) {
+        for s in &self.shards {
+            s.advise_dontneed(0, 0);
+        }
     }
 
     /// Dequantize tensor `info` into a `Vec<f32>`.
     pub fn dequant_tensor(&self, info: &TensorInfo) -> std::result::Result<Vec<f32>, LayoutError> {
-        dequant_to_vec(info.ty, self.bytes(info), info.numel() as usize)
+        let raw = self.read_tensor_all(info).map_err(|_| {
+            LayoutError::BufferLengthMismatch {
+                ty: info.ty,
+                expected_bytes: info.nbytes,
+                actual_bytes: 0,
+            }
+        })?;
+        dequant_to_vec(info.ty, &raw, info.numel() as usize)
     }
 
     /// Look up tensor `name` and dequantize it into a `Vec<f32>`.
     pub fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
         let info = self.tensor(name)?;
-        Ok(self.dequant_tensor(info)?)
+        let raw = self.read_tensor_all(info)?;
+        Ok(dequant_to_vec(info.ty, &raw, info.numel() as usize)?)
     }
 
     /// Start a strict tensor-consumption session that flags unconsumed tensors on [`TensorSession::finish`].
@@ -1500,5 +2046,87 @@ mod tests {
             g.tensor("nope.weight"),
             Err(ValidationError::MissingTensor { .. })
         ));
+    }
+
+    #[test]
+    fn multi_shard_auto_discovery_and_streaming_io() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "burn_vllm_sharded_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("model-00001-of-00002.gguf");
+        let p2 = dir.join("model-00002-of-00002.gguf");
+
+        let mut b1 = GgufBuilder::new(3);
+        b1.add_meta_str("general.architecture", "test_arch");
+        b1.add_meta_u32("split.no", 0);
+        b1.add_meta_u32("split.count", 2);
+        b1.add_meta_u32("split.tensors.count", 2);
+        let a_vals = [1.5f32, -2.5, 3.25, 4.0];
+        let a_bytes: Vec<u8> = a_vals.iter().flat_map(|f| f.to_le_bytes()).collect();
+        b1.add_tensor(b"blk.0.a.weight", &[4], GgmlType::F32, a_bytes.clone());
+
+        let mut b2 = GgufBuilder::new(3);
+        b2.add_meta_u32("split.no", 1);
+        b2.add_meta_u32("split.count", 2);
+        b2.add_meta_u32("split.tensors.count", 2);
+        let b_vals = [10.0f32, 20.0, 30.0, 40.0];
+        let b_bytes: Vec<u8> = b_vals.iter().flat_map(|f| f.to_le_bytes()).collect();
+        b2.add_tensor(b"blk.1.b.weight", &[4], GgmlType::F32, b_bytes.clone());
+
+        std::fs::write(&p1, b1.build()).unwrap();
+        // Before shard 2 exists, strict open must fail with UnsupportedSplitFile.
+        assert!(matches!(
+            Gguf::open(&p1),
+            Err(Error::Validation(ValidationError::UnsupportedSplitFile {
+                split_no: 0,
+                split_count: 2
+            }))
+        ));
+
+        std::fs::write(&p2, b2.build()).unwrap();
+
+        // Both mmap open (from shard 1 or shard 2) and streaming open merge both shards.
+        for g in [
+            Gguf::open(&p1).unwrap(),
+            Gguf::open(&p2).unwrap(),
+            Gguf::open_streaming(&p1).unwrap(),
+        ] {
+            assert_eq!(g.shard_count(), 2);
+            assert!(g.split().is_none());
+            assert_eq!(g.architecture().unwrap(), "test_arch");
+            assert_eq!(g.read_f32("blk.0.a.weight").unwrap(), a_vals);
+            assert_eq!(g.read_f32("blk.1.b.weight").unwrap(), b_vals);
+
+            let tb = g.tensor("blk.1.b.weight").unwrap();
+            assert_eq!(tb.shard_idx, 1);
+            let mut slice_buf = [0u8; 8];
+            g.read_range_into(tb, 4, &mut slice_buf).unwrap();
+            assert_eq!(&slice_buf, &b_bytes[4..12]);
+            assert_eq!(g.read_tensor_bytes(tb, 8, 8).unwrap().as_ref(), &b_bytes[8..16]);
+
+            // Out-of-bounds slice read must return TensorOutOfBounds.
+            assert!(matches!(
+                g.read_range_into(tb, 12, &mut slice_buf),
+                Err(Error::Parse(ParseError::TensorOutOfBounds { .. }))
+            ));
+
+            // OS page-cache hints are safe no-ops/advisories on valid tensors.
+            g.advise_sequential();
+            g.advise_willneed(tb, 0, tb.nbytes);
+            g.advise_dontneed(tb, 0, tb.nbytes);
+            g.advise_drop_all();
+        }
+
+        let gs = Gguf::open_streaming(&p1).unwrap();
+        assert!(gs.is_streaming());
+        assert!(gs.bytes_slice(gs.tensor("blk.0.a.weight").unwrap()).is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
