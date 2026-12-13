@@ -54,12 +54,19 @@ impl Prof {
 use crate::cpu_moe::{self, CpuDecodeJob, CpuExpertJob};
 use crate::gpu::{Buf, Gpu, QWeight};
 use crate::kernels::{MOE_DESC, MOE_MAXM};
+use crate::prefetch::{DiskPrefetcher, LayerExpertLayout, PrefetchPriority, RouterLookahead};
 use crate::quant::{self, fmt};
 use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, RadixTree};
+use crate::tier::{
+    self, AdaptPolicy, ExpertBytes, RamExpertCache, TierSource, auto_vram_reserve,
+    choose_expert_slots, gpu_expert_slice_bytes, gpu_tensor_bytes, host_available_ram,
+    plan_ram_expert_budget, should_drop_page_cache,
+};
 use anyhow::{Context, Result, bail, ensure};
 use lm_loader::{Gguf, TensorInfo, TensorSession, ValidationError};
 use rayon::prelude::*;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 pub use lm_loader::Qwen35Config as Config;
@@ -171,18 +178,97 @@ impl ExpertTensor {
         }
     }
 
-    fn raw<'a>(&self, g: &'a Gguf, e: usize) -> &'a [u8] {
-        let all = g.bytes(&self.info);
-        &all[e * self.expert_bytes..(e + 1) * self.expert_bytes]
-    }
-
     fn arg(&self) -> (&Buf, &Buf) {
         (&self.w0, &self.w1)
     }
 }
 
-/// Expert residency for one layer: either all experts resident (slot = expert id) or
-/// an LRU cache of `slots` experts refilled from the mmap'd GGUF on demand.
+/// Lock-free tier telemetry counters updated from overlapped CPU/host threads and folded
+/// into [`Stats`] on read/sync.
+#[derive(Default)]
+struct TierCounters {
+    ram_hits: AtomicU64,
+    prefetch_hits: AtomicU64,
+    disk_reads: AtomicU64,
+    disk_bytes: AtomicU64,
+}
+
+impl TierCounters {
+    fn record(&self, src: TierSource, bytes: usize) {
+        match src {
+            TierSource::Ram => {
+                self.ram_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            TierSource::Prefetch => {
+                self.ram_hits.fetch_add(1, Ordering::Relaxed);
+                self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            TierSource::Disk => {
+                self.disk_reads.fetch_add(1, Ordering::Relaxed);
+                self.disk_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn flush_into(&self, stats: &mut Stats) {
+        stats.ram_hits += self.ram_hits.swap(0, Ordering::Relaxed);
+        stats.prefetch_hits += self.prefetch_hits.swap(0, Ordering::Relaxed);
+        stats.disk_reads += self.disk_reads.swap(0, Ordering::Relaxed);
+        stats.disk_bytes += self.disk_bytes.swap(0, Ordering::Relaxed);
+    }
+}
+
+/// One shared transient GPU buffer set for streaming missed experts during large-batch
+/// prefill without evicting hot cached decode experts (and enabling `slots == 0`).
+struct StageBufSet {
+    gate_w0: Buf,
+    gate_w1: Buf,
+    up_w0: Buf,
+    up_w1: Buf,
+    down_w0: Buf,
+    down_w1: Buf,
+}
+
+/// Double-buffered ping-pong staging ring shared across all MoE layers for prefill.
+struct PrefillStage {
+    slots: usize,
+    sets: [StageBufSet; 2],
+}
+
+impl PrefillStage {
+    fn new(gpu: &Gpu, moes: &[MoeW], slots: usize) -> Self {
+        let mut max_g0 = 1usize;
+        let mut max_g1 = 1usize;
+        let mut max_u0 = 1usize;
+        let mut max_u1 = 1usize;
+        let mut max_d0 = 1usize;
+        let mut max_d1 = 1usize;
+        for m in moes {
+            let e = &m.experts;
+            max_g0 = max_g0.max(e.gate.w0_per);
+            max_g1 = max_g1.max(e.gate.w1_per);
+            max_u0 = max_u0.max(e.up.w0_per);
+            max_u1 = max_u1.max(e.up.w1_per);
+            max_d0 = max_d0.max(e.down.w0_per);
+            max_d1 = max_d1.max(e.down.w1_per);
+        }
+        let alloc_set = || StageBufSet {
+            gate_w0: gpu.alloc(max_g0 * slots),
+            gate_w1: gpu.alloc((max_g1 * slots).max(1)),
+            up_w0: gpu.alloc(max_u0 * slots),
+            up_w1: gpu.alloc((max_u1 * slots).max(1)),
+            down_w0: gpu.alloc(max_d0 * slots),
+            down_w1: gpu.alloc((max_d1 * slots).max(1)),
+        };
+        let sets = gpu
+            .client
+            .memory_persistent_allocation((), |_| [alloc_set(), alloc_set()]);
+        Self { slots, sets }
+    }
+}
+
+/// Expert residency for one layer: either all experts resident (slot = expert id), an
+/// adaptive decayed-frequency LRU/LFU cache of `slots` experts, or `0` slots (100% CPU/streamed).
 struct ExpertStore {
     gate: ExpertTensor,
     up: ExpertTensor,
@@ -191,12 +277,65 @@ struct ExpertStore {
     slot_of: Vec<i32>,
     expert_in: Vec<i32>,
     stamp: Vec<u64>,
-    freq: Vec<u32>,
+    freq: Vec<f32>,
+    decay_ticks: u64,
 }
 
 impl ExpertStore {
     fn resident(&self, n_experts: usize) -> bool {
         self.slots == n_experts
+    }
+
+    fn expert_bytes(&self) -> [usize; 3] {
+        [
+            self.gate.expert_bytes,
+            self.up.expert_bytes,
+            self.down.expert_bytes,
+        ]
+    }
+
+    fn record_use(&mut self, e: usize, count: usize, policy: &AdaptPolicy) {
+        self.freq[e] += count as f32;
+        self.decay_ticks += 1;
+        if policy.decay_every > 0 && self.decay_ticks >= policy.decay_every {
+            self.decay_ticks = 0;
+            let d = policy.decay;
+            for f in &mut self.freq {
+                *f *= d;
+            }
+        }
+    }
+
+    fn read_expert<'a>(
+        &self,
+        li: usize,
+        e: usize,
+        gguf: &'a Gguf,
+        ram_cache: &RamExpertCache,
+        drop_page_cache: bool,
+        counters: &TierCounters,
+    ) -> Result<ExpertBytes<'a>> {
+        let (bytes, src, disk_b) = ram_cache.get_or_read(
+            gguf,
+            li,
+            e,
+            &self.gate.info,
+            &self.up.info,
+            &self.down.info,
+            self.expert_bytes(),
+            drop_page_cache,
+        )?;
+        counters.record(src, disk_b);
+        Ok(bytes)
+    }
+
+    fn advise_willneed_experts(&self, g: &Gguf, count: usize) {
+        if count == 0 {
+            return;
+        }
+        g.advise_willneed(&self.gate.info, 0, count * self.gate.expert_bytes);
+        g.advise_willneed(&self.up.info, 0, count * self.up.expert_bytes);
+        g.advise_willneed(&self.down.info, 0, count * self.down.expert_bytes);
     }
 
     /// Update both directions of the residency map in one place. The previous occupant of
@@ -224,29 +363,71 @@ impl ExpertStore {
         }));
     }
 
-    /// Load experts `(expert, slot)` into their slots: repack in parallel on the host,
-    /// then enqueue the device writes (stream-ordered with earlier kernels). Batches are
-    /// bounded so the pinned staging they need stays small.
-    fn load_many(&mut self, gpu: &Gpu, g: &Gguf, list: &[(usize, usize)]) {
+    /// Load experts `(expert, slot)` into their slots: read from disk/RAM and repack in
+    /// parallel on the host, then enqueue the device writes (stream-ordered with earlier
+    /// kernels). Batches are bounded so the staging memory stays small.
+    /// Load experts `(expert, slot)` directly from disk/mmap into VRAM without polluting
+    /// the host-RAM complement cache (`RamExpertCache` is reserved for non-VRAM experts).
+    fn load_many_direct(
+        &mut self,
+        gpu: &Gpu,
+        g: &Gguf,
+        drop_page_cache: bool,
+        list: &[(usize, usize)],
+    ) -> Result<()> {
+        if list.is_empty() {
+            return Ok(());
+        }
         let tensors = [&self.gate, &self.up, &self.down];
+        let eb = self.expert_bytes();
         for batch in list.chunks(16) {
-            let packed: Vec<(usize, usize, quant::Packed)> = batch
+            let packed: Result<Vec<(usize, [quant::Packed; 3])>> = batch
                 .par_iter()
-                .flat_map_iter(|&(e, slot)| (0..3).map(move |ti| (e, slot, ti)))
-                .map(|(e, slot, ti)| {
-                    (
+                .map(|&(e, slot)| {
+                    if !drop_page_cache
+                        && let (Some(gs), Some(us), Some(ds)) = (
+                            g.bytes_slice(&self.gate.info),
+                            g.bytes_slice(&self.up.info),
+                            g.bytes_slice(&self.down.info),
+                        )
+                    {
+                        return Ok((
+                            slot,
+                            [
+                                quant::repack(self.gate.info.ty, &gs[e * eb[0]..(e + 1) * eb[0]]),
+                                quant::repack(self.up.info.ty, &us[e * eb[1]..(e + 1) * eb[1]]),
+                                quant::repack(self.down.info.ty, &ds[e * eb[2]..(e + 1) * eb[2]]),
+                            ],
+                        ));
+                    }
+                    let blob = tier::ExpertBlob::read_from_gguf(
+                        g,
+                        &self.gate.info,
+                        &self.up.info,
+                        &self.down.info,
+                        e,
+                        eb,
+                        drop_page_cache,
+                    )?;
+                    Ok((
                         slot,
-                        ti,
-                        quant::repack(tensors[ti].info.ty, tensors[ti].raw(g, e)),
-                    )
+                        [
+                            quant::repack(self.gate.info.ty, blob.gate()),
+                            quant::repack(self.up.info.ty, blob.up()),
+                            quant::repack(self.down.info.ty, blob.down()),
+                        ],
+                    ))
                 })
                 .collect();
-            let mut writes = Vec::with_capacity(packed.len() * 2);
-            for (slot, ti, p) in packed {
-                let t = tensors[ti];
-                writes.push((&t.w0, slot * t.w0_per, p.w0));
-                if t.w1_per > 0 {
-                    writes.push((&t.w1, slot * t.w1_per, p.w1));
+            let packed = packed?;
+            let mut writes = Vec::with_capacity(packed.len() * 6);
+            for (slot, ps) in packed {
+                for (ti, p) in ps.into_iter().enumerate() {
+                    let t = tensors[ti];
+                    writes.push((&t.w0, slot * t.w0_per, p.w0));
+                    if t.w1_per > 0 {
+                        writes.push((&t.w1, slot * t.w1_per, p.w1));
+                    }
                 }
             }
             gpu.write_many(writes);
@@ -255,15 +436,25 @@ impl ExpertStore {
             self.occupy(e, slot);
         }
         self.debug_assert_residency();
+        Ok(())
     }
 
     /// Repack a single expert on the host (for overlapped promotion before enqueueing DMA).
-    fn repack_one(&self, g: &Gguf, e: usize) -> [quant::Packed; 3] {
-        [
-            quant::repack(self.gate.info.ty, self.gate.raw(g, e)),
-            quant::repack(self.up.info.ty, self.up.raw(g, e)),
-            quant::repack(self.down.info.ty, self.down.raw(g, e)),
-        ]
+    fn repack_one(
+        &self,
+        li: usize,
+        g: &Gguf,
+        ram_cache: &RamExpertCache,
+        drop_page_cache: bool,
+        counters: &TierCounters,
+        e: usize,
+    ) -> Result<[quant::Packed; 3]> {
+        let raw = self.read_expert(li, e, g, ram_cache, drop_page_cache, counters)?;
+        Ok([
+            quant::repack(self.gate.info.ty, raw.gate()),
+            quant::repack(self.up.info.ty, raw.up()),
+            quant::repack(self.down.info.ty, raw.down()),
+        ])
     }
 
     /// Enqueue device writes for a pre-repacked expert and update slot residency tables.
@@ -316,7 +507,7 @@ struct Layer {
 pub struct Model {
     pub cfg: Config,
     pub gpu: Gpu,
-    gguf: Gguf,
+    gguf: Arc<Gguf>,
     layers: Vec<Layer>,
     /// Per-layer routed-MoE weights (empty for dense models).
     moes: Vec<MoeW>,
@@ -329,6 +520,20 @@ pub struct Model {
     pub kv_pool: KvPool,
     pub radix: RadixTree,
     attn_idx: Vec<Option<usize>>,
+    /// Bounded host-RAM expert cache (Tier 1) shared with the background disk prefetcher.
+    ram_cache: Arc<RamExpertCache>,
+    /// Background 2-priority disk I/O prefetcher (Tier 2 -> Tier 1 / OS page cache).
+    prefetcher: DiskPrefetcher,
+    /// CPU-side FP32 router weights for next-layer lookahead prediction.
+    lookahead: RouterLookahead,
+    /// Adaptive VRAM expert replacement policy (exponential decay + anti-thrashing).
+    adapt_policy: AdaptPolicy,
+    /// Shared double-buffered GPU staging ring for large-batch prefill expert streaming.
+    prefill_stage: Option<PrefillStage>,
+    /// Advise `POSIX_FADV_DONTNEED` after streaming disk reads so OS page cache stays bounded.
+    drop_page_cache: bool,
+    /// Lock-free tier counters merged into `self.stats`.
+    tier_counters: TierCounters,
     /// Rows at or above which dense layers dequantize + use the tiled GEMM.
     pub gemm_min_m: usize,
     clock: u64,
@@ -370,6 +575,10 @@ struct MoeJob {
 pub struct Stats {
     pub expert_hits: u64,
     pub expert_misses: u64,
+    pub ram_hits: u64,
+    pub prefetch_hits: u64,
+    pub disk_reads: u64,
+    pub disk_bytes: u64,
     pub promotions: u64,
     /// Host time spent repacking + enqueueing expert uploads.
     pub upload_secs: f64,
@@ -384,6 +593,10 @@ impl Stats {
         Stats {
             expert_hits: self.expert_hits - earlier.expert_hits,
             expert_misses: self.expert_misses - earlier.expert_misses,
+            ram_hits: self.ram_hits - earlier.ram_hits,
+            prefetch_hits: self.prefetch_hits - earlier.prefetch_hits,
+            disk_reads: self.disk_reads - earlier.disk_reads,
+            disk_bytes: self.disk_bytes - earlier.disk_bytes,
             promotions: self.promotions - earlier.promotions,
             upload_secs: self.upload_secs - earlier.upload_secs,
             route_sync_secs: self.route_sync_secs - earlier.route_sync_secs,
@@ -395,28 +608,62 @@ impl Stats {
     pub fn summary(&self) -> Option<String> {
         let lookups = self.expert_hits + self.expert_misses;
         (lookups > 0).then(|| {
-            format!(
-                "{} lookups, hit rate {:.1}%, cpu {:.2}s, upload {:.2}s ({} promos), routing sync {:.2}s",
+            let mut s = format!(
+                "{} lookups, vram {:.1}%",
                 lookups,
                 100.0 * self.expert_hits as f64 / lookups as f64,
-                self.cpu_secs,
-                self.upload_secs,
-                self.promotions,
-                self.route_sync_secs
-            )
+            );
+            if self.ram_hits > 0 || self.disk_reads > 0 {
+                s += &format!(
+                    ", ram {} (pf {}), disk {} ({:.1} MiB)",
+                    self.ram_hits,
+                    self.prefetch_hits,
+                    self.disk_reads,
+                    self.disk_bytes as f64 / (1u64 << 20) as f64,
+                );
+            }
+            s += &format!(
+                ", cpu {:.2}s, upload {:.2}s ({} promos), routing sync {:.2}s",
+                self.cpu_secs, self.upload_secs, self.promotions, self.route_sync_secs
+            );
+            s
         })
     }
 }
 
 pub struct LoadOptions {
-    /// Expert slots per layer; `None` = fit to the VRAM budget.
+    /// Expert slots per layer; `None` = fit to the VRAM budget (`0` allowed on low VRAM).
     pub expert_slots: Option<usize>,
     /// VRAM budget in bytes for weights + cache (None = device-reported total).
     pub vram_budget: Option<u64>,
+    /// Host RAM budget in bytes for the RAM expert cache (`None` = auto from available RAM;
+    /// `Some(0)` = pure disk streaming).
+    pub ram_budget: Option<u64>,
+    /// Drop clean OS page cache behind streamed disk reads (`None` = auto when model > RAM).
+    pub drop_page_cache: Option<bool>,
+    /// Background disk I/O prefetcher threads (`0` disables async prefetch & router lookahead).
+    pub prefetch_threads: usize,
+    /// Skip eager startup preload of VRAM expert slots (fill lazily on demand).
+    pub lazy_experts: bool,
     pub max_ctx: usize,
     /// Draft tokens per speculative step (0 = no speculative decoding); sizes the
     /// rollback snapshots reserved in VRAM.
     pub spec_k: usize,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self {
+            expert_slots: None,
+            vram_budget: None,
+            ram_budget: None,
+            drop_page_cache: None,
+            prefetch_threads: 4,
+            lazy_experts: false,
+            max_ctx: 8192,
+            spec_k: 0,
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -458,7 +705,8 @@ pub struct State {
 
 fn upload_weight(gpu: &Gpu, session: &mut TensorSession<'_>, name: &str) -> Result<QWeight> {
     let t = session.take_with_rank(name, 2)?;
-    let p = quant::repack(t.ty, session.gguf().bytes(t));
+    let raw = session.gguf().read_tensor_all(t)?;
+    let p = quant::repack(t.ty, &raw);
     Ok(QWeight {
         fmt: p.fmt,
         k: t.dims[0] as usize,
@@ -501,7 +749,8 @@ fn try_upload_concat_weights(
     let mut total_n = 0usize;
     let has_per_block_w1 = matches!(f, fmt::Q8_0 | fmt::MXFP4);
     for t in infos {
-        let p = quant::repack(t.ty, session.gguf().bytes(t));
+        let raw = session.gguf().read_tensor_all(t)?;
+        let p = quant::repack(t.ty, &raw);
         w0.extend_from_slice(&p.w0);
         if has_per_block_w1 {
             w1.extend_from_slice(&p.w1);
@@ -536,23 +785,26 @@ impl Model {
         let g = &gguf;
         let blk = |i: usize, s: &str| format!("blk.{i}.{s}");
 
-        // Size the expert pools before allocating anything.
-        let mut expert_bytes_layer = 0usize;
-        let mut dense_bytes = 0usize;
+        // Size the expert pools and RAM/disk tiers using exact GPU-layout byte sizes.
+        let mut expert_gpu_bytes_all = 0usize;
+        let mut expert_raw_bytes_all = 0u64;
+        let mut dense_gpu_bytes = 0usize;
         let mtp_prefix = format!("blk.{}.", cfg.n_layers);
         for t in g.tensors.values() {
             let is_mtp = cfg.n_mtp > 0 && t.name.starts_with(&mtp_prefix);
             if t.name.contains("_exps.") {
-                // The MTP block's experts stay in RAM (CPU-computed), never on the card.
-                if !is_mtp {
-                    expert_bytes_layer += t.nbytes;
+                expert_raw_bytes_all += t.nbytes as u64;
+                // The MTP block's experts stay in RAM/disk (CPU-computed), never on the card.
+                if !is_mtp && cfg.n_experts > 0 {
+                    let per_numel = (t.numel() as usize) / cfg.n_experts;
+                    expert_gpu_bytes_all += gpu_expert_slice_bytes(t.ty, per_numel) * cfg.n_experts;
                 }
             } else if t.name != "token_embd.weight" {
-                dense_bytes += t.nbytes;
+                dense_gpu_bytes += gpu_tensor_bytes(t.ty, t.numel() as usize);
             }
         }
-        let expert_bytes_per = if cfg.n_experts > 0 {
-            expert_bytes_layer / (cfg.n_layers * cfg.n_experts)
+        let expert_gpu_per_slot_all_layers = if cfg.n_experts > 0 {
+            expert_gpu_bytes_all / cfg.n_experts
         } else {
             0
         };
@@ -571,34 +823,84 @@ impl Model {
         } else {
             total_vram
         };
-        // GPU layouts carry a little padding; scratch for a 512-token prefill chunk.
         // Speculative decoding keeps per-token GDN state snapshots for rollback.
         let gdn_layers = cfg.n_layers - cfg.n_layers / cfg.full_attn_interval;
         let snap_bytes = opts.spec_k
             * gdn_layers
             * (cfg.ssm_nv * cfg.ssm_dk * cfg.ssm_dk + (cfg.conv_k - 1) * cfg.conv_dim())
             * 4;
-        let reserve = (dense_bytes as f64 * 1.08) as usize + kv_bytes + snap_bytes + (640 << 20);
+        let scratch_reserve = auto_vram_reserve(total_vram as u64) as usize;
+        // Reserve room for the shared 2x8 prefill staging ring when not all experts fit.
+        let stage_slots = if cfg.n_experts > 0 {
+            8usize.min(cfg.n_experts)
+        } else {
+            0
+        };
+        let stage_bytes = if cfg.n_experts > 0 && cfg.n_layers > 0 {
+            (expert_gpu_per_slot_all_layers / cfg.n_layers) * stage_slots * 2
+        } else {
+            0
+        };
+        let base_reserve =
+            (dense_gpu_bytes as f64 * 1.03) as usize + kv_bytes + snap_bytes + scratch_reserve;
         let slots = if cfg.n_experts == 0 {
             0
         } else {
-            match opts.expert_slots {
-                Some(s) => s.clamp(cfg.topk, cfg.n_experts),
-                None => {
-                    let avail = effective_vram.saturating_sub(reserve);
-                    let per_slot = (expert_bytes_per as f64 * 1.08) as usize * cfg.n_layers;
-                    (avail / per_slot).clamp(cfg.topk, cfg.n_experts)
-                }
+            let full_avail = effective_vram.saturating_sub(base_reserve);
+            let tentative = choose_expert_slots(
+                full_avail,
+                expert_gpu_per_slot_all_layers,
+                cfg.n_experts,
+                opts.expert_slots,
+            );
+            if tentative < cfg.n_experts && opts.expert_slots.is_none() {
+                let avail_with_stage = effective_vram.saturating_sub(base_reserve + stage_bytes);
+                choose_expert_slots(
+                    avail_with_stage,
+                    expert_gpu_per_slot_all_layers,
+                    cfg.n_experts,
+                    None,
+                )
+            } else {
+                tentative
             }
         };
+        let avail_ram = host_available_ram();
+        let vram_expert_raw_bytes = if cfg.n_experts > 0 {
+            (expert_raw_bytes_all * slots as u64) / cfg.n_experts as u64
+        } else {
+            0
+        };
+        let ram_budget = if slots < cfg.n_experts {
+            plan_ram_expert_budget(
+                opts.ram_budget,
+                avail_ram,
+                expert_raw_bytes_all,
+                vram_expert_raw_bytes,
+            )
+        } else {
+            0
+        };
+        let drop_page_cache = should_drop_page_cache(
+            opts.drop_page_cache.unwrap_or(false),
+            g.total_file_bytes(),
+            avail_ram,
+        );
+        let drop_page_cache = opts.drop_page_cache.unwrap_or(drop_page_cache);
+        if drop_page_cache || g.is_streaming() {
+            g.advise_sequential();
+        }
         eprintln!(
-            "vram budget {:.2} GiB: dense {:.2} GiB, kv {:.2} GiB, experts {}/{} slots per layer ({:.2} GiB)",
+            "vram budget {:.2} GiB: dense {:.2} GiB, kv {:.2} GiB, experts {}/{} slots/layer ({:.2} GiB), ram cache {:.2} GiB, io {} (drop_pc={})",
             total_vram as f64 / (1u64 << 30) as f64,
-            dense_bytes as f64 / (1u64 << 30) as f64,
+            dense_gpu_bytes as f64 / (1u64 << 30) as f64,
             kv_bytes as f64 / (1u64 << 30) as f64,
             slots,
             cfg.n_experts,
-            (slots * expert_bytes_per * cfg.n_layers) as f64 / (1u64 << 30) as f64,
+            (slots * expert_gpu_per_slot_all_layers) as f64 / (1u64 << 30) as f64,
+            ram_budget as f64 / (1u64 << 30) as f64,
+            if g.is_streaming() { "pread" } else { "mmap" },
+            drop_page_cache,
         );
 
         let gpu_ref = &gpu;
@@ -607,6 +909,8 @@ impl Model {
         let mut moes = Vec::new();
         let mut denses = Vec::new();
         let mut mtp = None;
+        let mut cpu_routers: Vec<Vec<f32>> = Vec::new();
+        let mut expert_layouts: Vec<LayerExpertLayout> = Vec::new();
         gpu.client
             .memory_persistent_allocation((), |_| -> Result<()> {
                 for i in 0..cfg.n_layers + cfg.n_mtp {
@@ -679,7 +983,8 @@ impl Model {
                             down: upload_weight(gpu_ref, &mut session, &blk(i, "ffn_down.weight"))?,
                         });
                     } else {
-                        let mut router = f32_tensor(&mut session, &blk(i, "ffn_gate_inp.weight"))?;
+                        let router_only = f32_tensor(&mut session, &blk(i, "ffn_gate_inp.weight"))?;
+                        let mut router = router_only.clone();
                         router.extend(f32_tensor(
                             &mut session,
                             &blk(i, "ffn_gate_inp_shexp.weight"),
@@ -688,6 +993,9 @@ impl Model {
                             router.len() == (cfg.n_experts + 1) * cfg.hidden,
                             "router shape"
                         );
+                        if !is_mtp && slots < cfg.n_experts && opts.prefetch_threads > 0 {
+                            cpu_routers.push(router_only);
+                        }
                         let router = QWeight {
                             fmt: fmt::F32,
                             n: cfg.n_experts + 1,
@@ -709,15 +1017,29 @@ impl Model {
                         }
                         let ne = cfg.n_experts;
                         let sl = if is_mtp { 0 } else { slots };
+                        let gate_e = ExpertTensor::new(gpu_ref, gate_t, ne, sl);
+                        let up_e = ExpertTensor::new(gpu_ref, up_t, ne, sl);
+                        let down_e = ExpertTensor::new(gpu_ref, down_t, ne, sl);
+                        expert_layouts.push(LayerExpertLayout {
+                            expert_bytes: [
+                                gate_e.expert_bytes,
+                                up_e.expert_bytes,
+                                down_e.expert_bytes,
+                            ],
+                            gate: gate_t.clone(),
+                            up: up_t.clone(),
+                            down: down_t.clone(),
+                        });
                         let experts = ExpertStore {
-                            gate: ExpertTensor::new(gpu_ref, gate_t, ne, sl),
-                            up: ExpertTensor::new(gpu_ref, up_t, ne, sl),
-                            down: ExpertTensor::new(gpu_ref, down_t, ne, sl),
+                            gate: gate_e,
+                            up: up_e,
+                            down: down_e,
                             slots: sl,
                             slot_of: vec![-1; ne],
                             expert_in: vec![-1; sl],
                             stamp: vec![0; sl],
-                            freq: vec![0; ne],
+                            freq: vec![0.0; ne],
+                            decay_ticks: 0,
                         };
                         moes.push(MoeW {
                             router,
@@ -805,6 +1127,24 @@ impl Model {
         }
         let kv_pool = KvPool::new(&gpu, n_attn_layers, num_pages, cfg.n_kv, cfg.head_dim);
         let radix = RadixTree::new(8);
+        let gguf = Arc::new(gguf);
+        let ram_cache = Arc::new(RamExpertCache::new(ram_budget));
+        let pf_threads = if cfg.n_experts > 0 && slots < cfg.n_experts {
+            opts.prefetch_threads
+        } else {
+            0
+        };
+        let prefetcher = DiskPrefetcher::new(
+            pf_threads,
+            Arc::clone(&gguf),
+            Arc::clone(&ram_cache),
+            Arc::new(expert_layouts),
+            drop_page_cache,
+        );
+        let lookahead = RouterLookahead::new(cpu_routers, cfg.n_experts, cfg.hidden);
+        let adapt_policy = AdaptPolicy::for_residency(slots, cfg.n_experts);
+        let prefill_stage = (cfg.n_experts > 0 && slots < cfg.n_experts && stage_slots > 0)
+            .then(|| PrefillStage::new(&gpu, &moes, stage_slots));
         let mut model = Self {
             cfg,
             gpu,
@@ -819,6 +1159,13 @@ impl Model {
             kv_pool,
             radix,
             attn_idx,
+            ram_cache,
+            prefetcher,
+            lookahead,
+            adapt_policy,
+            prefill_stage,
+            drop_page_cache,
+            tier_counters: TierCounters::default(),
             // Measured crossover (`--bench`, RTX 5050): qmatmul is ~18 us per token on
             // 8192x2048 Q8_0, dequant + GEMM ~1.3 ms flat.
             gemm_min_m: 80,
@@ -826,19 +1173,42 @@ impl Model {
             stats: Stats::default(),
             prof: Prof::new(),
         };
-        // with the first experts.
-        for li in 0..model.moes.len() {
-            let store = &mut model.moes[li].experts;
-            let all: Vec<(usize, usize)> = (0..store.slots).map(|s| (s, s)).collect();
-            store.load_many(&model.gpu, &model.gguf, &all);
-            model.gpu.sync();
-            eprint!(
-                "\rloading experts: layer {}/{}",
-                (li + 1).min(model.cfg.n_layers),
-                model.cfg.n_layers
-            );
+        // Pre-populate VRAM expert slots (skipped when `--lazy-experts` or `slots == 0`).
+        if !opts.lazy_experts && slots > 0 {
+            let n_moe = model.moes.len();
+            for li in 0..n_moe {
+                if li + 1 < n_moe {
+                    let next_slots = model.moes[li + 1].experts.slots;
+                    model.moes[li + 1]
+                        .experts
+                        .advise_willneed_experts(&model.gguf, next_slots);
+                }
+                let sl = model.moes[li].experts.slots;
+                if sl == 0 {
+                    continue;
+                }
+                let all: Vec<(usize, usize)> = (0..sl).map(|s| (s, s)).collect();
+                model.moes[li].experts.load_many_direct(
+                    &model.gpu,
+                    &model.gguf,
+                    model.drop_page_cache,
+                    &all,
+                )?;
+                if (li + 1) % 4 == 0 || li + 1 == n_moe {
+                    model.gpu.sync();
+                }
+                eprint!(
+                    "\rloading experts: layer {}/{}",
+                    (li + 1).min(model.cfg.n_layers),
+                    model.cfg.n_layers
+                );
+            }
+            eprintln!();
         }
-        eprintln!();
+        if model.drop_page_cache {
+            model.gguf.advise_drop_all();
+        }
+        model.tier_counters.flush_into(&mut model.stats);
         eprintln!("loaded in {:.1}s", t0.elapsed().as_secs_f64());
         Ok(model)
     }
@@ -1033,12 +1403,22 @@ impl Model {
             .ty
             .row_bytes(h)
             .expect("validated embedding row width");
-        let all = self.gguf.bytes(&self.embd);
         let mut x = vec![0f32; tokens.len() * h];
-        for (i, &t) in tokens.iter().enumerate() {
-            let src = &all[t as usize * row_bytes..(t as usize + 1) * row_bytes];
-            quant::dequant(self.embd.ty, src, &mut x[i * h..(i + 1) * h])
-                .expect("validated embedding row");
+        if let Some(all) = self.gguf.bytes_slice(&self.embd) {
+            for (i, &t) in tokens.iter().enumerate() {
+                let src = &all[t as usize * row_bytes..(t as usize + 1) * row_bytes];
+                quant::dequant(self.embd.ty, src, &mut x[i * h..(i + 1) * h])
+                    .expect("validated embedding row");
+            }
+        } else {
+            let mut row_buf = vec![0u8; row_bytes];
+            for (i, &t) in tokens.iter().enumerate() {
+                self.gguf
+                    .read_range_into(&self.embd, t as usize * row_bytes, &mut row_buf)
+                    .expect("read embedding row from disk");
+                quant::dequant(self.embd.ty, &row_buf, &mut x[i * h..(i + 1) * h])
+                    .expect("validated embedding row");
+            }
         }
         x
     }
@@ -1073,12 +1453,13 @@ impl Model {
         st.tokens.extend_from_slice(tokens);
         let c = self.cfg.clone();
         let gm = self.gemm_min_m;
+        self.prefetcher.new_epoch();
         let x = self.gpu.upload_f32(&self.embed(tokens));
         let pipelined =
             c.n_experts > 0 && (2..=64).contains(&t) && std::env::var_os("BURN_NO_PIPE").is_none();
         let mut pending_promo: Option<(usize, usize, usize)> = None;
         if pipelined {
-            self.layers_pipelined(&x, t, st, opts.snap, &mut pending_promo);
+            self.layers_pipelined(&x, t, st, opts.snap, &mut pending_promo)?;
         } else {
             let snap = opts.snap.then_some(Snap {
                 off: 0,
@@ -1134,7 +1515,14 @@ impl Model {
         if let Some((prev_li, prev_e, prev_slot)) = pending_promo.take() {
             self.gpu.flush();
             let tl = Instant::now();
-            let packed = self.moes[prev_li].experts.repack_one(&self.gguf, prev_e);
+            let packed = self.moes[prev_li].experts.repack_one(
+                prev_li,
+                &self.gguf,
+                &self.ram_cache,
+                self.drop_page_cache,
+                &self.tier_counters,
+                prev_e,
+            )?;
             self.moes[prev_li]
                 .experts
                 .commit_one(&self.gpu, prev_e, prev_slot, packed);
@@ -1142,6 +1530,7 @@ impl Model {
             self.stats.upload_secs += tl.elapsed().as_secs_f64();
             self.stats.promotions += 1;
         }
+        self.tier_counters.flush_into(&mut self.stats);
         self.prof.tick(&self.gpu, 7);
         let (logits_out, tokens_out) = if opts.greedy {
             (Vec::new(), self.gpu.argmax_rows(&logits, rows, c.vocab))
@@ -1383,6 +1772,31 @@ impl Model {
     /// GPU mixer: per layer, A's CPU experts run while B's mixer is enqueued, and B's
     /// CPU experts run while A's next-layer mixer is enqueued. B only depends on A
     /// through the per-layer GDN state / KV cache, which the stream order preserves.
+    /// Advance the disk prefetcher watermark to `li` and submit router-lookahead predictions
+    /// for `li + 1`'s non-VRAM-resident experts.
+    fn prefetch_next_layer(&self, li: usize, h2_row: &[f32]) {
+        self.prefetcher.advance_layer(li);
+        let next = li + 1;
+        if next >= self.cfg.n_layers
+            || !self.prefetcher.is_enabled()
+            || self.lookahead.n_layers() <= next
+            || self.moes[next].experts.resident(self.cfg.n_experts)
+        {
+            return;
+        }
+        let preds = self.lookahead.predict_topk(next, h2_row, self.cfg.topk);
+        let next_st = &self.moes[next].experts;
+        let to_fetch: Vec<(usize, usize)> = preds
+            .into_iter()
+            .filter(|&e| next_st.slot_of[e] < 0)
+            .map(|e| (next, e))
+            .collect();
+        if !to_fetch.is_empty() {
+            self.prefetcher
+                .submit_many(PrefetchPriority::Speculative, &to_fetch);
+        }
+    }
+
     fn layers_pipelined(
         &mut self,
         x: &Buf,
@@ -1390,7 +1804,7 @@ impl Model {
         st: &State,
         snap: bool,
         pending: &mut Option<(usize, usize, usize)>,
-    ) {
+    ) -> Result<()> {
         let n_layers = self.cfg.n_layers;
         let hd = self.cfg.hidden;
         let ta = t / 2;
@@ -1442,8 +1856,11 @@ impl Model {
                 let this = &*self;
                 let rc = &read_client;
                 let tc = Instant::now();
-                let (next_routed, next_ready) = cpu_moe::overlap(
-                    || this.moe_cpu(&mut job),
+                let mut cpu_res = Ok(());
+                let (next_routed, next_ready_res) = cpu_moe::overlap(
+                    || {
+                        cpu_res = this.moe_cpu(&mut job);
+                    },
                     || {
                         let nr = if nli < n_layers {
                             let (nh2, nr) = this.mix_route(
@@ -1463,13 +1880,23 @@ impl Model {
                             None
                         };
                         let np = promo_req.map(|(p_li, p_e, p_slot)| {
-                            let p = this.moes[p_li].experts.repack_one(&this.gguf, p_e);
-                            (p_li, p_e, p_slot, p)
+                            this.moes[p_li]
+                                .experts
+                                .repack_one(
+                                    p_li,
+                                    &this.gguf,
+                                    &this.ram_cache,
+                                    this.drop_page_cache,
+                                    &this.tier_counters,
+                                    p_e,
+                                )
+                                .map(|p| (p_li, p_e, p_slot, p))
                         });
                         (nr, np)
                     },
                 );
-                ready_promo = next_ready;
+                cpu_res?;
+                ready_promo = next_ready_res.transpose()?;
                 self.stats.cpu_secs += tc.elapsed().as_secs_f64();
                 routed[nm] = next_routed;
                 pending_finish = Some((m, job));
@@ -1487,26 +1914,44 @@ impl Model {
             self.stats.upload_secs += tl.elapsed().as_secs_f64();
             self.stats.promotions += 1;
         }
+        Ok(())
     }
 
-    /// LFU promotion candidate: hottest missed expert replacing the coldest slot, if worthwhile.
+    /// Adaptive LFU promotion candidate with exponential decay and tiny-cache pin protection.
     fn pick_promo(&self, li: usize, misses: &[usize]) -> Option<(usize, usize, usize)> {
         let st = &self.moes[li].experts;
         if st.slots == 0 {
             return None;
         }
-        let &best_e = misses.iter().max_by_key(|&&e| st.freq[e])?;
+        let policy = &self.adapt_policy;
+        let &best_e = misses
+            .iter()
+            .max_by(|&&a, &&b| st.freq[a].total_cmp(&st.freq[b]))?;
         let best_f = st.freq[best_e];
-        let victim = (0..st.slots)
-            .min_by_key(|&s| {
-                let cur = st.expert_in[s];
-                let f = if cur >= 0 { st.freq[cur as usize] } else { 0 };
-                (f, st.stamp[s])
-            })
-            .unwrap();
+
+        // Fill any empty slot immediately (e.g., under `--lazy-experts`) without eviction.
+        if let Some(empty_slot) = (0..st.slots).find(|&s| st.expert_in[s] < 0) {
+            return Some((li, best_e, empty_slot));
+        }
+
+        // On tiny caches (< 25% resident), protect the hottest `pin_top_slots` Zipf-head slots.
+        let mut order: Vec<usize> = (0..st.slots).collect();
+        order.sort_unstable_by(|&a, &b| {
+            let fa = st.freq[st.expert_in[a] as usize];
+            let fb = st.freq[st.expert_in[b] as usize];
+            fa.total_cmp(&fb).then_with(|| st.stamp[a].cmp(&st.stamp[b]))
+        });
+        let evictable = st.slots.saturating_sub(policy.pin_top_slots);
+        if evictable == 0 {
+            return None;
+        }
+        let victim = order[0];
         let cur = st.expert_in[victim];
-        let cur_f = if cur >= 0 { st.freq[cur as usize] } else { 0 };
-        ((cur_f == 0 && best_f >= 2) || (best_f >= cur_f * 2 + 8)).then_some((li, best_e, victim))
+        let cur_f = if cur >= 0 { st.freq[cur as usize] } else { 0.0 };
+        let promote = best_f >= policy.min_promo_freq
+            && (cur_f == 0.0
+                || best_f >= cur_f * policy.hysteresis_ratio + policy.hysteresis_bonus);
+        promote.then_some((li, best_e, victim))
     }
 
     /// Enqueue the router and the packed (ids, weights, h2) readback buffer.
@@ -1528,15 +1973,25 @@ impl Model {
         &mut self,
         r: &Routed,
         pending_promo: &mut Option<(usize, usize, usize)>,
-    ) -> Vec<u32> {
+    ) -> Result<Vec<u32>> {
         let read_client = self.gpu.client.clone();
         let pack_fut = Gpu::read_u32_async(&read_client, &r.pack);
-        let ready_promo = pending_promo.take().map(|(prev_li, prev_e, prev_slot)| {
-            let tl = Instant::now();
-            let packed = self.moes[prev_li].experts.repack_one(&self.gguf, prev_e);
-            self.stats.upload_secs += tl.elapsed().as_secs_f64();
-            (prev_li, prev_e, prev_slot, packed)
-        });
+        let ready_promo = pending_promo
+            .take()
+            .map(|(prev_li, prev_e, prev_slot)| -> Result<_> {
+                let tl = Instant::now();
+                let packed = self.moes[prev_li].experts.repack_one(
+                    prev_li,
+                    &self.gguf,
+                    &self.ram_cache,
+                    self.drop_page_cache,
+                    &self.tier_counters,
+                    prev_e,
+                )?;
+                self.stats.upload_secs += tl.elapsed().as_secs_f64();
+                Ok((prev_li, prev_e, prev_slot, packed))
+            })
+            .transpose()?;
         let ts = Instant::now();
         let pack_host = pack_fut.wait();
         self.stats.route_sync_secs += ts.elapsed().as_secs_f64();
@@ -1549,20 +2004,7 @@ impl Model {
             self.stats.upload_secs += tl.elapsed().as_secs_f64();
             self.stats.promotions += 1;
         }
-        pack_host
-    }
-
-    /// [`Self::moe_sync`] + [`Self::moe_begin_host`].
-    fn moe_begin(
-        &mut self,
-        li: usize,
-        h2: &Buf,
-        t: usize,
-        r: Routed,
-        pending_promo: &mut Option<(usize, usize, usize)>,
-    ) -> MoeJob {
-        let pack_host = self.moe_sync(&r, pending_promo);
-        self.moe_begin_host(li, h2, t, &pack_host, r, pending_promo, None)
+        Ok(pack_host)
     }
 
     /// Multi-token hybrid MoE, first half: partition routed pairs into VRAM hits and
@@ -1593,7 +2035,11 @@ impl Model {
         let mut pack = vec![0.0f32; npairs + t * hidden];
         pack[..npairs].copy_from_slice(wts_host);
         let mut misses = Vec::new();
+        if t > 0 {
+            self.prefetch_next_layer(li, &h2_host[(t - 1) * hidden..t * hidden]);
+        }
         {
+            let policy = self.adapt_policy;
             let st = &mut self.moes[li].experts;
             let mut sorted: Vec<(u32, u32)> = ids_host
                 .iter()
@@ -1610,7 +2056,7 @@ impl Model {
                 }
                 let cnt = j - i;
                 self.clock += 1;
-                st.freq[e] = st.freq[e].saturating_add(cnt as u32);
+                st.record_use(e, cnt, &policy);
                 if st.slot_of[e] >= 0 {
                     let slot = st.slot_of[e] as usize;
                     st.stamp[slot] = self.clock;
@@ -1668,21 +2114,37 @@ impl Model {
         }
     }
 
-    /// Multi-token hybrid MoE, CPU half: compute the missed experts into `job.pack`.
-    /// Touches no GPU or mutable model state, so it can run alongside GPU enqueueing.
-    fn moe_cpu(&self, job: &mut MoeJob) {
+    /// Multi-token hybrid MoE, CPU half: fetch missed experts from RAM cache or disk and
+    /// compute them into `job.pack`. Touches no GPU or mutable model state, so it can run
+    /// alongside GPU enqueueing.
+    fn moe_cpu(&self, job: &mut MoeJob) -> Result<()> {
         if job.misses.is_empty() {
-            return;
+            return Ok(());
         }
         let c = &self.cfg;
         let st = &self.moes[job.li].experts;
+        let fetched: Vec<ExpertBytes<'_>> = job
+            .misses
+            .iter()
+            .map(|(e, _)| {
+                st.read_expert(
+                    job.li,
+                    *e,
+                    &self.gguf,
+                    &self.ram_cache,
+                    self.drop_page_cache,
+                    &self.tier_counters,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
         let jobs: Vec<CpuExpertJob<'_>> = job
             .misses
             .iter()
-            .map(|(e, pairs)| CpuExpertJob {
-                gate_raw: st.gate.raw(&self.gguf, *e),
-                up_raw: st.up.raw(&self.gguf, *e),
-                down_raw: st.down.raw(&self.gguf, *e),
+            .zip(&fetched)
+            .map(|((_, pairs), raw)| CpuExpertJob {
+                gate_raw: raw.gate(),
+                up_raw: raw.up(),
+                down_raw: raw.down(),
                 pairs: pairs.clone(),
             })
             .collect();
@@ -1698,6 +2160,7 @@ impl Model {
             c.expert_inter,
             &mut job.pack[npairs..],
         );
+        Ok(())
     }
 
     fn moe_combine_job(&self, x: &Buf, job: &MoeJob, cpu: Option<&Buf>) {
@@ -1759,14 +2222,14 @@ impl Model {
             // 1. Route and pack (ids, wts, h2) in a single device-to-host read BEFORE
             //    launching the shared expert, so the sync returns immediately after routing.
             let r = self.moe_route_enqueue(li, h2, t);
-            let pack_host = self.moe_sync(&r, pending_promo);
+            let pack_host = self.moe_sync(&r, pending_promo)?;
             if t > 1 {
                 let mut job = self.moe_begin_host(li, h2, t, &pack_host, r, pending_promo, None);
                 if !job.misses.is_empty() {
                     self.gpu.flush();
                 }
                 let tc = Instant::now();
-                self.moe_cpu(&mut job);
+                self.moe_cpu(&mut job)?;
                 self.stats.cpu_secs += tc.elapsed().as_secs_f64();
                 self.moe_finish(x, job);
                 return Ok(());
@@ -1778,6 +2241,9 @@ impl Model {
             let h2_host: &[f32] =
                 bytemuck::cast_slice(&pack_host[2 * npairs..2 * npairs + t * hidden]);
 
+            // Predict and prefetch layer `li + 1`'s missed experts while layer `li` executes.
+            self.prefetch_next_layer(li, h2_host);
+
             // 2. Partition routed pairs into VRAM-resident hits (GPU) and misses (CPU).
             if t == 1 {
                 let mut hit_desc = [0u32; MOE_MAXM * MOE_DESC];
@@ -1788,11 +2254,12 @@ impl Model {
                 let mut hit_wts = [0.0f32; MOE_MAXM];
 
                 {
+                    let policy = self.adapt_policy;
                     let st = &mut self.moes[li].experts;
                     for (p, &eu) in ids_host.iter().enumerate() {
                         let e = eu as usize;
                         self.clock += 1;
-                        st.freq[e] = st.freq[e].saturating_add(1);
+                        st.record_use(e, 1, &policy);
                         if st.slot_of[e] >= 0 {
                             let slot = st.slot_of[e] as usize;
                             st.stamp[slot] = self.clock;
@@ -1827,10 +2294,23 @@ impl Model {
                     self.run_experts(li, &desc_buf, hit_tiles, 1, h2, &act, &y);
                 }
 
-                // 4. Compute missed experts on CPU while GPU runs shared + hit experts.
+                // 4. Compute missed experts on CPU (streaming from RAM cache / disk) while
+                //    GPU runs shared + hit experts.
                 if n_miss > 0 {
                     self.gpu.flush();
                     let st = &self.moes[li].experts;
+                    let fetched: Vec<ExpertBytes<'_>> = (0..n_miss)
+                        .map(|i| {
+                            st.read_expert(
+                                li,
+                                miss_experts[i],
+                                &self.gguf,
+                                &self.ram_cache,
+                                self.drop_page_cache,
+                                &self.tier_counters,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?;
                     let mut jobs_arr = [CpuDecodeJob {
                         gate_raw: &[],
                         up_raw: &[],
@@ -1838,11 +2318,10 @@ impl Model {
                         weight: 0.0,
                     }; MOE_MAXM];
                     for i in 0..n_miss {
-                        let e = miss_experts[i];
                         jobs_arr[i] = CpuDecodeJob {
-                            gate_raw: st.gate.raw(&self.gguf, e),
-                            up_raw: st.up.raw(&self.gguf, e),
-                            down_raw: st.down.raw(&self.gguf, e),
+                            gate_raw: fetched[i].gate(),
+                            up_raw: fetched[i].up(),
+                            down_raw: fetched[i].down(),
                             weight: miss_weights[i],
                         };
                     }
@@ -1875,7 +2354,7 @@ impl Model {
                         ne,
                     );
 
-                    // 5. LFU cache promotion: defer repack to next layer's GPU mixer window.
+                    // 5. Adaptive cache promotion: defer repack to next layer's GPU mixer window.
                     *pending_promo = self.pick_promo(li, &miss_experts[..n_miss]);
                 } else {
                     self.gpu.moe_combine(
@@ -1896,7 +2375,10 @@ impl Model {
             }
         }
 
-        // Large-batch prefill (t > 64): stream missed experts onto GPU in slot-sized rounds.
+        // Large-batch prefill (t > 64):
+        // 1. Run all VRAM-resident hit experts without evicting any cached decode slots.
+        // 2. Stream missed experts through the shared double-buffered `PrefillStage` ring,
+        //    overlapping round `r+1`'s disk read + repack with round `r`'s GPU execution.
         self.prof.tick(&self.gpu, 2);
         let gpu = &self.gpu;
         let w = &self.moes[li];
@@ -1916,54 +2398,144 @@ impl Model {
         for (p, &e) in ids_host.iter().enumerate() {
             by_expert[e as usize].push(p as u32);
         }
-        let store = &self.moes[li].experts;
-        let mut needed: Vec<usize> = (0..ne).filter(|&e| !by_expert[e].is_empty()).collect();
-        needed.sort_by_key(|&e| store.slot_of[e] < 0);
-        let slots = store.slots;
-        for round in needed.chunks(slots) {
-            let st = &self.moes[li].experts;
-            let mut pinned = vec![false; slots];
-            for &e in round {
-                if st.slot_of[e] >= 0 {
-                    pinned[st.slot_of[e] as usize] = true;
-                }
-            }
-            let mut desc = Vec::new();
-            let mut max_cnt = 0;
-            let mut misses = Vec::new();
+
+        let mut hit_desc = Vec::new();
+        let mut hit_max_cnt = 0usize;
+        let mut miss_experts = Vec::new();
+        {
+            let policy = self.adapt_policy;
             let st = &mut self.moes[li].experts;
-            for &e in round {
+            for (e, pairs) in by_expert.iter().enumerate() {
+                if pairs.is_empty() {
+                    continue;
+                }
                 self.clock += 1;
-                st.freq[e] = st.freq[e].saturating_add(by_expert[e].len() as u32);
-                let slot = if st.slot_of[e] >= 0 {
-                    self.stats.expert_hits += 1;
-                    st.slot_of[e] as usize
+                st.record_use(e, pairs.len(), &policy);
+                if st.slot_of[e] >= 0 {
+                    let slot = st.slot_of[e] as usize;
+                    st.stamp[slot] = self.clock;
+                    self.stats.expert_hits += pairs.len() as u64;
+                    for chunk in pairs.chunks(MOE_MAXM) {
+                        hit_max_cnt = hit_max_cnt.max(chunk.len());
+                        hit_desc.push(slot as u32);
+                        hit_desc.push(chunk.len() as u32);
+                        hit_desc.extend((0..MOE_MAXM).map(|i| chunk.get(i).copied().unwrap_or(0)));
+                    }
                 } else {
-                    self.stats.expert_misses += 1;
-                    let victim = (0..slots)
-                        .filter(|&s| !pinned[s])
-                        .min_by_key(|&s| st.stamp[s])
-                        .context("no evictable expert slot")?;
-                    misses.push((e, victim));
-                    victim
-                };
-                pinned[slot] = true;
-                st.stamp[slot] = self.clock;
-                for chunk in by_expert[e].chunks(MOE_MAXM) {
-                    max_cnt = max_cnt.max(chunk.len());
-                    desc.push(slot as u32);
-                    desc.push(chunk.len() as u32);
-                    desc.extend((0..MOE_MAXM).map(|i| chunk.get(i).copied().unwrap_or(0)));
+                    self.stats.expert_misses += pairs.len() as u64;
+                    miss_experts.push(e);
                 }
             }
-            let tl = Instant::now();
-            st.load_many(&self.gpu, &self.gguf, &misses);
-            self.stats.upload_secs += tl.elapsed().as_secs_f64();
-            self.prof.tick(&self.gpu, 5);
-            let ntiles = desc.len() / MOE_DESC;
-            let desc = self.gpu.upload_u32(&desc);
-            self.run_experts(li, &desc, ntiles, max_cnt, h2, &act, &y);
+        }
+
+        if !hit_desc.is_empty() {
+            let ntiles = hit_desc.len() / MOE_DESC;
+            let desc = self.gpu.upload_u32(&hit_desc);
+            self.run_experts(li, &desc, ntiles, hit_max_cnt, h2, &act, &y);
             self.prof.tick(&self.gpu, 4);
+        }
+
+        if !miss_experts.is_empty() {
+            let stage_slots = self
+                .prefill_stage
+                .as_ref()
+                .map_or(0, |s| s.slots)
+                .max(1);
+            let rounds: Vec<&[usize]> = miss_experts.chunks(stage_slots).collect();
+            let repack_round = |round: &[usize]| -> Result<Vec<(usize, [quant::Packed; 3])>> {
+                let st = &self.moes[li].experts;
+                round
+                    .par_iter()
+                    .enumerate()
+                    .map(|(slot, &e)| {
+                        let raw = st.read_expert(
+                            li,
+                            e,
+                            &self.gguf,
+                            &self.ram_cache,
+                            self.drop_page_cache,
+                            &self.tier_counters,
+                        )?;
+                        Ok((
+                            slot,
+                            [
+                                quant::repack(st.gate.info.ty, raw.gate()),
+                                quant::repack(st.up.info.ty, raw.up()),
+                                quant::repack(st.down.info.ty, raw.down()),
+                            ],
+                        ))
+                    })
+                    .collect()
+            };
+
+            // Kick off disk prefetch for round 1 before repacking round 0.
+            if rounds.len() > 1 {
+                let req: Vec<(usize, usize)> = rounds[1].iter().map(|&e| (li, e)).collect();
+                self.prefetcher.submit_many(PrefetchPriority::Demand, &req);
+            }
+            let tl0 = Instant::now();
+            let mut cur_packed = repack_round(rounds[0])?;
+            self.stats.upload_secs += tl0.elapsed().as_secs_f64();
+
+            for ri in 0..rounds.len() {
+                let round = rounds[ri];
+                let bi = ri % 2;
+                let mut desc = Vec::new();
+                let mut max_cnt = 0usize;
+                for (slot, &e) in round.iter().enumerate() {
+                    for chunk in by_expert[e].chunks(MOE_MAXM) {
+                        max_cnt = max_cnt.max(chunk.len());
+                        desc.push(slot as u32);
+                        desc.push(chunk.len() as u32);
+                        desc.extend((0..MOE_MAXM).map(|i| chunk.get(i).copied().unwrap_or(0)));
+                    }
+                }
+                let tl = Instant::now();
+                let stage = self
+                    .prefill_stage
+                    .as_ref()
+                    .context("prefill staging ring not allocated")?;
+                let set = &stage.sets[bi];
+                let st = &self.moes[li].experts;
+                let mut writes = Vec::with_capacity(cur_packed.len() * 6);
+                for (slot, [pg, pu, pd]) in cur_packed {
+                    writes.push((&set.gate_w0, slot * st.gate.w0_per, pg.w0));
+                    if st.gate.w1_per > 0 {
+                        writes.push((&set.gate_w1, slot * st.gate.w1_per, pg.w1));
+                    }
+                    writes.push((&set.up_w0, slot * st.up.w0_per, pu.w0));
+                    if st.up.w1_per > 0 {
+                        writes.push((&set.up_w1, slot * st.up.w1_per, pu.w1));
+                    }
+                    writes.push((&set.down_w0, slot * st.down.w0_per, pd.w0));
+                    if st.down.w1_per > 0 {
+                        writes.push((&set.down_w1, slot * st.down.w1_per, pd.w1));
+                    }
+                }
+                self.gpu.write_many(writes);
+                self.stats.upload_secs += tl.elapsed().as_secs_f64();
+                self.prof.tick(&self.gpu, 5);
+
+                let ntiles = desc.len() / MOE_DESC;
+                let desc_buf = self.gpu.upload_u32(&desc);
+                self.run_experts_stage(li, bi, &desc_buf, ntiles, max_cnt, h2, &act, &y);
+                self.prof.tick(&self.gpu, 4);
+
+                // Overlap next round's disk read + repack while GPU executes current round.
+                if ri + 1 < rounds.len() {
+                    self.gpu.flush();
+                    if ri + 2 < rounds.len() {
+                        let req: Vec<(usize, usize)> =
+                            rounds[ri + 2].iter().map(|&e| (li, e)).collect();
+                        self.prefetcher.submit_many(PrefetchPriority::Demand, &req);
+                    }
+                    let tln = Instant::now();
+                    cur_packed = repack_round(rounds[ri + 1])?;
+                    self.stats.upload_secs += tln.elapsed().as_secs_f64();
+                } else {
+                    cur_packed = Vec::new();
+                }
+            }
         }
         self.gpu
             .moe_combine(x, &y, &wts, &sh, &logits, None, t, hidden, topk, ne + 1, ne);
@@ -2000,5 +2572,62 @@ impl Model {
         );
         self.gpu
             .moe_down(d, st.down.fmt, act, desc, ntiles, y, hidden, inter, max_cnt);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_experts_stage(
+        &self,
+        li: usize,
+        buf_idx: usize,
+        desc: &Buf,
+        ntiles: usize,
+        max_cnt: usize,
+        h2: &Buf,
+        act: &Buf,
+        y: &Buf,
+    ) {
+        let c = &self.cfg;
+        let st = &self.moes[li].experts;
+        let set = &self.prefill_stage.as_ref().expect("prefill stage").sets[buf_idx];
+        let (inter, hidden) = (c.expert_inter, c.hidden);
+        let g_w1 = if quant::has_codebook(st.gate.info.ty) {
+            &st.gate.w1
+        } else {
+            &set.gate_w1
+        };
+        let u_w1 = if quant::has_codebook(st.up.info.ty) {
+            &st.up.w1
+        } else {
+            &set.up_w1
+        };
+        let d_w1 = if quant::has_codebook(st.down.info.ty) {
+            &st.down.w1
+        } else {
+            &set.down_w1
+        };
+        self.gpu.moe_gate_up(
+            (&set.gate_w0, g_w1),
+            (&set.up_w0, u_w1),
+            st.gate.fmt,
+            h2,
+            desc,
+            ntiles,
+            act,
+            inter,
+            hidden,
+            c.topk,
+            max_cnt,
+        );
+        self.gpu.moe_down(
+            (&set.down_w0, d_w1),
+            st.down.fmt,
+            act,
+            desc,
+            ntiles,
+            y,
+            hidden,
+            inter,
+            max_cnt,
+        );
     }
 }

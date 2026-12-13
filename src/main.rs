@@ -402,6 +402,7 @@ fn main() -> Result<()> {
         vram_budget: args.vram_gb.map(|g| (g * (1u64 << 30) as f64) as u64),
         max_ctx: args.ctx,
         spec_k: args.mtp,
+        ..Default::default()
     };
     let mut model = model::Model::load(gpu, gguf, &opts)?;
     let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]

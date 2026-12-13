@@ -95,7 +95,13 @@ impl Model {
         let h2 = self
             .gpu
             .rmsnorm(&x, &self.layers[li].post_norm, 1, c.hidden, c.eps);
-        self.moe(li, &h2, &x, 1, &mut None)?;
+        if c.n_experts == 0 {
+            let d = &self.denses[li];
+            let a = self.gpu.linear_swiglu(&d.gate, &d.up, &h2, 1, gm);
+            self.gpu.linear_acc(&d.down, &a, 1, &x, gm);
+        } else {
+            self.moe(li, &h2, &x, 1, &mut None)?;
+        }
         let m = self.mtp.as_ref().unwrap();
         let hn = self.gpu.rmsnorm(&x, &m.head_norm, 1, c.hidden, c.eps);
         let logits = self.gpu.alloc(c.vocab);
