@@ -25,10 +25,9 @@ use crate::{
     olala::q8dots,
     quant::{self, GgmlType},
 };
-use lm_loader::gguf::{Gguf, TensorInfo};
 use anyhow::{Result, ensure};
 use half::f16;
-use lm_loader::{Gguf, TensorInfo};
+use lm_loader::gguf::{Gguf, TensorInfo};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 

@@ -10,8 +10,8 @@
 
 use crate::olala::OlalaConfig;
 use crate::quant::GgmlType;
-use lm_loader::gguf::Gguf;
 use anyhow::{Result, ensure};
+use lm_loader::gguf::Gguf;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
