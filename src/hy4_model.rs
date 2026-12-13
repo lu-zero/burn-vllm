@@ -390,37 +390,53 @@ fn kv_cell(v: &[f32]) -> Vec<f32> {
 
 /// Reduction order of ggml's NEON `ggml_vec_dot_f32`: four `float32x4`
 /// accumulators over 16-element blocks with fused multiply-add, a pairwise
-/// lane reduction, then a scalar tail. The two slice pairs are treated as one
-/// concatenated vector, matching the oracle's `concat(nope, rope)` score dot.
-fn dot_f32_ggml_pair(a1: &[f32], b1: &[f32], a2: &[f32], b2: &[f32]) -> f32 {
-    debug_assert_eq!(a1.len(), b1.len());
-    debug_assert_eq!(a2.len(), b2.len());
-    let n = a1.len() + a2.len();
+/// lane reduction, then a scalar tail.
+fn dot_f32_ggml_n(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let n = a.len();
     let np = n & !15;
-    let mut it = a1.iter().zip(b1).chain(a2.iter().zip(b2));
     let mut acc = [[0.0f32; 4]; 4];
-    for _ in 0..np / 16 {
+    for i in (0..np).step_by(16) {
         for j in 0..4 {
             for l in 0..4 {
-                let (&x, &y) = it.next().unwrap();
-                acc[j][l] = x.mul_add(y, acc[j][l]);
+                let k = i + 4 * j + l;
+                acc[j][l] = a[k].mul_add(b[k], acc[j][l]);
             }
         }
     }
-    let mut x = acc;
     for j in 0..2 {
         for l in 0..4 {
-            x[j][l] += x[j + 2][l];
+            acc[j][l] += acc[j + 2][l];
         }
     }
     for l in 0..4 {
-        x[0][l] += x[1][l];
+        acc[0][l] += acc[1][l];
     }
-    let mut sum = (x[0][0] + x[0][1]) + (x[0][2] + x[0][3]);
-    for (&a, &b) in it {
-        sum += a * b;
+    // vaddvq_f32: pairwise within the vector, i.e. (v0+v1) + (v2+v3).
+    let mut sum = (acc[0][0] + acc[0][1]) + (acc[0][2] + acc[0][3]);
+    for k in np..n {
+        sum += a[k] * b[k];
     }
     sum
+}
+
+/// ggml `ggml_vec_dot_f16_f32` on NEON: the f16 side is widened to f32 and the
+/// dot is evaluated in 64-element chunks, each reduced to one f32 and summed in
+/// a double accumulator. Used for the MLA score and value matmuls, whose
+/// weights are f16 KV-cache cells.
+fn dot_f16_f32_ggml(x: &[f32], y: &[f32]) -> f32 {
+    debug_assert_eq!(x.len(), y.len());
+    let n = x.len();
+    let mut sumf = 0.0f64;
+    let mut i = 0;
+    while i + 64 <= n {
+        sumf += f64::from(dot_f32_ggml_n(&x[i..i + 64], &y[i..i + 64]));
+        i += 64;
+    }
+    if i < n {
+        sumf += f64::from(dot_f32_ggml_n(&x[i..], &y[i..]));
+    }
+    sumf as f32
 }
 
 fn mv(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
@@ -1037,12 +1053,15 @@ impl<'a> Model<'a> {
         for h in 0..heads {
             let mut scores = Vec::with_capacity(keys.len() + 1);
             for key in keys {
-                let dot = dot_f32_ggml_pair(
-                    &w.qabsorbed[h * kr..(h + 1) * kr],
-                    &key[..kr],
-                    &w.qb[h * qdim + qnope_dim..h * qdim + qdim],
-                    &key[cfg.kv_lora_rank..],
-                );
+                // kq = mul_mat(k_f16, q_f32): one ggml_vec_dot_f16_f32 per cell
+                // over the whole 576-wide K row.
+                let mut kx = Vec::with_capacity(qdim);
+                kx.extend_from_slice(&key[..kr]);
+                kx.extend_from_slice(&key[cfg.kv_lora_rank..]);
+                let mut qv = Vec::with_capacity(qdim);
+                qv.extend_from_slice(&w.qabsorbed[h * kr..(h + 1) * kr]);
+                qv.extend_from_slice(&w.qb[h * qdim + qnope_dim..h * qdim + qdim]);
+                let dot = dot_f16_f32_ggml(&kx, &qv);
                 scores.push(dot * scale);
             }
             if il == 0 && h == 0 {
@@ -1051,13 +1070,17 @@ impl<'a> Model<'a> {
             scores.push(sinks[h]); // sink logit
             let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
-            let sum: f32 = exps.iter().sum();
+            // ggml soft_max: sum is ggml_float (double), then every element is
+            // multiplied by the f32 reciprocal instead of being divided.
+            let sum: f64 = exps.iter().fold(0.0f64, |a, &v| a + f64::from(v));
+            let inv = (1.0 / sum) as f32;
+            let weights: Vec<f32> = exps[..keys.len()].iter().map(|&e| e * inv).collect();
+            // kqv = mul_mat(v_f16, probs_f32): per value element, a
+            // ggml_vec_dot_f16_f32 over the key axis.
             let vdim = cfg.value_len;
-            for (j, key) in keys.iter().enumerate() {
-                let weight = exps[j] / sum;
-                for i in 0..vdim {
-                    attn[h * vdim + i] += weight * key[i];
-                }
+            for i in 0..vdim {
+                let xs: Vec<f32> = keys.iter().map(|k| k[i]).collect();
+                attn[h * vdim + i] = dot_f16_f32_ggml(&xs, &weights);
             }
         }
         w.attn = attn;
