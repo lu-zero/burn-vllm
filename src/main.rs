@@ -11,6 +11,7 @@ mod kolibri;
 mod model;
 mod olala;
 mod olmicro;
+mod prefetch;
 mod q8k;
 mod quant;
 mod radix;
