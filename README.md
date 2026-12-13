@@ -28,8 +28,17 @@ cargo build --release
 ```
 
 Options: `--model PATH`, `--temp/--top-k/--top-p/--seed` (`--temp 0` = greedy), `--ctx N`,
-`--chunk N` (prefill chunk), `--vram-gb F` (budget used to size the expert cache),
-`--expert-slots N` (per layer; 256 = all resident), `--mtp K`, `--no-think`, `--raw`.
+`--chunk N` (prefill chunk), `--vram-gb F` (VRAM budget for layers + expert cache),
+`--ram-gb F` (host-RAM expert cache budget; `0` = pure disk streaming; default: auto),
+`--expert-slots N` (per layer; `0` = all CPU/streamed, `256` = all resident),
+`--gpu-layers N` (cap resident dense/trunk layers; overflow layers stream from disk),
+`--stream-lm-head` (stream `lm_head` in <=64 MiB chunks),
+`--disk-io auto|mmap|pread` (`auto` uses `pread` without full-file `mmap` when model > RAM),
+`--drop-page-cache` (`POSIX_FADV_DONTNEED` behind streamed reads),
+`--prefetch-threads N` (async disk prefetcher + next-layer router lookahead; `0` = off),
+`--lazy-experts` (skip eager startup preload of expert slots),
+`--kv-quant auto|f16|q8` (`q8` cuts KV VRAM ~49%), `--kv-offload-mb N` (host-RAM Radix KV offload),
+`--mtp K`, `--no-think`, `--raw`. Multi-shard GGUFs (`*-00001-of-0000N.gguf`) merge automatically.
 
 
 ### Mistral Multimodal Embed (Clipstral)

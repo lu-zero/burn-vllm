@@ -100,12 +100,39 @@ struct Cli {
     /// Prefill chunk size.
     #[arg(long, default = "512")]
     chunk: usize,
-    /// VRAM budget used to size the expert cache.
+    /// VRAM budget used to size the expert cache and resident layers.
     #[arg(long)]
     vram_gb: Option<f64>,
-    /// Experts kept on device per layer (256 = all resident).
+    /// Host RAM budget (GiB) for the non-VRAM expert cache (`0` = pure disk streaming; default: auto).
+    #[arg(long)]
+    ram_gb: Option<f64>,
+    /// Experts kept on device per layer (`0` = all CPU/streamed; 256 = all resident).
     #[arg(long)]
     expert_slots: Option<usize>,
+    /// Cap dense/trunk layers kept permanently in VRAM (remaining layers stream from disk).
+    #[arg(long)]
+    gpu_layers: Option<usize>,
+    /// Stream `lm_head` from disk in <=64 MiB vocabulary row chunks instead of holding it in VRAM.
+    #[arg(long)]
+    stream_lm_head: bool,
+    /// Disk I/O mode: `auto` (pread when model > RAM, else mmap), `mmap`, or `pread`.
+    #[arg(long, default = "auto")]
+    disk_io: String,
+    /// Advise the OS to drop clean page cache behind streamed disk reads.
+    #[arg(long)]
+    drop_page_cache: bool,
+    /// Background disk I/O prefetcher threads (`0` disables async prefetch & router lookahead).
+    #[arg(long, default = "4")]
+    prefetch_threads: usize,
+    /// Skip eager startup preload of VRAM expert slots (fill lazily on demand).
+    #[arg(long)]
+    lazy_experts: bool,
+    /// KV cache precision: `auto`, `f16`, or `q8` (~49% less KV VRAM).
+    #[arg(long, default = "auto")]
+    kv_quant: String,
+    /// Host-RAM budget (MiB) for offloaded RadixAttention KV pages (`0` disables host offload).
+    #[arg(long, default = "512")]
+    kv_offload_mb: usize,
     /// Speculative decoding: draft K tokens per step with the MTP head (needs a GGUF with the nextn block).
     #[arg(long, default = "0")]
     mtp: usize,
@@ -168,6 +195,24 @@ impl Cli {
             seed: self.seed.unwrap_or(d.seed),
         }
     }
+
+    fn parse_disk_io(&self) -> Result<tier::DiskIoMode> {
+        match self.disk_io.to_ascii_lowercase().as_str() {
+            "auto" => Ok(tier::DiskIoMode::Auto),
+            "mmap" => Ok(tier::DiskIoMode::Mmap),
+            "pread" | "stream" => Ok(tier::DiskIoMode::Pread),
+            other => bail!("invalid --disk-io '{other}' (expected auto, mmap, or pread)"),
+        }
+    }
+
+    fn parse_kv_quant(&self) -> Result<radix::KvQuantMode> {
+        match self.kv_quant.to_ascii_lowercase().as_str() {
+            "auto" => Ok(radix::KvQuantMode::Auto),
+            "f16" | "fp16" => Ok(radix::KvQuantMode::F16),
+            "q8" | "int8" | "q8_0" => Ok(radix::KvQuantMode::Q8),
+            other => bail!("invalid --kv-quant '{other}' (expected auto, f16, or q8)"),
+        }
+    }
 }
 
 fn device(backend: Option<&str>) -> Result<cubecl::Device> {
@@ -209,9 +254,40 @@ fn main() -> Result<()> {
     }
     env_logger::init();
     enable_kernel_cache();
+    let disk_io = args.parse_disk_io()?;
+    let kv_quant = args.parse_kv_quant()?;
+    if let Some(gb) = args.ram_gb
+        && gb < 0.0
+    {
+        bail!("--ram-gb must be non-negative");
+    }
     let model_path = args.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into());
-    let gguf = lm_loader::Gguf::open(&model_path)
-        .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?;
+    let mode = args.run_mode();
+    // Inspect headers in lightweight file-descriptor streaming mode first (zero full-file mmap),
+    // then switch to mmap only when needed (legacy mmap-only architectures, selftest/bench, or
+    // when the model fits comfortably in RAM under `--disk-io auto|mmap`).
+    let gguf = match lm_loader::Gguf::open_streaming(&model_path) {
+        Ok(g) => {
+            let arch = g.architecture().unwrap_or("");
+            let supports_streaming = matches!(arch, "qwen35" | "qwen35moe")
+                && !matches!(mode, RunMode::Selftest | RunMode::Bench);
+            let want_streaming = supports_streaming
+                && tier::resolve_disk_streaming(
+                    disk_io,
+                    g.total_file_bytes(),
+                    tier::host_available_ram(),
+                );
+            if want_streaming {
+                g
+            } else {
+                drop(g);
+                lm_loader::Gguf::open(&model_path)
+                    .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?
+            }
+        }
+        Err(_) => lm_loader::Gguf::open(&model_path)
+            .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?,
+    };
     // Olala is CPU-only and never touches the MOE or server pools, so give its
     // entire --cpu-threads budget to decode before any pool initializes.
     if gguf.architecture()? == "olala" && std::env::var_os("BURN_DECODE_ALL_THREADS").is_none() {
@@ -373,7 +449,6 @@ fn main() -> Result<()> {
 
     let gpu = gpu::Gpu::new(device(args.backend.as_deref())?);
     eprintln!("device: {} (plane {})", gpu.client.name(), gpu.plane);
-    let mode = args.run_mode();
     if mode == RunMode::Selftest {
         return selftest::run(&gpu, &gguf);
     }
@@ -400,9 +475,16 @@ fn main() -> Result<()> {
     let opts = model::LoadOptions {
         expert_slots: args.expert_slots,
         vram_budget: args.vram_gb.map(|g| (g * (1u64 << 30) as f64) as u64),
+        gpu_layers: args.gpu_layers,
+        stream_lm_head: args.stream_lm_head,
+        ram_budget: args.ram_gb.map(|g| (g * (1u64 << 30) as f64) as u64),
+        drop_page_cache: args.drop_page_cache.then_some(true),
+        prefetch_threads: args.prefetch_threads,
+        lazy_experts: args.lazy_experts,
+        kv_quant,
+        kv_host_offload_bytes: args.kv_offload_mb << 20,
         max_ctx: args.ctx,
         spec_k: args.mtp,
-        ..Default::default()
     };
     let mut model = model::Model::load(gpu, gguf, &opts)?;
     let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
@@ -470,11 +552,13 @@ fn main() -> Result<()> {
             Ok(false)
         })?;
         println!();
-        if out.radix_hit > 0 {
+        if out.radix_hit > 0 || model.radix.host_offloads > 0 || model.radix.host_restores > 0 {
             eprintln!(
-                "radix cache hit: {}/{} prompt tokens",
+                "radix cache: {}/{} prompt tokens hit (host offloads {}, restores {})",
                 out.radix_hit,
-                prompt.len()
+                prompt.len(),
+                model.radix.host_offloads,
+                model.radix.host_restores,
             );
         }
         if let Some(s) = &out.spec {
@@ -533,7 +617,16 @@ mod tests {
             ctx: 8192,
             chunk: 512,
             vram_gb: None,
+            ram_gb: None,
             expert_slots: None,
+            gpu_layers: None,
+            stream_lm_head: false,
+            disk_io: "auto".into(),
+            drop_page_cache: false,
+            prefetch_threads: 4,
+            lazy_experts: false,
+            kv_quant: "auto".into(),
+            kv_offload_mb: 512,
             mtp: 0,
             serve,
             selftest,
@@ -555,6 +648,29 @@ mod tests {
             cli(false, false, Some(addr)).run_mode(),
             RunMode::Serve(addr)
         );
-        assert_eq!(cli(false, false, None).run_mode(), RunMode::Generate);
+        assert_eq!(
+            cli(false, false, None).run_mode(),
+            RunMode::Generate
+        );
+    }
+
+    #[test]
+    fn disk_io_and_kv_quant_flag_parsing() {
+        let mut c = cli(false, false, None);
+        assert_eq!(c.parse_disk_io().unwrap(), tier::DiskIoMode::Auto);
+        c.disk_io = "pread".into();
+        assert_eq!(c.parse_disk_io().unwrap(), tier::DiskIoMode::Pread);
+        c.disk_io = "mmap".into();
+        assert_eq!(c.parse_disk_io().unwrap(), tier::DiskIoMode::Mmap);
+        c.disk_io = "bogus".into();
+        assert!(c.parse_disk_io().is_err());
+
+        assert_eq!(c.parse_kv_quant().unwrap(), radix::KvQuantMode::Auto);
+        c.kv_quant = "q8".into();
+        assert_eq!(c.parse_kv_quant().unwrap(), radix::KvQuantMode::Q8);
+        c.kv_quant = "f16".into();
+        assert_eq!(c.parse_kv_quant().unwrap(), radix::KvQuantMode::F16);
+        c.kv_quant = "bad".into();
+        assert!(c.parse_kv_quant().is_err());
     }
 }
