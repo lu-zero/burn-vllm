@@ -5,7 +5,7 @@ use crate::cpu_moe::{self, CpuExpertJob};
 use crate::gpu::{Buf, Gpu, QWeight};
 use crate::kernels::{MOE_DESC, MOE_MAXM};
 use crate::quant::{self, GgmlType};
-use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, RadixTree};
+use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, KvQuant, RadixTree};
 use anyhow::{Result, ensure};
 use lm_loader::Gguf;
 use std::sync::Arc;
@@ -475,6 +475,7 @@ pub fn run(gpu: &Gpu, g: &Gguf) -> Result<()> {
         attn_test(gpu, &mut rng)?;
         argmax_test(gpu, &mut rng)?;
         paged_attn_test(gpu, &mut rng)?;
+        paged_attn_q8_test(gpu, &mut rng)?;
         radix_test(gpu)?;
     }
     println!("selftest passed");
@@ -1110,6 +1111,142 @@ fn paged_attn_test(gpu: &Gpu, rng: &mut Rng) -> Result<()> {
     Ok(())
 }
 
+fn paged_attn_q8_test(gpu: &Gpu, rng: &mut Rng) -> Result<()> {
+    let (nh, nkv, hd, rope_dim, theta, eps) =
+        (4usize, 2usize, 256usize, 64usize, 1.0e7f32, 1e-6f32);
+    let num_pages = 80usize; // 1280 tokens (exercises split-K too)
+    let pool = KvPool::new_with_quant(gpu, 1, num_pages, nkv, hd, KvQuant::Q8);
+    let mut page_table: Vec<u32> = (0..num_pages as u32).collect();
+    for i in 0..num_pages {
+        let j = (i * 37 + 11) % num_pages;
+        page_table.swap(i, j);
+    }
+    let pt_buf = gpu.upload_u32(&page_table);
+    let q_norm = rng.vec(hd);
+    let k_norm = rng.vec(hd);
+    let qn_b = gpu.upload_f32(&q_norm);
+    let kn_b = gpu.upload_f32(&k_norm);
+    let norm_rope = |x: &[f32], w: &[f32], pos: usize| -> Vec<f32> {
+        let ms = x.iter().map(|a| a * a).sum::<f32>() / hd as f32;
+        let xn: Vec<f32> = x
+            .iter()
+            .zip(w)
+            .map(|(a, b)| a / (ms + eps).sqrt() * b)
+            .collect();
+        let mut y = xn.clone();
+        let half = rope_dim / 2;
+        for i in 0..half {
+            let f = theta.powf(-2.0 * i as f32 / rope_dim as f32);
+            let (s, c) = (pos as f32 * f).sin_cos();
+            y[i] = xn[i] * c - xn[i + half] * s;
+            y[i + half] = xn[i + half] * c + xn[i] * s;
+        }
+        y
+    };
+
+    let total_keys = 1101usize;
+    let mut cpu_k = vec![0f32; total_keys * nkv * hd];
+    let mut cpu_v = vec![0f32; total_keys * nkv * hd];
+    let mut pos0 = 0usize;
+    for &t in &[1100usize, 1usize] {
+        let qg = rng.vec(t * nh * 2 * hd);
+        let k = rng.vec(t * nkv * hd);
+        let v = rng.vec(t * nkv * hd);
+        let qg_b = gpu.upload_f32(&qg);
+        let q = gpu.attn_prep_paged_q8_strided(
+            &qg_b,
+            nh * 2 * hd,
+            &gpu.upload_f32(&k),
+            nkv * hd,
+            0,
+            &gpu.upload_f32(&v),
+            nkv * hd,
+            0,
+            &qn_b,
+            &kn_b,
+            &pool.k_pools[0],
+            &pool.v_pools[0],
+            &pool.k_scales[0],
+            &pool.v_scales[0],
+            &pt_buf,
+            t,
+            nh,
+            nkv,
+            hd,
+            pos0,
+            KV_PAGE_SIZE,
+            rope_dim,
+            theta,
+            eps,
+        );
+        for ti in 0..t {
+            let p = pos0 + ti;
+            for kh in 0..nkv {
+                let kr = norm_rope(
+                    &k[(ti * nkv + kh) * hd..(ti * nkv + kh + 1) * hd],
+                    &k_norm,
+                    p,
+                );
+                cpu_k[(p * nkv + kh) * hd..(p * nkv + kh + 1) * hd].copy_from_slice(&kr);
+                cpu_v[(p * nkv + kh) * hd..(p * nkv + kh + 1) * hd]
+                    .copy_from_slice(&v[(ti * nkv + kh) * hd..(ti * nkv + kh + 1) * hd]);
+            }
+        }
+        if t == 1 {
+            let o = gpu.attention_paged_q8_strided(
+                &q,
+                &qg_b,
+                nh * 2 * hd,
+                &pool.k_pools[0],
+                &pool.v_pools[0],
+                &pool.k_scales[0],
+                &pool.v_scales[0],
+                &pt_buf,
+                t,
+                nh,
+                nkv,
+                hd,
+                pos0,
+                KV_PAGE_SIZE,
+            );
+            let p = pos0;
+            let mut want = vec![0f32; nh * hd];
+            for h in 0..nh {
+                let kvh = h / (nh / nkv);
+                let base = h * 2 * hd;
+                let q_cpu = norm_rope(&qg[base..base + hd], &q_norm, p);
+                let scores: Vec<f32> = (0..=p)
+                    .map(|s| {
+                        (0..hd)
+                            .map(|d| q_cpu[d] * cpu_k[(s * nkv + kvh) * hd + d])
+                            .sum::<f32>()
+                            / (hd as f32).sqrt()
+                    })
+                    .collect();
+                let mx = scores.iter().cloned().fold(f32::MIN, f32::max);
+                let e: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f32 = e.iter().sum();
+                for d in 0..hd {
+                    let a: f32 = (0..=p)
+                        .map(|s| e[s] * cpu_v[(s * nkv + kvh) * hd + d])
+                        .sum::<f32>()
+                        / sum;
+                    let gate = qg[base + hd + d];
+                    want[h * hd + d] = a / (1.0 + (-gate).exp());
+                }
+            }
+            check(
+                &format!("paged_attention q8 t=1 pos0={pos0}"),
+                &gpu.read_f32(&o),
+                &want,
+                2.5e-2,
+            )?;
+        }
+        pos0 += t;
+    }
+    Ok(())
+}
+
 fn radix_test(gpu: &Gpu) -> Result<()> {
     let mut pool = KvPool::new(gpu, 1, 6, 2, 256);
     let mut radix = RadixTree::new(4);
@@ -1164,6 +1301,29 @@ fn radix_test(gpu: &Gpu) -> Result<()> {
     for p in held {
         pool.unpin(p);
     }
-    println!("ok   radix tree + paged kv eviction");
+    // Also verify host-RAM Radix KV offload + restore round-trip on a tiny 2-page VRAM pool.
+    let mut tiny_pool = KvPool::new_with_quant(gpu, 1, 2, 2, 256, KvQuant::Q8);
+    let mut off_radix = RadixTree::with_host_offload(4, 16 << 20);
+    let pa = tiny_pool.alloc_page_with_offload(gpu, &mut off_radix).unwrap();
+    let pb = tiny_pool.alloc_page_with_offload(gpu, &mut off_radix).unwrap();
+    let prefix: Vec<u32> = (1000..1032).collect();
+    off_radix.insert_prefix(&prefix, &[pa, pb], Some(mk_ckpt(3.0)), &mut tiny_pool);
+    tiny_pool.unpin(pa);
+    tiny_pool.unpin(pb);
+    // Allocating 2 fresh pages forces offloading `prefix` to host RAM.
+    let pc = tiny_pool.alloc_page_with_offload(gpu, &mut off_radix).unwrap();
+    let pd = tiny_pool.alloc_page_with_offload(gpu, &mut off_radix).unwrap();
+    ensure!(off_radix.host_offloads == 1, "expected host offload");
+    tiny_pool.unpin(pc);
+    tiny_pool.unpin(pd);
+    // Matching `prefix` must restore it from host RAM back into VRAM.
+    let mut q = prefix.clone();
+    q.push(42);
+    let m = off_radix.match_prefix_with_restore(&q, &mut tiny_pool, gpu, true, true);
+    ensure!(m.matched_tokens == 32 && off_radix.host_restores == 1, "expected host restore");
+    for p in m.pages {
+        tiny_pool.unpin(p);
+    }
+    println!("ok   radix tree + paged kv eviction + host offload/restore");
     Ok(())
 }

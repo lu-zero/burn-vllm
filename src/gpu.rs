@@ -196,7 +196,7 @@ impl Gpu {
         for (dst, offset, data) in writes {
             assert!(offset + data.len() <= dst.len);
             let start = (offset * 4) as u64;
-            let end = dst.h.size() - start - (data.len() * 4) as u64;
+            let end = dst.h.size_in_used() - start - (data.len() * 4) as u64;
             let h = dst.h.clone().offset_start(start).offset_end(end);
             self.client.write(&h, Bytes::from_elems(data));
         }
@@ -210,6 +210,19 @@ impl Gpu {
     pub fn read_u32(&self, b: &Buf) -> Vec<u32> {
         let bytes = self.client.read_one_unchecked(b.h.clone());
         bytemuck::cast_slice::<u8, u32>(&bytes[..b.len * 4]).to_vec()
+    }
+
+    /// Read `len` `u32` elements starting at element `offset` from `b`.
+    pub fn read_u32_range(&self, b: &Buf, offset: usize, len: usize) -> Vec<u32> {
+        assert!(offset + len <= b.len);
+        if len == 0 {
+            return Vec::new();
+        }
+        let start = (offset * 4) as u64;
+        let end = b.h.size_in_used() - start - (len * 4) as u64;
+        let h = b.h.clone().offset_start(start).offset_end(end);
+        let bytes = self.client.read_one_unchecked(h);
+        bytemuck::cast_slice::<u8, u32>(&bytes[..len * 4]).to_vec()
     }
 
     /// Issue a device-to-host `u32` readback (flushing queued compute + copy immediately)
@@ -985,6 +998,168 @@ impl Gpu {
                 qg.arg(),
                 k_pool.argv(),
                 v_pool.arg(),
+                page_table.arg(),
+                parts.arg(),
+                ml.arg(),
+                nh as u32,
+                nkv as u32,
+                qg_stride as u32,
+                pos0 as u32,
+                page_size as u32,
+                split_len as u32,
+                scale,
+                hd,
+                true,
+            );
+            kernels::attention_combine::launch_unchecked(
+                &self.client,
+                CubeCount::Static(nh as u32, t as u32, 1),
+                CubeDim::new_1d(hd as u32),
+                parts.arg(),
+                ml.arg(),
+                qg.arg(),
+                out.arg(),
+                nh as u32,
+                qg_stride as u32,
+                nsplit as u32,
+                hd,
+            );
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_prep_paged_q8_strided(
+        &self,
+        qg: &Buf,
+        qg_stride: usize,
+        k: &Buf,
+        k_stride: usize,
+        k_off: usize,
+        v: &Buf,
+        v_stride: usize,
+        v_off: usize,
+        q_norm: &Buf,
+        k_norm: &Buf,
+        k_pool: &Buf,
+        v_pool: &Buf,
+        k_scales: &Buf,
+        v_scales: &Buf,
+        page_table: &Buf,
+        t: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        pos0: usize,
+        page_size: usize,
+        rope_dim: usize,
+        theta: f32,
+        eps: f32,
+    ) -> Buf {
+        let q = self.alloc(t * nh * hd);
+        unsafe {
+            kernels::attn_prep_paged_q8::launch_unchecked(
+                &self.client,
+                CubeCount::Static((nh + nkv) as u32, t as u32, 1),
+                CubeDim::new_1d(hd as u32),
+                qg.arg(),
+                k.arg(),
+                v.arg(),
+                q_norm.arg(),
+                k_norm.arg(),
+                q.arg(),
+                k_pool.arg(),
+                v_pool.arg(),
+                k_scales.arg(),
+                v_scales.arg(),
+                page_table.arg(),
+                nh as u32,
+                nkv as u32,
+                qg_stride as u32,
+                k_stride as u32,
+                k_off as u32,
+                v_stride as u32,
+                v_off as u32,
+                pos0 as u32,
+                page_size as u32,
+                rope_dim as u32,
+                theta,
+                eps,
+                hd,
+            );
+        }
+        q
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_paged_q8_strided(
+        &self,
+        q: &Buf,
+        qg: &Buf,
+        qg_stride: usize,
+        k_pool: &Buf,
+        v_pool: &Buf,
+        k_scales: &Buf,
+        v_scales: &Buf,
+        page_table: &Buf,
+        t: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        pos0: usize,
+        page_size: usize,
+    ) -> Buf {
+        assert_eq!(
+            hd, 256,
+            "attention_paged_q8 kernel assumes 32 keys x 8 lanes per tile"
+        );
+        let out = self.alloc(t * nh * hd);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let nkeys = pos0 + t;
+        let (nsplit, split_len) = match attention_paged_split_plan(t, nh, nkeys) {
+            SplitPlan::Single => {
+                unsafe {
+                    kernels::attention_paged_q8::launch_unchecked(
+                        &self.client,
+                        CubeCount::Static(nh as u32, t as u32, 1),
+                        CubeDim::new_1d(hd as u32),
+                        q.arg(),
+                        qg.arg(),
+                        k_pool.argv(),
+                        v_pool.arg(),
+                        k_scales.arg(),
+                        v_scales.arg(),
+                        page_table.arg(),
+                        out.arg(),
+                        self.dummy.arg(),
+                        nh as u32,
+                        nkv as u32,
+                        qg_stride as u32,
+                        pos0 as u32,
+                        page_size as u32,
+                        nkeys as u32,
+                        scale,
+                        hd,
+                        false,
+                    );
+                }
+                return out;
+            }
+            SplitPlan::Split { nsplit, split_len } => (nsplit, split_len),
+        };
+        let parts = self.alloc(t * nh * nsplit * hd);
+        let ml = self.alloc(t * nh * nsplit * 2);
+        unsafe {
+            kernels::attention_paged_q8::launch_unchecked(
+                &self.client,
+                CubeCount::Static(nh as u32, t as u32, nsplit as u32),
+                CubeDim::new_1d(hd as u32),
+                q.arg(),
+                qg.arg(),
+                k_pool.argv(),
+                v_pool.arg(),
+                k_scales.arg(),
+                v_scales.arg(),
                 page_table.arg(),
                 parts.arg(),
                 ml.arg(),

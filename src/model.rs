@@ -56,7 +56,7 @@ use crate::gpu::{Buf, Gpu, QWeight};
 use crate::kernels::{MOE_DESC, MOE_MAXM};
 use crate::prefetch::{DiskPrefetcher, LayerExpertLayout, PrefetchPriority, RouterLookahead};
 use crate::quant::{self, fmt};
-use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, RadixTree};
+use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, KvQuant, KvQuantMode, RadixTree};
 use crate::tier::{
     self, AdaptPolicy, ExpertBytes, RamExpertCache, TierSource, auto_vram_reserve,
     choose_expert_slots, gpu_expert_slice_bytes, gpu_tensor_bytes, host_available_ram,
@@ -950,6 +950,10 @@ pub struct LoadOptions {
     pub prefetch_threads: usize,
     /// Skip eager startup preload of VRAM expert slots (fill lazily on demand).
     pub lazy_experts: bool,
+    /// KV cache storage precision (`Auto`, `F16`, or `Q8`).
+    pub kv_quant: KvQuantMode,
+    /// Host-RAM budget for offloaded RadixAttention KV pages (`0` disables host offload).
+    pub kv_host_offload_bytes: usize,
     pub max_ctx: usize,
     /// Draft tokens per speculative step (0 = no speculative decoding); sizes the
     /// rollback snapshots reserved in VRAM.
@@ -967,6 +971,8 @@ impl Default for LoadOptions {
             drop_page_cache: None,
             prefetch_threads: 4,
             lazy_experts: false,
+            kv_quant: KvQuantMode::Auto,
+            kv_host_offload_bytes: 512 << 20,
             max_ctx: 8192,
             spec_k: 0,
         }
@@ -1138,8 +1144,6 @@ impl Model {
         };
         let num_pages = opts.max_ctx.div_ceil(KV_PAGE_SIZE);
         let n_attn_layers = cfg.n_layers / cfg.full_attn_interval + cfg.n_mtp;
-        let kv_bytes =
-            n_attn_layers * 2 * num_pages * KV_PAGE_SIZE * cfg.n_kv * (cfg.head_dim / 2) * 4;
         let is_wgpu = gpu.client.name().starts_with("wgpu");
         let total_vram = opts
             .vram_budget
@@ -1151,6 +1155,11 @@ impl Model {
         } else {
             total_vram
         };
+        let kv_quant =
+            opts.kv_quant
+                .resolve(effective_vram, n_attn_layers, num_pages, cfg.n_kv, cfg.head_dim);
+        let kv_bytes =
+            KvPool::bytes_for(n_attn_layers, num_pages, cfg.n_kv, cfg.head_dim, kv_quant);
         // Speculative decoding keeps per-token GDN state snapshots for rollback.
         let gdn_layers = cfg.n_layers - cfg.n_layers / cfg.full_attn_interval;
         let snap_bytes = opts.spec_k
@@ -1235,12 +1244,13 @@ impl Model {
             g.advise_sequential();
         }
         eprintln!(
-            "vram budget {:.2} GiB: dense {}/{} layers + lm_head {} ({:.2} GiB), kv {:.2} GiB, experts {}/{} slots/layer ({:.2} GiB), ram cache {:.2} GiB, io {} (drop_pc={})",
+            "vram budget {:.2} GiB: dense {}/{} layers + lm_head {} ({:.2} GiB), kv {:?} {:.2} GiB, experts {}/{} slots/layer ({:.2} GiB), ram cache {:.2} GiB, io {} (drop_pc={})",
             total_vram as f64 / (1u64 << 30) as f64,
             resident_layers,
             cfg.n_layers,
             if lm_head_resident { "vram" } else { "stream" },
             dense_plan.resident_bytes as f64 / (1u64 << 30) as f64,
+            kv_quant,
             kv_bytes as f64 / (1u64 << 30) as f64,
             slots,
             cfg.n_experts,
@@ -1510,8 +1520,9 @@ impl Model {
                 attn_idx.push(None);
             }
         }
-        let kv_pool = KvPool::new(&gpu, n_attn_layers, num_pages, cfg.n_kv, cfg.head_dim);
-        let radix = RadixTree::new(8);
+        let kv_pool =
+            KvPool::new_with_quant(&gpu, n_attn_layers, num_pages, cfg.n_kv, cfg.head_dim, kv_quant);
+        let radix = RadixTree::with_host_offload(8, opts.kv_host_offload_bytes);
         let gguf = Arc::new(gguf);
         let ram_cache = Arc::new(RamExpertCache::new(ram_budget));
         let pf_threads = if cfg.n_experts > 0 && slots < cfg.n_experts {
@@ -1650,7 +1661,7 @@ impl Model {
         for _ in start..need {
             let p = self
                 .kv_pool
-                .alloc_page(&mut self.radix)
+                .alloc_page_with_offload(&self.gpu, &mut self.radix)
                 .context("paged KV pool exhausted")?;
             st.page_table.push(p);
             added.push(p);
@@ -1734,9 +1745,13 @@ impl Model {
     ) -> Result<(Vec<f32>, usize)> {
         ensure!(!prompt.is_empty(), "empty prompt");
         let require_gdn = self.has_gdn();
-        let m = self
-            .radix
-            .match_prefix(prompt, &mut self.kv_pool, require_gdn, true);
+        let m = self.radix.match_prefix_with_restore(
+            prompt,
+            &mut self.kv_pool,
+            &self.gpu,
+            require_gdn,
+            true,
+        );
         let matched = m.matched_tokens;
         if matched > 0 {
             st.page_table.extend_from_slice(&m.pages);
@@ -2141,36 +2156,65 @@ impl Model {
         let gm = self.gemm_min_m;
         let gpu = &self.gpu;
         let (kp, vp) = (&self.kv_pool.k_pools[ai], &self.kv_pool.v_pools[ai]);
+        let (ks, vs) = (&self.kv_pool.k_scales[ai], &self.kv_pool.v_scales[ai]);
         match proj {
             AttnProj::Fused(w_qkv) => {
                 let qkv = gpu.linear(w_qkv, h, t, gm);
                 let qg_w = c.n_heads * 2 * c.head_dim;
                 let kv_w = c.n_kv * c.head_dim;
                 let stride = qg_w + 2 * kv_w;
-                let q = gpu.attn_prep_paged_strided(
-                    &qkv,
-                    stride,
-                    &qkv,
-                    stride,
-                    qg_w,
-                    &qkv,
-                    stride,
-                    qg_w + kv_w,
-                    q_norm,
-                    k_norm,
-                    kp,
-                    vp,
-                    &st.page_table_buf,
-                    t,
-                    c.n_heads,
-                    c.n_kv,
-                    c.head_dim,
-                    pos,
-                    KV_PAGE_SIZE,
-                    c.rope_dim,
-                    c.rope_theta,
-                    c.eps,
-                );
+                let q = match self.kv_pool.quant {
+                    KvQuant::F16 => gpu.attn_prep_paged_strided(
+                        &qkv,
+                        stride,
+                        &qkv,
+                        stride,
+                        qg_w,
+                        &qkv,
+                        stride,
+                        qg_w + kv_w,
+                        q_norm,
+                        k_norm,
+                        kp,
+                        vp,
+                        &st.page_table_buf,
+                        t,
+                        c.n_heads,
+                        c.n_kv,
+                        c.head_dim,
+                        pos,
+                        KV_PAGE_SIZE,
+                        c.rope_dim,
+                        c.rope_theta,
+                        c.eps,
+                    ),
+                    KvQuant::Q8 => gpu.attn_prep_paged_q8_strided(
+                        &qkv,
+                        stride,
+                        &qkv,
+                        stride,
+                        qg_w,
+                        &qkv,
+                        stride,
+                        qg_w + kv_w,
+                        q_norm,
+                        k_norm,
+                        kp,
+                        vp,
+                        ks,
+                        vs,
+                        &st.page_table_buf,
+                        t,
+                        c.n_heads,
+                        c.n_kv,
+                        c.head_dim,
+                        pos,
+                        KV_PAGE_SIZE,
+                        c.rope_dim,
+                        c.rope_theta,
+                        c.eps,
+                    ),
+                };
                 (q, qkv, stride)
             }
             AttnProj::Split {
@@ -2181,27 +2225,103 @@ impl Model {
                 let qg = gpu.linear(wq, h, t, gm);
                 let k = gpu.linear(wk, h, t, gm);
                 let v = gpu.linear(wv, h, t, gm);
-                let q = gpu.attn_prep_paged(
-                    &qg,
-                    &k,
-                    &v,
-                    q_norm,
-                    k_norm,
-                    kp,
-                    vp,
-                    &st.page_table_buf,
-                    t,
-                    c.n_heads,
-                    c.n_kv,
-                    c.head_dim,
-                    pos,
-                    KV_PAGE_SIZE,
-                    c.rope_dim,
-                    c.rope_theta,
-                    c.eps,
-                );
+                let q = match self.kv_pool.quant {
+                    KvQuant::F16 => gpu.attn_prep_paged(
+                        &qg,
+                        &k,
+                        &v,
+                        q_norm,
+                        k_norm,
+                        kp,
+                        vp,
+                        &st.page_table_buf,
+                        t,
+                        c.n_heads,
+                        c.n_kv,
+                        c.head_dim,
+                        pos,
+                        KV_PAGE_SIZE,
+                        c.rope_dim,
+                        c.rope_theta,
+                        c.eps,
+                    ),
+                    KvQuant::Q8 => gpu.attn_prep_paged_q8_strided(
+                        &qg,
+                        c.n_heads * 2 * c.head_dim,
+                        &k,
+                        c.n_kv * c.head_dim,
+                        0,
+                        &v,
+                        c.n_kv * c.head_dim,
+                        0,
+                        q_norm,
+                        k_norm,
+                        kp,
+                        vp,
+                        ks,
+                        vs,
+                        &st.page_table_buf,
+                        t,
+                        c.n_heads,
+                        c.n_kv,
+                        c.head_dim,
+                        pos,
+                        KV_PAGE_SIZE,
+                        c.rope_dim,
+                        c.rope_theta,
+                        c.eps,
+                    ),
+                };
                 (q, qg, c.n_heads * 2 * c.head_dim)
             }
+        }
+    }
+
+    /// Dispatch paged causal attention using the pool's configured KV precision (`F16` or `Q8`).
+    #[allow(clippy::too_many_arguments)]
+    fn run_paged_attention(
+        &self,
+        q: &Buf,
+        qg: &Buf,
+        qg_stride: usize,
+        ai: usize,
+        t: usize,
+        pos: usize,
+        st: &State,
+    ) -> Buf {
+        let c = &self.cfg;
+        let (kp, vp) = (&self.kv_pool.k_pools[ai], &self.kv_pool.v_pools[ai]);
+        match self.kv_pool.quant {
+            KvQuant::F16 => self.gpu.attention_paged_strided(
+                q,
+                qg,
+                qg_stride,
+                kp,
+                vp,
+                &st.page_table_buf,
+                t,
+                c.n_heads,
+                c.n_kv,
+                c.head_dim,
+                pos,
+                KV_PAGE_SIZE,
+            ),
+            KvQuant::Q8 => self.gpu.attention_paged_q8_strided(
+                q,
+                qg,
+                qg_stride,
+                kp,
+                vp,
+                &self.kv_pool.k_scales[ai],
+                &self.kv_pool.v_scales[ai],
+                &st.page_table_buf,
+                t,
+                c.n_heads,
+                c.n_kv,
+                c.head_dim,
+                pos,
+                KV_PAGE_SIZE,
+            ),
         }
     }
 
@@ -2350,23 +2470,9 @@ impl Model {
                     _ => unreachable!(),
                 };
                 let ai = self.attn_idx[li].expect("full-attn layer index");
-                let (kp, vp) = (&self.kv_pool.k_pools[ai], &self.kv_pool.v_pools[ai]);
                 let (q, qg, qg_stride) =
                     self.attn_proj_prep(proj, &w.q_norm, &w.k_norm, &h, t, ai, pos, st);
-                let o = gpu.attention_paged_strided(
-                    &q,
-                    &qg,
-                    qg_stride,
-                    kp,
-                    vp,
-                    &st.page_table_buf,
-                    t,
-                    c.n_heads,
-                    c.n_kv,
-                    c.head_dim,
-                    pos,
-                    KV_PAGE_SIZE,
-                );
+                let o = self.run_paged_attention(&q, &qg, qg_stride, ai, t, pos, st);
                 gpu.linear_acc(o_w, &o, t, x, gm);
             }
         }

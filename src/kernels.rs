@@ -1422,6 +1422,250 @@ pub fn attention_paged(
     }
 }
 
+/// Paged symmetric-INT8 (Q8) variant of [`attn_prep_paged`]: quantizes each `(token, kv_head)`
+/// vector into 4x `i8` per `u32` (`[num_pages, page_size, NKV, HD/4]` u32) plus one `f32`
+/// per-head scale (`[num_pages, page_size, NKV]` f32), cutting KV VRAM nearly in half (~49%).
+#[cube(launch_unchecked)]
+pub fn attn_prep_paged_q8(
+    qg: &[f32],
+    k: &[f32],
+    v: &[f32],
+    q_norm: &[f32],
+    k_norm: &[f32],
+    q_out: &mut [f32],
+    k_pool: &mut [u32],
+    v_pool: &mut [u32],
+    k_scales: &mut [f32],
+    v_scales: &mut [f32],
+    page_table: &[u32],
+    nh: u32,
+    nkv: u32,
+    qg_stride: u32,
+    k_stride: u32,
+    k_off: u32,
+    v_stride: u32,
+    v_off: u32,
+    pos0: u32,
+    page_size: u32,
+    rope_dim: u32,
+    theta: f32,
+    eps: f32,
+    #[comptime] hd: usize,
+) {
+    let mut smem = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut smem_v = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut buf = Shared::<[f32]>::new_slice(hd);
+    let head = CUBE_POS_X as usize;
+    let t = CUBE_POS_Y as usize;
+    let d = UNIT_POS as usize;
+    let nh = nh as usize;
+    let nkv = nkv as usize;
+    let is_q = head < nh;
+    let x = if is_q {
+        qg[t * qg_stride as usize + head * 2 * hd + d]
+    } else {
+        k[t * k_stride as usize + k_off as usize + (head - nh) * hd + d]
+    };
+    let wn = if is_q { q_norm[d] } else { k_norm[d] };
+    let ss = cube_sum(x * x, &mut smem);
+    let xn = x / f32::sqrt(ss / f32::cast_from(hd) + eps) * wn;
+    buf[d] = xn;
+    sync_cube();
+    let rd = rope_dim as usize;
+    let half = rd / 2;
+    let pos = f32::cast_from(pos0 as usize + t);
+    let mut y = xn;
+    if d < rd {
+        let i = d % half;
+        let freq = f32::exp(-f32::ln(theta) * 2.0 * f32::cast_from(i) / f32::cast_from(rd));
+        let ang = pos * freq;
+        let c = f32::cos(ang);
+        let s = f32::sin(ang);
+        if d < half {
+            y = xn * c - buf[d + half] * s;
+        } else {
+            y = xn * c + buf[d - half] * s;
+        }
+    }
+    let mut vv = 0.0f32;
+    if !is_q {
+        let kvh = head - nh;
+        vv = v[t * v_stride as usize + v_off as usize + kvh * hd + d];
+    }
+    let ay = select(y < 0.0f32, -y, y);
+    let av = select(vv < 0.0f32, -vv, vv);
+    let pk_max = plane_max(ay);
+    let pv_max = plane_max(av);
+    let np = (CUBE_DIM / PLANE_DIM) as usize;
+    let plane = (UNIT_POS / PLANE_DIM) as usize;
+    if UNIT_POS_PLANE == 0 {
+        smem[plane] = pk_max;
+        smem_v[plane] = pv_max;
+    }
+    sync_cube();
+    let mut max_k = smem[0];
+    let mut max_v = smem_v[0];
+    for p in 1..np {
+        max_k = max(max_k, smem[p]);
+        max_v = max(max_v, smem_v[p]);
+    }
+    let sk = max_k / 127.0f32;
+    let sv = max_v / 127.0f32;
+    let inv_k = select(sk > 0.0f32, 1.0f32 / sk, 0.0f32);
+    let inv_v = select(sv > 0.0f32, 1.0f32 / sv, 0.0f32);
+
+    let yq0 = max(min(y * inv_k, 127.0f32), -127.0f32);
+    let yq1 = yq0 + select(yq0 >= 0.0f32, 0.5f32, -0.5f32);
+    let bk0 = u32::reinterpret(i32::cast_from(yq1)) & 0xFFu32;
+    let bk1 = plane_shuffle_xor(bk0, 1);
+    let pk = bk0 | (bk1 << 8);
+    let pk2 = plane_shuffle_xor(pk, 2);
+
+    let vq0 = max(min(vv * inv_v, 127.0f32), -127.0f32);
+    let vq1 = vq0 + select(vq0 >= 0.0f32, 0.5f32, -0.5f32);
+    let bv0 = u32::reinterpret(i32::cast_from(vq1)) & 0xFFu32;
+    let bv1 = plane_shuffle_xor(bv0, 1);
+    let pv = bv0 | (bv1 << 8);
+    let pv2 = plane_shuffle_xor(pv, 2);
+
+    if is_q {
+        q_out[(t * nh + head) * hd + d] = y;
+    } else {
+        let kvh = head - nh;
+        let p = pos0 as usize + t;
+        let page_sz = page_size as usize;
+        let page = page_table[p / page_sz] as usize;
+        let off = p % page_sz;
+        let kv_slot = (page * page_sz + off) * nkv + kvh;
+        if d % 4 == 0 {
+            let dst = kv_slot * (hd / 4) + (d / 4);
+            k_pool[dst] = pk | (pk2 << 16);
+            v_pool[dst] = pv | (pv2 << 16);
+        }
+        if d == 0 {
+            k_scales[kv_slot] = sk;
+            v_scales[kv_slot] = sv;
+        }
+    }
+}
+
+/// Paged symmetric-INT8 (Q8) causal attention over `k_pool`/`v_pool` + per-head scales.
+/// HD must be 256 (32 keys x 8 lanes per tile; 2 `V4u` loads per lane instead of 4).
+#[cube(launch_unchecked)]
+pub fn attention_paged_q8(
+    q: &[f32],
+    qg: &[f32],
+    k_pool: &[V4u],
+    v_pool: &[u32],
+    k_scales: &[f32],
+    v_scales: &[f32],
+    page_table: &[u32],
+    out: &mut [f32],
+    ml: &mut [f32],
+    nh: u32,
+    nkv: u32,
+    qg_stride: u32,
+    pos0: u32,
+    page_size: u32,
+    split_len: u32,
+    scale: f32,
+    #[comptime] hd: usize,
+    #[comptime] partial: bool,
+) {
+    let mut qs = Shared::<[f32]>::new_slice(hd);
+    let mut sc = Shared::<[f32]>::new_slice(32usize);
+    let mut tile_slots = Shared::<[u32]>::new_slice(32usize);
+    let mut tile_vs = Shared::<[f32]>::new_slice(32usize);
+    let h = CUBE_POS_X as usize;
+    let t = CUBE_POS_Y as usize;
+    let split = CUBE_POS_Z as usize;
+    let nsplit = CUBE_COUNT_Z as usize;
+    let d = UNIT_POS as usize;
+    let nh = nh as usize;
+    let nkv = nkv as usize;
+    let page_sz = page_size as usize;
+    let kvh = h / (nh / nkv);
+    qs[d] = q[(t * nh + h) * hd + d] * scale;
+    sync_cube();
+    let nkeys = pos0 as usize + t + 1;
+    let begin = split * split_len as usize;
+    let end = min(nkeys, begin + split_len as usize);
+    let kk = d / 8;
+    let part = d % 8;
+    let span = hd / 8;
+    let d_word = d / 4;
+    let d_shift = ((d % 4) * 8) as u32;
+    let mut m = f32::new(-1.0e30);
+    let mut l = 0.0f32;
+    let mut acc = 0.0f32;
+    let mut s0 = begin;
+    while s0 < end {
+        let s = s0 + kk;
+        let mut partial_dot = 0.0f32;
+        if s < end {
+            let page = page_table[s / page_sz] as usize;
+            let off = s % page_sz;
+            let kv_slot = (page * page_sz + off) * nkv + kvh;
+            if part == 0 {
+                tile_slots[kk] = kv_slot as u32;
+                tile_vs[kk] = v_scales[kv_slot];
+            }
+            let kb = (kv_slot * (hd / 4) + part * (span / 4)) / 4;
+            #[unroll]
+            for i in 0..comptime!(hd / 128) {
+                let kv = k_pool[kb + i];
+                #[unroll]
+                for j in 0..4usize {
+                    let w = kv.extract(j);
+                    let base = part * span + i * 16 + j * 4;
+                    partial_dot += qs[base] * sext8(w & 0xFF)
+                        + qs[base + 1] * sext8((w >> 8) & 0xFF)
+                        + qs[base + 2] * sext8((w >> 16) & 0xFF)
+                        + qs[base + 3] * sext8((w >> 24) & 0xFF);
+                }
+            }
+            partial_dot *= k_scales[kv_slot];
+        }
+        partial_dot += plane_shuffle_xor(partial_dot, 1);
+        partial_dot += plane_shuffle_xor(partial_dot, 2);
+        partial_dot += plane_shuffle_xor(partial_dot, 4);
+        if part == 0 {
+            sc[kk] = select(s < end, partial_dot, f32::new(-1.0e30));
+        }
+        sync_cube();
+        let mut tmax = m;
+        #[unroll]
+        for i in 0..32usize {
+            tmax = max(tmax, sc[i]);
+        }
+        let corr = f32::exp(m - tmax);
+        l *= corr;
+        acc *= corr;
+        let cnt = min(32usize, end - s0);
+        for i in 0..cnt {
+            let pe = f32::exp(sc[i] - tmax);
+            l += pe;
+            let kv_slot = tile_slots[i] as usize;
+            let vw = v_pool[kv_slot * (hd / 4) + d_word];
+            acc += pe * (sext8((vw >> d_shift) & 0xFF) * tile_vs[i]);
+        }
+        m = tmax;
+        sync_cube();
+        s0 += 32;
+    }
+    if comptime!(partial) {
+        let r = (t * nh + h) * nsplit + split;
+        out[r * hd + d] = acc;
+        if d == 0 {
+            ml[r * 2] = m;
+            ml[r * 2 + 1] = l;
+        }
+    } else {
+        let gate = qg[t * qg_stride as usize + h * 2 * hd + hd + d];
+        out[(t * nh + h) * hd + d] = acc / l * sigmoid(gate);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Mixture of experts
 // ---------------------------------------------------------------------------
