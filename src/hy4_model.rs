@@ -1,9 +1,45 @@
-//! Hy4-flash CPU forward (P2), transcribed from llama.cpp `hy-v4-flash.cpp` @ 15fcfc735.
+//! Hy4-flash CPU forward, transcribed from llama.cpp `hy-v4-flash.cpp` @ 15fcfc735.
 //!
-//! Deliberate approximations for the first gate:
-//! - Engram/PLE deltas are skipped: their lookup table lives on shard 2 as F8_E4M3.
-//! - The indexer's top-2048 selection is replaced by all causal MLA cells (valid while the
-//!   prompt is shorter than ~2044 cells).
+//! # Numerics
+//!
+//! Each token is decoded on its own, with the arithmetic llama.cpp applies to a
+//! single-token decode on aarch64 (DotProd + i8mm, weight repacking enabled)
+//! reproduced bit for bit: the same activation quantization and kernel reduction
+//! orders, libm for the transcendental functions ggml calls, and ggml's own
+//! polynomial `expf` where it uses that instead. Decoding the same tokens one at
+//! a time, every tensor both sides expose by name and every KV cell compared
+//! equal with that oracle along two greedy paths, and the ten single-decode
+//! chains of the `hy4-parity` harness (`golden-single-decode.txt`) match.
+//!
+//! Not covered by that claim:
+//! - multi-token batches: llama.cpp runs them through gemm kernels whose
+//!   rounding differs, so a prompt decoded in one batch can pick another
+//!   near-tie token than the same prompt decoded token by token;
+//! - other targets (x86_64, builds without repacking) and other libms. The code
+//!   is correct there, but only the configuration above is verified bit for bit;
+//! - 512 or more cached keys against a multi-threaded oracle, whose flash
+//!   kernel then splits the key range per thread. This implementation does not
+//!   depend on `--cpu-threads`.
+//!
+//! # Environment knobs
+//!
+//! All off by default.
+//! - `HY4_NO_Q8DOT`: dequantize-then-f32-dot for Q8_0 rows instead of the
+//!   quantized dots (an A/B aid, not oracle-exact).
+//! - `HY4_NO_MV_MANY`: one Rayon dispatch per projection instead of batching
+//!   compatible ones.
+//! - `HY4_PREFILL_BATCH=1` (`HY4_PREFILL_BATCH_SIZE` tokens per batch): batched
+//!   prompt prefill through [`forward_prompt_batch`]; not verified bit for bit.
+//! - `HY4_USE_INDEXER`: the pooled indexer instead of all causal cells; not
+//!   verified bit for bit.
+//! - `HY4_DUMP=<dir>`: text dumps of named tensors (one f32 per line) for the
+//!   token at `HY4_DUMP_POS`, or every token when unset. Layer 0 only unless
+//!   `HY4_DUMP_ALL` is set. `HY4_DUMP_KV_CELLS` adds the KV cache,
+//!   `HY4_MOE_DUMP_LAYER=<n>` the MoE intermediates of one layer.
+//!
+//! # Deliberate approximations
+//! - The indexer's top-2048 selection is replaced by all causal MLA cells (valid
+//!   while the prompt is shorter than ~2048 cells, where top-k covers them all).
 //! - M-RoPE text inputs use one position plane, i.e. plain RoPE on the tail 64 dims.
 
 use crate::cpu_moe::{QuantX, dot_q8};
@@ -20,9 +56,9 @@ static DUMP_POS: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// Selected layer for per-layer numeric dumps.
 static DUMP_LAYER: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// Route Q8_0 rows through the per-32 quantized-dot path (ggml's own scheme).
-/// HY4_NO_Q8DOT restores the exact dequantize-then-f32-dot path for A/B checks.
-fn q8dot_enabled() -> bool {
+/// Route Q8_0 rows through ggml's quantized dots. `HY4_NO_Q8DOT` swaps in a
+/// dequantize-then-f32-dot path for A/B checks (not oracle-exact).
+pub(crate) fn q8dot_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("HY4_NO_Q8DOT").is_none())
 }
@@ -50,12 +86,6 @@ fn prefill_batch_size() -> usize {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(8)
         .clamp(1, 64)
-}
-
-/// Dot one weight row with `x`, using the quantized path for Q8_0 rows when enabled.
-/// `qx` is the per-32 activation quantization of `x` (unused by scalar backends).
-fn q8dot_row(ty: GgmlType, row: &[u8], x: &[f32], qx: &QuantX) -> Option<f32> {
-    (ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0).then(|| dot_q8(ty, row, qx, x))
 }
 
 pub struct State {
@@ -87,31 +117,46 @@ pub struct Model<'a> {
     shard2: Option<std::path::PathBuf>,
 }
 
+/// Dump directory from `HY4_DUMP`; `None` means every dump is a no-op.
+fn dump_dir() -> Option<&'static str> {
+    static DIR: OnceLock<Option<String>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var("HY4_DUMP").ok())
+        .as_deref()
+}
+
+/// Whether the per-layer tensors of layer `il` are dumped: every layer with
+/// `HY4_DUMP_ALL`, otherwise layer 0 only.
+pub(crate) fn dump_layer(il: usize) -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    dump_dir().is_some()
+        && (il == 0 || *ALL.get_or_init(|| std::env::var_os("HY4_DUMP_ALL").is_some()))
+}
+
+/// Write `data` as text, one f32 per line, to
+/// `$HY4_DUMP/rust_s0_<name>[_l<layer>].bin`. With `HY4_DUMP_POS` set, only the
+/// token at that position is written.
 pub(crate) fn dump(name: &str, data: &[f32]) {
-    let Ok(dir) = std::env::var("HY4_DUMP") else {
+    let Some(dir) = dump_dir() else {
         return;
     };
     if let Ok(pos) = std::env::var("HY4_DUMP_POS") {
-        let cur = DUMP_POS.load(std::sync::atomic::Ordering::Relaxed);
+        let cur = DUMP_POS.load(Ordering::Relaxed);
         if pos.parse::<usize>().is_ok_and(|p| p != cur) {
             return;
         }
     }
-    let cur_layer = DUMP_LAYER.load(std::sync::atomic::Ordering::Relaxed);
-    let suffix = if cur_layer == usize::MAX {
-        String::new()
-    } else {
-        format!("_l{cur_layer}")
-    };
-    let path = format!("{dir}/rust_s0_{name}{suffix}.bin");
+    let cur_layer = DUMP_LAYER.load(Ordering::Relaxed);
+    let layer = (cur_layer != usize::MAX)
+        .then(|| format!("_l{cur_layer}"))
+        .unwrap_or_default();
+    let path = format!("{dir}/rust_s0_{name}{layer}.bin");
     use std::io::Write;
-    if let Ok(mut f) = std::fs::File::create(path) {
+    if let Ok(mut f) = std::fs::File::create(&path) {
         for &v in data {
             writeln!(f, "{v}").ok();
         }
     }
 }
-
 fn f32_vec(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     let (t, raw) = tensor(g, name)?;
     ensure!(
@@ -153,7 +198,7 @@ fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
                     if t.ty == GgmlType::F32 {
                         return crate::cpu_moe::dot_scalar(t.ty, row, x);
                     }
-                    dequant(t.ty, row, scratch);
+                    dequant(t.ty, row, scratch).expect("hy4: row length");
                     scratch.iter().zip(x).map(|(a, b)| a * b).sum()
                 },
             )
@@ -215,7 +260,7 @@ fn matvec_many(weights: &[(&TensorInfo, &[u8])], xs: &[&[f32]]) -> Vec<Vec<f32>>
                 Some(qx) => dot_q8(t.ty, row, qx, x),
                 None => {
                     let scratch = &mut scratch[..plan.cols];
-                    dequant(t.ty, row, scratch);
+                    dequant(t.ty, row, scratch).expect("hy4: row length");
                     scratch.iter().zip(x).map(|(a, b)| a * b).sum()
                 }
             };
@@ -237,8 +282,7 @@ fn kquant_row(ty: GgmlType, row: &[u8], q8s: &[crate::q8k::Q8K]) -> Option<f32> 
     }
 }
 
-/// Expert slice of a 3-D [cols, rows, experts] weight.
-///
+/// Assert that the weight takes `cols` inputs.
 fn ensure_dims(t: &TensorInfo, cols: usize) {
     assert_eq!(t.dims[0] as usize, cols, "{}: cols mismatch", t.name);
 }
@@ -271,7 +315,7 @@ fn experts_matvec(t: &TensorInfo, raw: &[u8], experts: &[usize], xs: &[Vec<f32>]
                         return v;
                     }
                 }
-                dequant(t.ty, row, scratch);
+                dequant(t.ty, row, scratch).expect("hy4: row length");
                 scratch.iter().zip(&xs[ei]).map(|(a, b)| a * b).sum()
             },
         )
@@ -330,7 +374,7 @@ fn experts_matvec_pair(
                     return;
                 }
             }
-            dequant(t.ty, row, scratch);
+            dequant(t.ty, row, scratch).expect("hy4: row length");
             *dst = scratch.iter().zip(x).map(|(a, b)| a * b).sum();
         },
     );
@@ -381,7 +425,7 @@ fn heads_matvec_many(
                     o[h * rows + r] = if t.ty == GgmlType::Q8_0 && q8dot_enabled() {
                         crate::cpu_moe::dot_q8_3d(t.ty, row, &qx, xh)
                     } else {
-                        dequant(t.ty, row, &mut scratch);
+                        dequant(t.ty, row, &mut scratch).expect("hy4: row length");
                         scratch.iter().zip(xh).map(|(a, b)| a * b).sum()
                     };
                 }
@@ -412,7 +456,7 @@ fn heads_matvec_many(
             *dst = if t.ty == GgmlType::Q8_0 && q8dot_enabled() {
                 crate::cpu_moe::dot_q8_3d(t.ty, row, &qxs[ti * heads + h], xh)
             } else {
-                dequant(t.ty, row, scratch);
+                dequant(t.ty, row, scratch).expect("hy4: row length");
                 scratch.iter().zip(xh).map(|(a, b)| a * b).sum()
             };
         },
@@ -570,39 +614,102 @@ fn dot_f32_ggml_n(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-/// ggml `ggml_vec_dot_f16_f32` on NEON: the f16 side is widened to f32 and the
-/// dot is evaluated in 64-element chunks, each reduced to one f32 and summed in
-/// a double accumulator. Used for the MLA score and value matmuls, whose
-/// weights are f16 KV-cache cells.
-fn dot_f16_f32_ggml(x: &[f32], y: &[f32]) -> f32 {
-    debug_assert_eq!(x.len(), y.len());
-    let n = x.len();
+/// ggml `ggml_vec_dot_f16_f32` on NEON for two logical vectors handed over as
+/// pairs of slices: the f16 side is widened to f32 and the dot is evaluated in
+/// 64-element chunks, each reduced to one f32 and summed in a double accumulator.
+fn dot_f16_f32_ggml<'a>(pairs: impl Iterator<Item = (&'a f32, &'a f32)>) -> f32 {
+    let mut pairs = pairs;
+    let (mut a, mut b) = ([0.0f32; 64], [0.0f32; 64]);
     let mut sumf = 0.0f64;
-    let mut i = 0;
-    while i + 64 <= n {
-        sumf += f64::from(dot_f32_ggml_n(&x[i..i + 64], &y[i..i + 64]));
-        i += 64;
-    }
-    if i < n {
-        sumf += f64::from(dot_f32_ggml_n(&x[i..], &y[i..]));
+    loop {
+        let mut n = 0usize;
+        for i in 0..64 {
+            match pairs.next() {
+                Some((&x, &y)) => {
+                    a[i] = x;
+                    b[i] = y;
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        if n == 0 {
+            break;
+        }
+        sumf += f64::from(dot_f32_ggml_n(&a[..n], &b[..n]));
     }
     sumf as f32
 }
 
+/// One attention head for one query token, the way ggml's CPU flash-attention
+/// kernel computes it: an online softmax over the cached cells in index order
+/// with the sink folded into the denominator.
+///
+/// `scores` holds the scaled query·key logits and `values` the first `vdim`
+/// elements of each cache cell. A logit above the running maximum rescales the
+/// value accumulator. The value update is a fused multiply-add, and so is the
+/// running sum inside the key loop, while the sink's copy of the sum is a plain
+/// multiply-add: that is how the oracle's compiler left the two, and swapping
+/// either moves nearly every output by an ulp.
+fn flash_attention<'a>(
+    scores: &[f32],
+    values: impl Iterator<Item = &'a [f32]>,
+    vdim: usize,
+    sink: f32,
+) -> Vec<f32> {
+    let mut vkq = vec![0.0f32; vdim];
+    let mut m = f32::NEG_INFINITY;
+    let mut total = 0.0f32;
+    for (&s, value) in scores.iter().zip(values) {
+        let mut ms = 1.0f32;
+        let mut vs = 1.0f32;
+        if s > m {
+            let mold = m;
+            m = s;
+            ms = expf(mold - m);
+            for v in &mut vkq {
+                *v *= ms;
+            }
+        } else {
+            vs = expf(s - m);
+        }
+        for (v, &kv) in vkq.iter_mut().zip(value) {
+            *v = kv.mul_add(vs, *v);
+        }
+        total = total.mul_add(ms, vs);
+    }
+    let mut ms = 1.0f32;
+    let mut vs = 1.0f32;
+    if sink > m {
+        ms = expf(m - sink);
+        for v in &mut vkq {
+            *v *= ms;
+        }
+    } else {
+        vs = expf(sink - m);
+    }
+    total = total * ms + vs;
+    let inv = 1.0f32 / total;
+    vkq.iter().map(|v| v * inv).collect()
+}
 fn mv(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
     let (t, raw) = tensor(g, name)?;
     Ok(matvec(t, raw, x))
 }
 
-fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
-    // ggml `ggml_compute_forward_rms_norm_f32` accumulates sum-of-squares in
-    // `ggml_float` (double), stores `mean` as f32, then `1/sqrtf(mean+eps)`.
+/// Reciprocal RMS of `x` as ggml's `rms_norm_f32` computes it: the f32 squares
+/// are accumulated in `ggml_float` (double), the mean is narrowed to f32, then
+/// `1 / sqrtf(mean + eps)`.
+pub(crate) fn rms_scale(x: &[f32], eps: f32) -> f32 {
     let sum: f64 = x.iter().fold(0.0f64, |s, &v| s + f64::from(v * v));
     let mean = (sum / x.len() as f64) as f32;
-    let scale = 1.0f32 / (mean + eps).sqrt();
-    x.iter().zip(w).map(|(&v, &s)| v * scale * s).collect()
+    1.0f32 / (mean + eps).sqrt()
 }
 
+fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let scale = rms_scale(x, eps);
+    x.iter().zip(w).map(|(&v, &s)| v * scale * s).collect()
+}
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + expf(-x))
 }
@@ -702,7 +809,7 @@ fn dense_ffn(g: &Gguf, b: &str, x: &[f32]) -> Result<Vec<f32>> {
     mv(g, &format!("{b}ffn_down.weight"), &act)
 }
 
-/// Layer whose MoE intermediates are written to the dump directory (default 1).
+/// The one layer whose MoE intermediates are dumped (`HY4_MOE_DUMP_LAYER`, default 1).
 fn moe_dump_layer() -> usize {
     static LAYER: OnceLock<usize> = OnceLock::new();
     *LAYER.get_or_init(|| {
@@ -713,41 +820,44 @@ fn moe_dump_layer() -> usize {
     })
 }
 
-fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<f32>> {
-    let logits = mv(g, &format!("{b}ffn_gate_inp.weight"), x)?;
-    let bias = f32_vec(g, &format!("{b}exp_probs_b.bias"))?;
+/// Expert selection as llama.cpp's `build_moe_ffn` does it: the `n_used` experts
+/// with the largest `sigmoid(logit) + bias`, in that order, each weighted by its
+/// un-biased `sigmoid(logit)`.
+fn select_experts(logits: &[f32], bias: &[f32], n_used: usize) -> (Vec<usize>, Vec<f32>) {
     let mut sel: Vec<(f32, usize)> = logits
         .iter()
-        .zip(&bias)
+        .zip(bias)
         .enumerate()
         .map(|(e, (&l, &b))| (sigmoid(l) + b, e))
         .collect();
     sel.sort_by(|a, b| b.0.total_cmp(&a.0));
-    sel.truncate(cfg.n_expert_used);
-    let mut weights: Vec<f32> = sel.iter().map(|&(_, e)| sigmoid(logits[e])).collect();
-    // ggml_sum_rows (ggml_vec_sum_f32) accumulates in `ggml_float` (double) and
-    // narrows once; a plain f32 running sum lands an ulp away.
-    let wsum: f32 = weights.iter().fold(0.0f64, |acc, &v| acc + f64::from(v)) as f32;
-    let wsum = wsum.max(6.103515625e-5);
-    if il == moe_dump_layer() {
-        dump("moe_raw_weights", &weights);
-        dump("moe_wsum_scale", &[wsum, cfg.expert_weights_scale]);
-    }
-    for w in &mut weights {
-        *w = *w / wsum * cfg.expert_weights_scale;
-    }
-    let dbg = il == moe_dump_layer();
+    sel.truncate(n_used);
+    let weights = sel.iter().map(|&(_, e)| sigmoid(logits[e])).collect();
+    (sel.into_iter().map(|(_, e)| e).collect(), weights)
+}
+
+/// Normalize expert weights the way ggml does: the sum is accumulated in double
+/// and narrowed once (`ggml_sum_rows`), floored at `min_sum` (`ggml_clamp`),
+/// and each weight is divided by it before being scaled. A plain f32 running
+/// sum lands an ulp away and shifts every weight.
+fn normalize_expert_weights(raw: &[f32], min_sum: f32, scale: f32) -> Vec<f32> {
+    let sum = raw.iter().fold(0.0f64, |acc, &v| acc + f64::from(v)) as f32;
+    let sum = sum.max(min_sum);
+    raw.iter().map(|&w| w / sum * scale).collect()
+}
+fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<f32>> {
+    let logits = mv(g, &format!("{b}ffn_gate_inp.weight"), x)?;
+    let bias = f32_vec(g, &format!("{b}exp_probs_b.bias"))?;
+    let (ids, raw) = select_experts(&logits, &bias, cfg.n_expert_used);
+    let weights = normalize_expert_weights(&raw, 6.103515625e-5, cfg.expert_weights_scale);
+    let dbg = dump_dir().is_some() && il == moe_dump_layer();
     if dbg {
         dump("moe_logits", &logits);
-        dump("ffn_norm_dbg", x);
-        dump(
-            "moe_selkeys",
-            &sel.iter().map(|&(k, _)| k).collect::<Vec<_>>(),
-        );
+        dump("moe_raw_weights", &raw);
         dump("moe_weights", &weights);
         dump(
             "moe_ids",
-            &sel.iter().map(|&(_, e)| e as f32).collect::<Vec<_>>(),
+            &ids.iter().map(|&e| e as f32).collect::<Vec<_>>(),
         );
     }
     let routed = mv(g, &format!("{b}ffn_routed_down.weight"), x)?;
@@ -756,7 +866,6 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
     }
     // One dispatch for up+gate across all selected experts (two before batching), then
     // a sequential activation/accumulation pass. Down stays its own dispatch.
-    let ids: Vec<usize> = sel.iter().map(|&(_, e)| e).collect();
     let (ut, uraw) = tensor(g, &format!("{b}ffn_up_exps.weight"))?;
     let (gt, graw) = tensor(g, &format!("{b}ffn_gate_exps.weight"))?;
     let (ups, gates) = if mv_many_enabled() {
@@ -768,6 +877,8 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
             experts_matvec(gt, graw, &ids, &xs),
         )
     };
+    // ggml_swiglu_clamp: a scalar loop with libm `expf`, the gate capped and the
+    // up value clamped at the limit (10 in this checkpoint).
     let acts: Vec<Vec<f32>> = gates
         .iter()
         .zip(&ups)
@@ -785,7 +896,7 @@ fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<
     let (dt, draw) = tensor(g, &format!("{b}ffn_down_exps.weight"))?;
     let downs = experts_matvec(dt, draw, &ids, &acts);
     if dbg {
-        for (idx, &(_, e)) in sel.iter().enumerate() {
+        for (idx, &e) in ids.iter().enumerate() {
             dump(&format!("moe_up_e{e}"), &ups[idx]);
             dump(&format!("moe_gate_e{e}"), &gates[idx]);
             dump(&format!("moe_situ_e{e}"), &acts[idx]);
@@ -918,7 +1029,7 @@ impl<'a> Model<'a> {
                 for (w, a) in works.iter_mut().zip(absorbed) {
                     DUMP_POS.store(w.pos, Ordering::Relaxed);
                     w.qabsorbed = a;
-                    if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
+                    if dump_layer(il) {
                         dump("qabsorbed", &w.qabsorbed);
                     }
                 }
@@ -940,7 +1051,7 @@ impl<'a> Model<'a> {
                 for (w, d) in works.iter_mut().zip(decompressed) {
                     DUMP_POS.store(w.pos, Ordering::Relaxed);
                     w.decompressed = d;
-                    if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
+                    if dump_layer(il) {
                         dump("attn_values", &w.attn);
                         dump("attn_kqv", &w.decompressed);
                     }
@@ -978,7 +1089,7 @@ impl<'a> Model<'a> {
             w.qabsorbed = heads_matvec_many(kt, kraw, self.cfg.head_counts[il], &[w.qnope.clone()])
                 .pop()
                 .unwrap();
-            if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
+            if dump_layer(il) {
                 dump("qabsorbed", &w.qabsorbed);
             }
             st.kv[il].push(kv_cell(&w.krow));
@@ -991,14 +1102,16 @@ impl<'a> Model<'a> {
                 heads_matvec_many(vt, vraw, self.cfg.head_counts[il], &[w.attn.clone()])
                     .pop()
                     .unwrap();
-            if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
+            if dump_layer(il) {
                 dump("attn_values", &w.attn);
                 dump("attn_kqv", &w.decompressed);
             }
             self.layer_post(&mut w, il, &b)?;
-            dump("l_out", &w.streams);
+            if dump_layer(il) {
+                dump("l_out", &w.streams);
+            }
         }
-        if std::env::var_os("HY4_DUMP_KV_CELLS").is_some() {
+        if dump_dir().is_some() && std::env::var_os("HY4_DUMP_KV_CELLS").is_some() {
             for (il, cells) in st.kv.iter().enumerate() {
                 let flat: Vec<f32> = cells.iter().flatten().copied().collect();
                 dump(&format!("kvcell_{il}"), &flat);
@@ -1027,7 +1140,7 @@ impl<'a> Model<'a> {
                 te.offset,
                 te.ty,
                 te.ty
-                    .row_bytes((te.dims[0] as usize))
+                    .row_bytes(te.dims[0] as usize)
                     .expect("hy4: row_bytes")
             );
         }
@@ -1039,7 +1152,8 @@ impl<'a> Model<'a> {
             te.ty,
             &traw[token as usize * rb..(token as usize + 1) * rb],
             &mut emb,
-        );
+        )
+        .expect("hy4: token embedding row");
         if std::env::var_os("HY4_DEBUG_OFFSETS").is_some() {
             eprintln!("EMB token={token} first={:?}", &emb[..8]);
         }
@@ -1083,7 +1197,9 @@ impl<'a> Model<'a> {
                 let n_prev = cfg.ple_ngram.saturating_sub(1);
                 let start = w.history.len().saturating_sub(n_prev);
                 let delta = en.delta(il, w.token, &w.history[start..], &w.streams)?;
-                dump("engram_delta", &delta);
+                if dump_layer(il) {
+                    dump("engram_delta", &delta);
+                }
                 for (s, &d) in w.streams.iter_mut().zip(&delta) {
                     *s += d;
                 }
@@ -1099,8 +1215,10 @@ impl<'a> Model<'a> {
                 *c += v * pre[s];
             }
         }
-        dump("hc_attn_pre", &pre);
-        dump("hc_attn_post_gate", &post);
+        if dump_layer(il) {
+            dump("hc_attn_pre", &pre);
+            dump("hc_attn_post_gate", &post);
+        }
         w.post = post;
         w.cur = cur;
         self.layer_attn(g, b, w, il)
@@ -1113,7 +1231,9 @@ impl<'a> Model<'a> {
         let cur = w.cur.clone();
         let an = f32_vec(g, &format!("{b}attn_norm.weight"))?;
         let cur = rms_norm(&cur, &an, cfg.eps);
-        dump("attn_norm", &cur);
+        if dump_layer(il) {
+            dump("attn_norm", &cur);
+        }
 
         // MLA q/kv compressions share `cur`: one dispatch for both.
         let (qa, kva) = if mv_many_enabled() {
@@ -1129,7 +1249,7 @@ impl<'a> Model<'a> {
         };
         let qan = f32_vec(g, &format!("{b}attn_q_a_norm.weight"))?;
         let qr = rms_norm(&qa, &qan, cfg.eps);
-        if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
+        if dump_layer(il) {
             dump("q_resid", &qr);
         }
         let heads = cfg.head_counts[il];
@@ -1150,7 +1270,7 @@ impl<'a> Model<'a> {
         }
 
         // MLA kv path: compressed [512] + rope tail [64].
-        if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
+        if dump_layer(il) {
             dump("kva_raw", &kva);
         }
         let kvn = f32_vec(g, &format!("{b}attn_kv_a_norm.weight"))?;
@@ -1160,7 +1280,7 @@ impl<'a> Model<'a> {
         let mut kpe = vec![0.0f32; cfg.qk_rope_dim];
         kpe.copy_from_slice(&kva[cfg.kv_lora_rank..]);
         rope_tail(&mut kpe, cfg.qk_rope_dim, pos, rope_base);
-        if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
+        if dump_layer(il) {
             dump("k_pe", &kpe);
             dump("kv_cmpr", &kv);
         }
@@ -1191,9 +1311,14 @@ impl<'a> Model<'a> {
         }
 
         let sinks = f32_vec(g, &format!("{b}attn_sinks.weight"))?;
-        if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
+        if dump_layer(il) {
             dump("sinks", &sinks);
-            dump("q_pe", &qb);
+            // The oracle's `q_pe` holds only the rotated tails, 64 per head.
+            let tails: Vec<f32> = (0..heads)
+                .flat_map(|h| &qb[h * qdim + qnope_dim..(h + 1) * qdim])
+                .copied()
+                .collect();
+            dump("q_pe", &tails);
         }
         // Optional real pooled indexer; short prompts can use the all-causal stub.
         let lid_row = if std::env::var_os("HY4_USE_INDEXER").is_some()
@@ -1244,71 +1369,28 @@ impl<'a> Model<'a> {
         let scale = 1.0 / (cfg.key_len_mla as f32).sqrt();
         let mut attn = vec![0.0f32; heads * cfg.value_len];
         for h in 0..heads {
-            let mut scores = Vec::with_capacity(keys.len() + 1);
-            for key in keys {
-                // kq = mul_mat(k_f16, q_f32): one ggml_vec_dot_f16_f32 per cell
-                // over the whole 576-wide K row.
-                let mut kx = Vec::with_capacity(qdim);
-                kx.extend_from_slice(&key[..kr]);
-                kx.extend_from_slice(&key[cfg.kv_lora_rank..]);
-                let mut qv = Vec::with_capacity(qdim);
-                qv.extend_from_slice(&w.qabsorbed[h * kr..(h + 1) * kr]);
-                qv.extend_from_slice(&w.qb[h * qdim + qnope_dim..h * qdim + qdim]);
-                let dot = dot_f16_f32_ggml(&kx, &qv);
-                scores.push(dot * scale);
-            }
-            if il == 0 && h == 0 {
+            // kq = mul_mat(k_f16, q_f32) over one 576-wide row: the cell is
+            // [kv_cmpr | rope], the query [q_nope @ w_k_b | q_pe].
+            let mut qv = Vec::with_capacity(qdim);
+            qv.extend_from_slice(&w.qabsorbed[h * kr..(h + 1) * kr]);
+            qv.extend_from_slice(&w.qb[h * qdim + qnope_dim..h * qdim + qdim]);
+            let scores: Vec<f32> = keys
+                .iter()
+                .map(|key| {
+                    dot_f16_f32_ggml(
+                        key[..kr]
+                            .iter()
+                            .zip(&qv[..kr])
+                            .chain(key[kr..].iter().zip(&qv[kr..])),
+                    ) * scale
+                })
+                .collect();
+            if dump_layer(il) && h == 0 {
                 dump("scores_h0", &scores);
             }
-            // Flash-attention online softmax, exactly as ggml's CPU kernel loops:
-            // per key, rescale the VKQ accumulator on a new max, else accumulate
-            // v * expf(s - M), keeping the running sum in f32.
             let vdim = cfg.value_len;
-            let mut vkq = vec![0.0f32; vdim];
-            let mut m = f32::NEG_INFINITY;
-            let mut total = 0.0f32;
-            for (j, key) in keys.iter().enumerate() {
-                let s = scores[j];
-                let mut ms = 1.0f32;
-                let mut vs = 1.0f32;
-                if s > m {
-                    let mold = m;
-                    m = s;
-                    ms = expf(mold - m);
-                    for v in vkq.iter_mut() {
-                        *v *= ms;
-                    }
-                } else {
-                    vs = expf(s - m);
-                }
-                for (v, &kv) in vkq.iter_mut().zip(&key[..vdim]) {
-                    // ggml_vec_mad_f16_f32 uses a fused multiply-add on NEON.
-                    *v = kv.mul_add(vs, *v);
-                }
-                // The oracle's build contracts the in-loop `S = S*ms + vs` into one
-                // fused multiply-add (verified against the kernel on real heads).
-                total = total.mul_add(ms, vs);
-            }
-            // Sink logit: same update, but it only affects the denominator.
-            let ss = sinks[h];
-            let mut ms = 1.0f32;
-            let mut vs = 1.0f32;
-            if ss > m {
-                ms = expf(m - ss);
-                for v in vkq.iter_mut() {
-                    *v *= ms;
-                }
-            } else {
-                vs = expf(ss - m);
-            }
-            // ... but the sink block's copy of that statement is NOT contracted:
-            // a plain multiply-add. Distinguishing the two fixed a one-ulp drift
-            // that appeared only when the sink raised the running maximum.
-            total = total * ms + vs;
-            let inv = 1.0f32 / total;
-            for i in 0..vdim {
-                attn[h * vdim + i] = vkq[i] * inv;
-            }
+            let out = flash_attention(&scores, keys.iter().map(|k| &k[..vdim]), vdim, sinks[h]);
+            attn[h * vdim..(h + 1) * vdim].copy_from_slice(&out);
         }
         w.attn = attn;
         Ok(())
@@ -1331,16 +1413,18 @@ impl<'a> Model<'a> {
         for (a, &gval) in gated.iter_mut().zip(&gate) {
             *a *= sigmoid(gval);
         }
-        if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
+        if dump_layer(il) {
             dump("attn_gated", &gated);
         }
         let mut ao = mv(g, &format!("{b}attn_output.weight"), &gated)?;
-        if il == 0 || std::env::var_os("HY4_DUMP_ALL").is_some() {
+        if dump_layer(il) {
             dump("attn_out_raw", &ao);
         }
         let pan = f32_vec(g, &format!("{b}post_attention_norm.weight"))?;
         ao = rms_norm(&ao, &pan, cfg.eps);
-        dump("attn_out", &ao);
+        if dump_layer(il) {
+            dump("attn_out", &ao);
+        }
 
         // Scatter back into four streams with attention post gates.
         // `post` was computed in layer_pre and stored in the work item.
@@ -1358,8 +1442,10 @@ impl<'a> Model<'a> {
         // (attention and FFN in the same layer) leave the FFN values
         // in the file. Use the same names here for an apples-to-apples
         // comparison; the attention gates stay under their own names.
-        dump("hc_pre", &pre_ffn);
-        dump("hc_post_gate", &post_ffn);
+        if dump_layer(il) {
+            dump("hc_pre", &pre_ffn);
+            dump("hc_post_gate", &post_ffn);
+        }
         let mut ffn_in = vec![0.0f32; cfg.hidden];
         for s in 0..cfg.hc_count {
             for i in 0..cfg.hidden {
@@ -1368,7 +1454,9 @@ impl<'a> Model<'a> {
         }
         let fnorm = f32_vec(g, &format!("{b}ffn_norm.weight"))?;
         let ffn_in = rms_norm(&ffn_in, &fnorm, cfg.eps);
-        dump("ffn_norm", &ffn_in);
+        if dump_layer(il) {
+            dump("ffn_norm", &ffn_in);
+        }
 
         let ffn_out = if il < cfg.leading_dense {
             // Dense FFN at layer 0; other PLE layers use MoE too in llama.cpp.
@@ -1378,7 +1466,9 @@ impl<'a> Model<'a> {
         };
         let pfn = f32_vec(g, &format!("{b}post_ffw_norm.weight"))?;
         let ffn_out = rms_norm(&ffn_out, &pfn, cfg.eps);
-        dump("ffn_out", &ffn_out);
+        if dump_layer(il) {
+            dump("ffn_out", &ffn_out);
+        }
         for s in 0..cfg.hc_count {
             for i in 0..cfg.hidden {
                 w.streams[s * cfg.hidden + i] += post_ffn[s] * ffn_out[i];
@@ -1675,14 +1765,152 @@ mod tests {
         for (i, (g, u, want)) in pairs.iter().enumerate() {
             assert_eq!(got[i].to_bits(), want.to_bits(), "silu({g}) * {u}");
         }
-        // Past a multiple of four the oracle's scalar tail takes libm `expf`.
-        let short = swiglu_split(&gate[..6], &up[..6]);
-        for i in 0..4 {
-            assert_eq!(short[i].to_bits(), got[i].to_bits());
+    }
+
+    /// splitmix64: the state advances before each output and its top 24 bits
+    /// become an f32 in [0, 1).
+    fn unit_stream(seed: u64) -> impl Iterator<Item = f32> {
+        const G: u64 = 0x9E37_79B9_7F4A_7C15;
+        std::iter::successors(Some(seed), |s| Some(s.wrapping_add(G))).map(|s| {
+            let mut z = s.wrapping_add(G);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            (z >> 40) as f32 / (1u64 << 24) as f32
+        })
+    }
+
+    /// FNV-1a over the little-endian bits of `v`.
+    fn fnv1a_bits(v: &[f32]) -> u64 {
+        v.iter().fold(0xcbf2_9ce4_8422_2325, |h, x| {
+            x.to_bits()
+                .to_le_bytes()
+                .into_iter()
+                .fold(h, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+        })
+    }
+
+    /// Four cached cells and a query from `unit_stream(seed)`, with the scaled
+    /// logits the model computes for them.
+    fn flash_case(seed: u64, sink: f32) -> (Vec<f32>, Vec<Vec<f32>>, f32) {
+        let mut units = unit_stream(seed);
+        let q: Vec<f32> = (0..576)
+            .map(|_| (units.next().unwrap() * 2.0 - 1.0) * 0.3)
+            .collect();
+        let cells: Vec<Vec<f32>> = units
+            .take(4 * 576)
+            .map(|u| half::f16::from_f32(u * 2.0 - 1.0).to_f32())
+            .collect::<Vec<_>>()
+            .chunks(576)
+            .map(<[f32]>::to_vec)
+            .collect();
+        let scores: Vec<f32> = cells
+            .iter()
+            .map(|cell| dot_f16_f32_ggml(cell.iter().zip(&q)) * 0.0625)
+            .collect();
+        (scores, cells, sink)
+    }
+
+    /// One attention head as ggml's CPU flash-attention kernel computed it
+    /// (`ggml_flash_attn_ext` with sinks, single thread, oracle library). The
+    /// golden values are the FNV-1a of the 512 output bits and the first four
+    /// outputs; the fixtures come from the `hy4-parity` tools.
+    ///
+    /// The cases isolate the two contractions of the running sum one at a time:
+    /// - seed 29: the running maximum rises again at cell 2, after another cell
+    ///   was accumulated. Only the in-loop fused multiply-add matches.
+    /// - seed 1: the sink raises the maximum after four accumulated cells. Only
+    ///   the sink's plain multiply-add matches.
+    ///
+    /// glibc's `expf` is part of the oracle's arithmetic and other libms may
+    /// differ in the last ulp, so this runs only where the oracle was recorded.
+    #[cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn flash_attention_matches_ggml_kernel() {
+        let cases: [(u64, f32, u64, [u32; 4]); 2] = [
+            (
+                29,
+                -3.0,
+                0xfe5e_fc8c_8731_d625,
+                [0xbe6d_0d73, 0xbea3_2715, 0xbeb6_676c, 0x3e5a_1e93],
+            ),
+            (
+                1,
+                1.0,
+                0x4b4f_e1ab_99fb_f3bd,
+                [0xbde4_863b, 0xbdcb_b4b4, 0xba17_22ec, 0xbe3a_c383],
+            ),
+        ];
+        for (seed, sink, want_hash, want_head) in cases {
+            let (scores, cells, sink) = flash_case(seed, sink);
+            let values: Vec<&[f32]> = cells.iter().map(|c| &c[..512]).collect();
+            let out = flash_attention(&scores, values.into_iter(), 512, sink);
+            assert_eq!(
+                fnv1a_bits(&out),
+                want_hash,
+                "seed {seed}: output differs from ggml"
+            );
+            let head: Vec<u32> = out[..4].iter().map(|v| v.to_bits()).collect();
+            assert_eq!(head, want_head, "seed {seed}");
         }
-        for i in 4..6 {
-            let libm = gate[i] / (1.0 + expf(-gate[i])) * up[i];
-            assert_eq!(short[i].to_bits(), libm.to_bits());
+    }
+
+    /// Expert weights as the oracle computed them for layer 8. An f32 running
+    /// sum lands an ulp low and shifts 12 of the 16 weights.
+    #[test]
+    fn expert_weights_match_ggml() {
+        let raw = [
+            0.4566124975681305f32,
+            0.44326090812683105,
+            0.3085441291332245,
+            0.25783464312553406,
+            0.2601236104965215,
+            0.23159505426883698,
+            0.14180141687393188,
+            0.1380649358034134,
+            0.11800742894411087,
+            0.11397671699523926,
+            0.11221635341644287,
+            0.10336744785308838,
+            0.09854140877723694,
+            0.10016082972288132,
+            0.09722453355789185,
+            0.09753623604774475,
+        ];
+        let want = [
+            0.5929245948791504f32,
+            0.5755872130393982,
+            0.40065351128578186,
+            0.33480578660964966,
+            0.33777809143066406,
+            0.30073291063308716,
+            0.18413326144218445,
+            0.1792813390493393,
+            0.15323607623577118,
+            0.14800208806991577,
+            0.14571620523929596,
+            0.13422565162181854,
+            0.12795889377593994,
+            0.13006174564361572,
+            0.12624888122081757,
+            0.12665364146232605,
+        ];
+        let got = normalize_expert_weights(&raw, 6.103515625e-5, 3.998);
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!(g.to_bits(), w.to_bits());
+        }
+    }
+
+    /// `rms_norm` as ggml computed it for a vector whose squares lose their low
+    /// bits in an f32 running sum (16777216 + 1 + 1). The double accumulator
+    /// keeps them, which moves every output.
+    #[test]
+    fn rms_norm_accumulates_in_double_like_ggml() {
+        let x = [4096.0f32, 1.0, 1.0];
+        let got = rms_norm(&x, &[1.0; 3], 1e-6);
+        let want = [0x3fdd_b3d6u32, 0x39dd_b3d6, 0x39dd_b3d6];
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!(g.to_bits(), w);
         }
     }
 }

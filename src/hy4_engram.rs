@@ -1,9 +1,10 @@
 //! Hy4-flash Engram/PLE n-gram delta, transcribed from llama.cpp `hy-v4-flash.cpp`.
 //!
-//! This module is deliberately standalone: it does not touch the common forward pass.
 //! `Engram::delta(layer, token, prev, streams)` returns the `[hidden * hc]` additive
-//! delta (stream-major, `stream * hidden + j`) that the caller adds to the hc residual
-//! streams before the rest of that block. Shard 1 supplies the projection weights and
+//! delta (stream-major, `stream * hidden + j`) that the forward pass adds to the hc
+//! residual streams before the rest of that block. Its arithmetic is oracle-exact
+//! like the rest of the forward (see `hy4_model`), whose scalar helpers it shares.
+//! Shard 1 supplies the projection weights and
 //! the PLE metadata; shard 2 supplies the F8_E4M3 lookup table, which the shared GGUF
 //! reader does not understand, so its header is parsed locally.
 //!
@@ -12,10 +13,9 @@
 //! like a negative position in the oracle: those heads are padded with the pad id.
 //! An out-of-range `token` marks an embedding position and produces a zero delta.
 
-#![allow(dead_code)] // staged API: the main forward will call it in a later change
-
 use crate::hy4::Config;
-use crate::quant::GgmlType;
+use crate::hy4_model::{dump, dump_layer, expf, q8dot_enabled, rms_scale};
+use crate::quant::{GgmlType, dequant};
 use anyhow::{Context, Result, bail, ensure};
 use memmap2::Mmap;
 use model_loader::Gguf;
@@ -198,11 +198,6 @@ pub struct Engram<'a> {
     table: LookupTable,
 }
 
-/// Whether `layer` is a PLE layer, checkable before constructing an [`Engram`].
-pub fn is_engram_layer(cfg: &Config, layer: usize) -> bool {
-    cfg.ple_layers.contains(&layer)
-}
-
 impl<'a> Engram<'a> {
     /// `shard2` is the second GGUF, containing the F8_E4M3 lookup tensor.
     pub fn new(g1: &'a Gguf, shard2: &Path, cfg: &'a Config) -> Result<Self> {
@@ -373,13 +368,26 @@ impl<'a> Engram<'a> {
         let rb = kt.ty.row_bytes(cols).expect("hy4: row_bytes");
         let bias = self.f32_vec(&format!("blk.{layer}.engram_kv_b.weight"), out_rows)?;
         let mut kv = vec![0.0f32; out_rows];
-        let qx = crate::cpu_moe::QuantX::from_f32(&rows);
-        kv.par_iter_mut().enumerate().for_each(|(i, y)| {
-            *y = crate::cpu_moe::dot_q8(GgmlType::Q8_0, &raw[i * rb..(i + 1) * rb], &qx, &rows)
-                + bias[i];
-        });
+        if q8dot_enabled() {
+            let qx = crate::cpu_moe::QuantX::from_f32(&rows);
+            kv.par_iter_mut().enumerate().for_each(|(i, y)| {
+                *y = crate::cpu_moe::dot_q8(GgmlType::Q8_0, &raw[i * rb..(i + 1) * rb], &qx, &rows)
+                    + bias[i];
+            });
+        } else {
+            kv.par_iter_mut().enumerate().for_each_init(
+                || vec![0.0f32; cols],
+                |scratch, (i, y)| {
+                    dequant(GgmlType::Q8_0, &raw[i * rb..(i + 1) * rb], scratch)
+                        .expect("hy4: row length");
+                    *y = scratch.iter().zip(&rows).map(|(a, &b)| a * b).sum::<f32>() + bias[i];
+                },
+            );
+        }
 
-        crate::hy4_model::dump("engram_kv", &kv);
+        if dump_layer(layer) {
+            dump("engram_kv", &kv);
+        }
         // Gate: dot(rms(x), rms(key), gate weight) per stream, signed sqrt, sigmoid.
         let mut xn = vec![0.0f32; n * hc];
         let mut kn = vec![0.0f32; n * hc];
@@ -410,8 +418,10 @@ impl<'a> Engram<'a> {
             };
             gate[s] = sigmoid(x);
         }
-        crate::hy4_model::dump("engram_dot", &dots);
-        crate::hy4_model::dump("engram_gate", &gate);
+        if dump_layer(layer) {
+            dump("engram_dot", &dots);
+            dump("engram_gate", &gate);
+        }
 
         // Value is the last of the hc+1 projected streams.
         let value = &kv[n * hc..n * (hc + 1)];
@@ -429,22 +439,13 @@ impl<'a> Engram<'a> {
                 delta[s * n + j] = signal[j] * (gate[s] + hs[s * n + j]) * any;
             }
         }
-        crate::hy4_model::dump("engram_out", &delta);
         Ok(delta)
     }
 }
 
 fn sigmoid(x: f32) -> f32 {
     // ggml_sigmoid: no numerically-stable branch, so match its rounding exactly.
-    1.0 / (1.0 + crate::hy4_model::expf(-x))
-}
-
-fn rms_scale(x: &[f32], eps: f32) -> f32 {
-    // ggml `rms_norm_f32`: f32 products accumulated in `ggml_float` (double),
-    // mean narrowed to f32, then `1/sqrtf(mean + eps)`.
-    let sum: f64 = x.iter().fold(0.0f64, |s, &v| s + f64::from(v * v));
-    let mean = (sum / x.len() as f64) as f32;
-    1.0 / (mean + eps).sqrt()
+    1.0 / (1.0 + expf(-x))
 }
 
 /// Host-side transcription of `llama_model_hy_v4_flash::engram_hash` for one token.
