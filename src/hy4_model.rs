@@ -107,7 +107,7 @@ fn dump(name: &str, data: &[f32]) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::File::create(path) {
         for &v in data {
-            writeln!(f, "{v:.7}").ok();
+            writeln!(f, "{v}").ok();
         }
     }
 }
@@ -149,7 +149,11 @@ fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
             .map_init(
                 || vec![0.0f32; cols],
                 |scratch, r| {
-                    dequant(t.ty, &raw[r * rb..(r + 1) * rb], scratch);
+                    let row = &raw[r * rb..(r + 1) * rb];
+                    if t.ty == GgmlType::F32 {
+                        return crate::cpu_moe::dot_scalar(t.ty, row, x);
+                    }
+                    dequant(t.ty, row, scratch);
                     scratch.iter().zip(x).map(|(a, b)| a * b).sum()
                 },
             )
@@ -379,14 +383,57 @@ fn heads_matvec_many(
     out
 }
 
+/// The oracle's KV cache stores cells as f16, so attention sees f16-rounded K/V.
+fn kv_cell(v: &[f32]) -> Vec<f32> {
+    v.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect()
+}
+
+/// Reduction order of ggml's NEON `ggml_vec_dot_f32`: four `float32x4`
+/// accumulators over 16-element blocks with fused multiply-add, a pairwise
+/// lane reduction, then a scalar tail. The two slice pairs are treated as one
+/// concatenated vector, matching the oracle's `concat(nope, rope)` score dot.
+fn dot_f32_ggml_pair(a1: &[f32], b1: &[f32], a2: &[f32], b2: &[f32]) -> f32 {
+    debug_assert_eq!(a1.len(), b1.len());
+    debug_assert_eq!(a2.len(), b2.len());
+    let n = a1.len() + a2.len();
+    let np = n & !15;
+    let mut it = a1.iter().zip(b1).chain(a2.iter().zip(b2));
+    let mut acc = [[0.0f32; 4]; 4];
+    for _ in 0..np / 16 {
+        for j in 0..4 {
+            for l in 0..4 {
+                let (&x, &y) = it.next().unwrap();
+                acc[j][l] = x.mul_add(y, acc[j][l]);
+            }
+        }
+    }
+    let mut x = acc;
+    for j in 0..2 {
+        for l in 0..4 {
+            x[j][l] += x[j + 2][l];
+        }
+    }
+    for l in 0..4 {
+        x[0][l] += x[1][l];
+    }
+    let mut sum = (x[0][0] + x[0][1]) + (x[0][2] + x[0][3]);
+    for (&a, &b) in it {
+        sum += a * b;
+    }
+    sum
+}
+
 fn mv(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
     let (t, raw) = tensor(g, name)?;
     Ok(matvec(t, raw, x))
 }
 
 fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
-    let sum: f32 = x.iter().map(|v| v * v).sum();
-    let scale = 1.0 / (sum / x.len() as f32 + eps).sqrt();
+    // ggml `ggml_compute_forward_rms_norm_f32` accumulates sum-of-squares in
+    // `ggml_float` (double), stores `mean` as f32, then `1/sqrtf(mean+eps)`.
+    let sum: f64 = x.iter().fold(0.0f64, |s, &v| s + f64::from(v * v));
+    let mean = (sum / x.len() as f64) as f32;
+    let scale = 1.0f32 / (mean + eps).sqrt();
     x.iter().zip(w).map(|(&v, &s)| v * scale * s).collect()
 }
 
@@ -395,24 +442,19 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 fn rope_tail(v: &mut [f32], dim: usize, pos: usize, base: f64) {
+    // ggml builds the angle in f32: `theta_scale = powf(freq_base, -2.0f/n_dims)`,
+    // then `theta *= theta_scale` once per pair, with `cosf`/`sinf`.
+    let theta_scale = (base as f32).powf(-2.0f32 / dim as f32);
+    let mut theta = pos as f32;
     let n = v.len();
     let start = n - dim;
-    let mut neox = vec![0.0f32; dim];
     for i in 0..dim / 2 {
-        neox[i] = v[start + 2 * i];
-        neox[i + dim / 2] = v[start + 2 * i + 1];
-    }
-    for i in 0..dim / 2 {
-        let theta = pos as f64 / base.powf(2.0 * i as f64 / dim as f64);
-        let (c, s) = (theta.cos() as f32, theta.sin() as f32);
-        let a = neox[i];
-        let b = neox[i + dim / 2];
-        neox[i] = a * c - b * s;
-        neox[i + dim / 2] = a * s + b * c;
-    }
-    for i in 0..dim / 2 {
-        v[start + 2 * i] = neox[i];
-        v[start + 2 * i + 1] = neox[i + dim / 2];
+        let (c, s) = (theta.cos(), theta.sin());
+        let a = v[start + 2 * i];
+        let b = v[start + 2 * i + 1];
+        v[start + 2 * i] = a * c - b * s;
+        v[start + 2 * i + 1] = a * s + b * c;
+        theta *= theta_scale;
     }
 }
 
@@ -682,7 +724,7 @@ impl<'a> Model<'a> {
                 // earlier tokens' future layers because each layer is a full barrier.
                 for w in &mut works {
                     DUMP_POS.store(w.pos, Ordering::Relaxed);
-                    st.kv[il].push(w.krow.clone());
+                    st.kv[il].push(kv_cell(&w.krow));
                     if let Some(row) = w.lid_row.take() {
                         st.lid[il].push(row);
                     }
@@ -736,7 +778,7 @@ impl<'a> Model<'a> {
             if il == 0 {
                 dump("qabsorbed", &w.qabsorbed);
             }
-            st.kv[il].push(w.krow.clone());
+            st.kv[il].push(kv_cell(&w.krow));
             if let Some(row) = w.lid_row.take() {
                 st.lid[il].push(row);
             }
@@ -847,10 +889,8 @@ impl<'a> Model<'a> {
                 *c += v * pre[s];
             }
         }
-        if il == 0 {
-            dump("hc_attn_pre", &pre);
-            dump("hc_attn_post_gate", &post);
-        }
+        dump("hc_attn_pre", &pre);
+        dump("hc_attn_post_gate", &post);
         w.post = post;
         w.cur = cur;
         self.layer_attn(g, b, w, il)
@@ -863,9 +903,7 @@ impl<'a> Model<'a> {
         let cur = w.cur.clone();
         let an = f32_vec(g, &format!("{b}attn_norm.weight"))?;
         let cur = rms_norm(&cur, &an, cfg.eps);
-        if il == 0 {
-            dump("attn_norm", &cur);
-        }
+        dump("attn_norm", &cur);
 
         // MLA q/kv compressions share `cur`: one dispatch for both.
         let (qa, kva) = if mv_many_enabled() {
@@ -902,6 +940,9 @@ impl<'a> Model<'a> {
         }
 
         // MLA kv path: compressed [512] + rope tail [64].
+        if il == 0 {
+            dump("kva_raw", &kva);
+        }
         let kvn = f32_vec(g, &format!("{b}attn_kv_a_norm.weight"))?;
         let mut kv = vec![0.0f32; cfg.kv_lora_rank];
         kv.copy_from_slice(&kva[..cfg.kv_lora_rank]);
@@ -995,13 +1036,12 @@ impl<'a> Model<'a> {
         for h in 0..heads {
             let mut scores = Vec::with_capacity(keys.len() + 1);
             for key in keys {
-                let mut dot = 0.0f32;
-                for i in 0..kr {
-                    dot += w.qabsorbed[h * kr + i] * key[i];
-                }
-                for i in 0..cfg.qk_rope_dim {
-                    dot += w.qb[h * qdim + qnope_dim + i] * key[cfg.kv_lora_rank + i];
-                }
+                let dot = dot_f32_ggml_pair(
+                    &w.qabsorbed[h * kr..(h + 1) * kr],
+                    &key[..kr],
+                    &w.qb[h * qdim + qnope_dim..h * qdim + qdim],
+                    &key[cfg.kv_lora_rank..],
+                );
                 scores.push(dot * scale);
             }
             if il == 0 && h == 0 {
@@ -1045,13 +1085,11 @@ impl<'a> Model<'a> {
         }
         let mut ao = mv(g, &format!("{b}attn_output.weight"), &gated)?;
         if il == 0 {
-            dump("attn_gated", &ao);
+            dump("attn_out_raw", &ao);
         }
         let pan = f32_vec(g, &format!("{b}post_attention_norm.weight"))?;
         ao = rms_norm(&ao, &pan, cfg.eps);
-        if il == 0 {
-            dump("attn_out", &ao);
-        }
+        dump("attn_out", &ao);
 
         // Scatter back into four streams with attention post gates.
         // `post` was computed in layer_pre and stored in the work item.
@@ -1064,15 +1102,13 @@ impl<'a> Model<'a> {
 
         // FFN pre: recompute both gate sets from the scattered streams, reduce with `pre`.
         let (pre_ffn, post_ffn) = hc_ffn(g, b, &w.streams, cfg)?;
-        if il == 0 {
-            // The oracle's cb_eval dump_cb writes every tensor whose name
-            // matches, so duplicate `hc_pre-0` / `hc_post_gate-0` names
-            // (attention and FFN in the same layer) leave the FFN values
-            // in the file. Use the same names here for an apples-to-apples
-            // comparison; the attention gates stay under their own names.
-            dump("hc_pre", &pre_ffn);
-            dump("hc_post_gate", &post_ffn);
-        }
+        // The oracle's cb_eval dump_cb writes every tensor whose name
+        // matches, so duplicate `hc_pre-0` / `hc_post_gate-0` names
+        // (attention and FFN in the same layer) leave the FFN values
+        // in the file. Use the same names here for an apples-to-apples
+        // comparison; the attention gates stay under their own names.
+        dump("hc_pre", &pre_ffn);
+        dump("hc_post_gate", &post_ffn);
         let mut ffn_in = vec![0.0f32; cfg.hidden];
         for s in 0..cfg.hc_count {
             for i in 0..cfg.hidden {
@@ -1081,9 +1117,7 @@ impl<'a> Model<'a> {
         }
         let fnorm = f32_vec(g, &format!("{b}ffn_norm.weight"))?;
         let ffn_in = rms_norm(&ffn_in, &fnorm, cfg.eps);
-        if il == 0 {
-            dump("ffn_norm", &ffn_in);
-        }
+        dump("ffn_norm", &ffn_in);
 
         let ffn_out = if il < cfg.leading_dense {
             // Dense FFN at layer 0; other PLE layers use MoE too in llama.cpp.
@@ -1093,9 +1127,7 @@ impl<'a> Model<'a> {
         };
         let pfn = f32_vec(g, &format!("{b}post_ffw_norm.weight"))?;
         let ffn_out = rms_norm(&ffn_out, &pfn, cfg.eps);
-        if il == 0 {
-            dump("ffn_out", &ffn_out);
-        }
+        dump("ffn_out", &ffn_out);
         for s in 0..cfg.hc_count {
             for i in 0..cfg.hidden {
                 w.streams[s * cfg.hidden + i] += post_ffn[s] * ffn_out[i];
