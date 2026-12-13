@@ -44,7 +44,7 @@ const SIGN_LUT: [u64; 256] = {
 };
 #[inline(always)]
 fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
+    x / (1.0 + crate::hy4_model::expf(-x))
 }
 
 #[inline(always)]
@@ -214,6 +214,19 @@ pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX) -> Option<f32> 
         GgmlType::Q8_0 => neon::dot_q8_0_q8(src, qx),
         _ => None,
     }
+}
+
+/// Q8 dot for 3-D weights, which ggml cannot repack: on aarch64 this matches the
+/// plain NEON kernel instead of the repacked gemv. Other targets keep `dot_q8`.
+pub fn dot_q8_3d(ty: GgmlType, src: &[u8], qx: &QuantX, x: &[f32]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(v) = match ty {
+        GgmlType::Q8_0 => neon::dot_q8_0_q8_plain(src, qx),
+        _ => None,
+    } {
+        return v;
+    }
+    dot_q8(ty, src, qx, x)
 }
 
 pub(crate) fn dot_scalar(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
@@ -1532,6 +1545,61 @@ mod neon {
         }
         // SAFETY: the runtime check above confirmed DotProd support.
         Some(unsafe { dot_q8_0_q8_dotprod(src, qx) })
+    }
+
+    /// Q8_0 rows against Q8 activations, matching ggml's plain NEON
+    /// `ggml_vec_dot_q8_0_q8_0`. This is the kernel used for 3-D weights (which
+    /// cannot be repacked): four-lane integer partial sums (lane `l` covers byte
+    /// groups `l` and `l + 4`), two float accumulators (one per block of each
+    /// pair, updated with a rounded multiply then add), and a pairwise final
+    /// reduction. The scalar tail adds `intdot * scale` in f32.
+    pub fn dot_q8_0_q8_plain(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_q8_0_q8_plain_dotprod(src, qx) })
+    }
+
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_q8_0_q8_plain_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        unsafe {
+            let nb = qx.d.len();
+            debug_assert!(src.len() >= nb * 34);
+            let mut s0 = vdupq_n_f32(0.0);
+            let mut s1 = vdupq_n_f32(0.0);
+            let mut bp = src.as_ptr();
+            let mut qp = qx.qs_q8.as_ptr();
+            let dp = qx.d.as_ptr();
+            let mut ib = 0usize;
+            while ib + 1 < nb {
+                for (acc, b) in [(&mut s0, ib), (&mut s1, ib + 1)] {
+                    let dw = f16::from_le_bytes([*bp, *bp.add(1)]).to_f32();
+                    let da = f16::from_f32(*dp.add(b)).to_f32();
+                    let mut v = vdupq_n_s32(0);
+                    v = vdotq_s32(v, vld1q_s8(bp.add(2) as *const i8), vld1q_s8(qp));
+                    v = vdotq_s32(v, vld1q_s8(bp.add(18) as *const i8), vld1q_s8(qp.add(16)));
+                    *acc = vaddq_f32(*acc, vmulq_n_f32(vcvtq_f32_s32(v), dw * da));
+                    bp = bp.add(34);
+                    qp = qp.add(32);
+                }
+                ib += 2;
+            }
+            let mut sumf = vaddvq_f32(s0) + vaddvq_f32(s1);
+            while ib < nb {
+                let mut sumi = 0i32;
+                for j in 0..32 {
+                    sumi += (*bp.add(2 + j) as i8) as i32 * *qp.add(j) as i32;
+                }
+                let dw = f16::from_le_bytes([*bp, *bp.add(1)]).to_f32();
+                let da = f16::from_f32(*dp.add(ib)).to_f32();
+                sumf += (sumi as f32) * (dw * da);
+                bp = bp.add(34);
+                qp = qp.add(32);
+                ib += 1;
+            }
+            sumf
+        }
     }
 
     #[target_feature(enable = "dotprod")]
