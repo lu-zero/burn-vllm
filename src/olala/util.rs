@@ -1320,6 +1320,19 @@ pub fn matvec3_batch(
     }
     let share_row =
         !(fast && fused_enabled() && fused_supported(t.ty) && fast_neon_supported(t.ty));
+    // Exact path: a group's tokens all use the same rows, so pack their
+    // activations once per group and stream each decoded row block past them.
+    let xps: Vec<Vec<f32>> = if share_row {
+        groups
+            .iter()
+            .map(|(_, ids)| {
+                let gx: Vec<&[f32]> = ids.iter().map(|&i| xs[i]).collect();
+                pack_activations(&gx, cols)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let parts: Vec<(usize, usize, Vec<f32>)> = (0..task_group.len())
         .into_par_iter()
         .map(|ti| {
@@ -1328,26 +1341,48 @@ pub fn matvec3_batch(
             let (expert, ids) = &groups[gi];
             let rn = ROW_TASK.min(rows - r0);
             let nids = ids.len();
-            let gx: Vec<&[f32]> = ids.iter().map(|&i| xs[i]).collect();
             let base = expert * per + r0 * rb;
             let mut vals = vec![0.0f32; rn * nids];
             if share_row {
-                let mut scratch = vec![0.0f32; cols];
-                for i in 0..rn {
-                    let start = base + i * rb;
-                    dot_row_many(
-                        t.ty,
-                        &raw[start..start + rb],
-                        &gx,
-                        &mut vals[i * nids..(i + 1) * nids],
-                        fast,
-                        &mut scratch,
-                    );
+                let xp = &xps[gi];
+                let mut scratch = vec![0.0f32; ROW_BLK * cols];
+                let mut i = 0;
+                while i < rn {
+                    let k = ROW_BLK.min(rn - i);
+                    for j in 0..k {
+                        let start = base + (i + j) * rb;
+                        quant::dequant(
+                            t.ty,
+                            &raw[start..start + rb],
+                            &mut scratch[j * cols..(j + 1) * cols],
+                        );
+                    }
+                    if k == ROW_BLK {
+                        dot_rows_packed(
+                            &scratch,
+                            xp,
+                            cols,
+                            nids,
+                            &mut vals[i * nids..(i + ROW_BLK) * nids],
+                        );
+                    } else {
+                        for j in 0..k {
+                            dot_row_packed(
+                                &scratch[j * cols..(j + 1) * cols],
+                                xp,
+                                cols,
+                                nids,
+                                &mut vals[(i + j) * nids..(i + j + 1) * nids],
+                            );
+                        }
+                    }
+                    i += k;
                 }
             } else {
                 // Token block outermost: its activation block stays in L2 while
                 // every row streams past, instead of re-reading the whole group
                 // from L3 once per row. Each value is still one fused_dot_fast.
+                let gx: Vec<&[f32]> = ids.iter().map(|&i| xs[i]).collect();
                 for t0 in (0..nids).step_by(TOK_TASK) {
                     let t1 = (t0 + TOK_TASK).min(nids);
                     for i in 0..rn {
@@ -1515,6 +1550,37 @@ mod tests {
         let got = matvec3_batch(&g, name, &experts, &refs).unwrap().unwrap();
         for i in 0..experts.len() {
             let want = matvec3(&g, name, experts[i], &xs[i]).unwrap();
+            assert_bits_eq(&got[i], &want);
+        }
+
+        // Q5_K is outside the NEON fast set, so the exact path shares each
+        // decoded row across tokens. Compare it with the previous per-row
+        // dequant + per-token scalar dot on a pinned expert stack.
+        let path = Path::new("/mnt/models/olala-v1-mini/Olala-v1.0-mini-7A1B-q5_k_m.gguf");
+        if !path.exists() {
+            eprintln!("skipping: pinned Q5_K GGUF not present");
+            return;
+        }
+        let g = Gguf::open(path).unwrap();
+        let name = "blk.4.ffn_down_exps.weight";
+        let t = g.tensor(name).unwrap();
+        assert_eq!(t.ty, GgmlType::Q5K);
+        let (cols, rows) = (t.dims[0] as usize, t.dims[1] as usize);
+        let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
+        let n = 40;
+        let xs: Vec<Vec<f32>> = (0..n)
+            .map(|k| {
+                (0..cols)
+                    .map(|i| ((i + 11 * k) % 29) as f32 * 0.0625 - 0.75)
+                    .collect()
+            })
+            .collect();
+        // 32 tokens on expert 0 (two full packed blocks) and 8 on expert 1.
+        let experts: Vec<usize> = (0..n).map(|i| usize::from(i % 5 == 4)).collect();
+        let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+        let got = matvec3_batch(&g, name, &experts, &refs).unwrap().unwrap();
+        for i in 0..n {
+            let want = serial_rows(t.ty, g.bytes(t), cols, rows, experts[i] * rows * rb, &xs[i]);
             assert_bits_eq(&got[i], &want);
         }
     }
