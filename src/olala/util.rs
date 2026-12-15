@@ -312,6 +312,39 @@ unsafe fn q6k_16(
     }
 }
 
+/// The Q6_K half-block loop over an already-dequantized row. Chunk order,
+/// accumulator rotation and the four FMAs per 16 elements match the Q6_K
+/// branch of `fused_dot_neon`, so for `w = dequant(Q6K, src)` the result is
+/// bit-identical to `fused_dot_fast(GgmlType::Q6K, src, x)` while the row is
+/// decoded once and shared by every token.
+#[cfg(target_arch = "aarch64")]
+fn q6k_decoded_dot(w: &[f32], x: &[f32]) -> f32 {
+    use std::arch::aarch64::{float32x4_t, vdupq_n_f32, vfmaq_f32, vld1q_f32};
+
+    unsafe {
+        let mut accs: [float32x4_t; 4] = [vdupq_n_f32(0.0); 4];
+        for (wb, xb) in w.chunks_exact(256).zip(x.chunks_exact(256)) {
+            for n in 0..2usize {
+                for k in 0..4usize {
+                    let acc = &mut accs[(2 * n + k) % 4];
+                    for half in 0..2usize {
+                        let off = 128 * n + 32 * k + 16 * half;
+                        for i in 0..4usize {
+                            let o = off + 4 * i;
+                            *acc = vfmaq_f32(
+                                *acc,
+                                vld1q_f32(wb.as_ptr().add(o)),
+                                vld1q_f32(xb.as_ptr().add(o)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        neon_sum(accs[0]) + neon_sum(accs[1]) + neon_sum(accs[2]) + neon_sum(accs[3])
+    }
+}
+
 /// Decode 16 consecutive Q5_K elements into four f32x4 words and FMA them into
 /// `acc`. `ql` holds the 16 packed 4-bit lows, `qh` the matching 16 high bits,
 /// `x` 16 activations, and `d1`/`m1` are `d * sc` / `dmin * m` for this
@@ -1152,6 +1185,14 @@ pub fn matvec2_batch(g: &Gguf, name: &str, xs: &[&[f32]]) -> Result<Option<Vec<V
     } else {
         Vec::new()
     };
+    // Q6_K's fast kernel decodes 210 bytes per token. With the row decoded once
+    // it can be replayed for every token, and blocking the tokens keeps the
+    // activation block in L2 while a whole row group streams past.
+    #[cfg(target_arch = "aarch64")]
+    let decoded_q6k = !share_row && t.ty == GgmlType::Q6K;
+    #[cfg(not(target_arch = "aarch64"))]
+    let decoded_q6k = false;
+    const TOK_TASK: usize = 64;
     // Finer chunks than the single-token matvec: a packed row group is a handful
     // of rows, and balancing the pool matters more than the per-task overhead.
     let per_row: Vec<Vec<f32>> = (0..rows.div_ceil(ROW_BLK))
@@ -1162,6 +1203,22 @@ pub fn matvec2_batch(g: &Gguf, name: &str, xs: &[&[f32]]) -> Result<Option<Vec<V
             |(scratch, vals), grp| {
                 let r0 = grp * ROW_BLK;
                 let rn = ROW_BLK.min(rows - r0);
+                if decoded_q6k {
+                    for i in 0..rn {
+                        let src = &raw[(r0 + i) * rb..(r0 + i + 1) * rb];
+                        quant::dequant(t.ty, src, &mut scratch[i * cols..(i + 1) * cols]);
+                    }
+                    for t0 in (0..n).step_by(TOK_TASK) {
+                        let t1 = (t0 + TOK_TASK).min(n);
+                        for i in 0..rn {
+                            let w = &scratch[i * cols..(i + 1) * cols];
+                            for t in t0..t1 {
+                                vals[i * n + t] = q6k_decoded_dot(w, xs[t]);
+                            }
+                        }
+                    }
+                    return vals.clone();
+                }
                 for i in 0..rn {
                     let src = &raw[(r0 + i) * rb..(r0 + i + 1) * rb];
                     if share_row {
@@ -1723,6 +1780,33 @@ mod tests {
             cols
         );
         assert!(cos >= 0.999, "pinned Q6K fast dot drift: cos {cos}");
+    }
+
+    /// The batched Q6_K path decodes a row once and replays the fast kernel's
+    /// FMA order over the decoded weights; every token must match the per-token
+    /// fast kernel bit for bit.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn decoded_q6k_dot_is_bit_identical_to_fast() {
+        let x: Vec<f32> = (0..512)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.0712304)
+            .collect();
+        let mut w = vec![0.0f32; 512];
+        for r in 0..64usize {
+            let mut seed = 0x517C_C1B7_2722_0A95u64.wrapping_add(r as u64);
+            let mut raw = vec![0u8; 420];
+            for b in &mut raw {
+                *b = lcg_byte(&mut seed);
+            }
+            for blk in 0..2 {
+                let d = half::f16::from_f32(0.00513725 * (blk + 1) as f32);
+                raw[blk * 210 + 208..blk * 210 + 210].copy_from_slice(&d.to_le_bytes());
+            }
+            quant::dequant(GgmlType::Q6K, &raw, &mut w);
+            let want = fused_dot_fast(GgmlType::Q6K, &raw, &x);
+            let got = q6k_decoded_dot(&w, &x);
+            assert_eq!(got.to_bits(), want.to_bits(), "row {r} differs");
+        }
     }
 
     /// Q5_K gets a four-wide NEON accumulator in the fast path. Report the
