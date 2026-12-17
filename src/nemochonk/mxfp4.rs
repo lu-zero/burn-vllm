@@ -1,0 +1,516 @@
+//! HF-layout MXFP4 (F6 owner): E2M1 values packed two per U8, a separate U8
+//! E8M0 scale per 32 inputs, decoded and repacked into the GPU MXFP4 layout of
+//! [`crate::quant`] (`w0` nibbles, `w1` scale bytes).
+//!
+//! The checkpoint stores routed experts as `w [R, K/2]` + `s [R, K/32]`; the
+//! kernels read GGML-style blocks, where byte `i` holds element `i` in the low
+//! nibble and element `i + 16` in the high nibble. The numeric contract is
+//! `docs/kernel-specs.md` §7.1.
+
+use anyhow::{Result, ensure};
+
+use super::Mxfp4Op;
+
+/// E2M1 code -> value: three magnitude bits `{0, 0.5, 1, 1.5, 2, 3, 4, 6}` and
+/// bit 3 as the sign, so code 8 is `-0`.
+const E2M1: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+/// E8M0 scale byte -> `2^(e - 127)`. `e == 0` is `2^-127`, a subnormal and the
+/// legal encoding of zero; `e == 255` is NaN per OCP MX, not `2^128`.
+pub fn e8m0_to_f32(e: u8) -> f32 {
+    match e {
+        // 2^-127 = 0.5 * 2^-126, i.e. the subnormal with mantissa 0x400000.
+        0 => f32::from_bits(0x0040_0000),
+        0xFF => f32::NAN,
+        _ => f32::from_bits((e as u32) << 23),
+    }
+}
+
+/// Element `j` of a packed row: the low nibble of byte `j / 2` for even `j`, the
+/// high nibble for odd `j`.
+fn nibble(row: &[u8], j: usize) -> u8 {
+    let byte = row[j >> 1];
+    if j & 1 == 0 { byte & 0xF } else { byte >> 4 }
+}
+
+/// Panics unless `w` is `[rows, cols/2]`, `s` is `[rows, cols/32]` and `cols` is a
+/// multiple of the MX group size.
+fn check_shape(w: &[u8], s: &[u8], rows: usize, cols: usize) {
+    assert!(
+        cols.is_multiple_of(32),
+        "nemochonk: MXFP4 columns {cols} are not a multiple of 32"
+    );
+    assert_eq!(
+        w.len(),
+        rows * cols / 2,
+        "nemochonk: MXFP4 weight bytes {} != {rows}x{cols}/2",
+        w.len()
+    );
+    assert_eq!(
+        s.len(),
+        rows * cols / 32,
+        "nemochonk: MXFP4 scale bytes {} != {rows}x{cols}/32",
+        s.len()
+    );
+}
+
+/// Decodes `[rows, cols]` HF-layout MXFP4 weights to f32, row-major.
+pub fn dequant_mxfp4_hf(w: &[u8], s: &[u8], rows: usize, cols: usize) -> Vec<f32> {
+    check_shape(w, s, rows, cols);
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        let wr = &w[r * cols / 2..][..cols / 2];
+        let sr = &s[r * cols / 32..][..cols / 32];
+        for (j, o) in out[r * cols..][..cols].iter_mut().enumerate() {
+            *o = E2M1[nibble(wr, j) as usize] * e8m0_to_f32(sr[j >> 5]);
+        }
+    }
+    out
+}
+
+/// One MXFP4 row dot in the §7.1 reference order: one f32 accumulator, ascending
+/// `j`, each product `wq[r, j] * x[j]` with `wq` the dequantized weight.
+pub fn mxfp4_hf_dot(w: &[u8], s: &[u8], x: &[f32]) -> f32 {
+    check_shape(w, s, 1, x.len());
+    let mut acc = 0.0f32;
+    for (j, &xj) in x.iter().enumerate() {
+        acc += E2M1[nibble(w, j) as usize] * e8m0_to_f32(s[j >> 5]) * xj;
+    }
+    acc
+}
+
+/// Number of E8M0 scale bytes equal to 0 (`2^-127`): legal per OCP MX, but the
+/// spec requires callers to report it.
+pub fn count_zero_scales(s: &[u8]) -> usize {
+    s.iter().filter(|&&e| e == 0).count()
+}
+
+/// An HF-layout MXFP4 tensor repacked into the GPU layout of [`crate::quant`].
+///
+/// `w0` packs the nibbles in GGML block order (byte `i` = element `i` low,
+/// element `i + 16` high) and `w1` packs the E8M0 scale bytes four per word,
+/// exactly what [`crate::quant::repack`] produces for an equivalent GGML tensor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Packed {
+    pub w0: Vec<u32>,
+    pub w1: Vec<u32>,
+}
+
+/// Repacks `[rows, cols]` HF-layout MXFP4 weights into the GPU MXFP4 layout.
+pub fn pack_mxfp4_hf_to_gpu(w: &[u8], s: &[u8], rows: usize, cols: usize) -> Packed {
+    check_shape(w, s, rows, cols);
+    let nblocks = rows * cols / 32;
+    let mut w0 = vec![0u32; nblocks * 4];
+    let mut w1 = vec![0u32; nblocks.div_ceil(4)];
+    let w0b: &mut [u8] = bytemuck::cast_slice_mut(&mut w0);
+    let w1b: &mut [u8] = bytemuck::cast_slice_mut(&mut w1);
+    let blocks_per_row = cols / 32;
+    for (block, (dst, scale)) in w0b.chunks_exact_mut(16).zip(w1b.iter_mut()).enumerate() {
+        let (r, b) = (block / blocks_per_row, block % blocks_per_row);
+        let src = &w[r * cols / 2 + b * 16..][..16];
+        for i in 0..8 {
+            // Element i goes to the low nibble, element i + 16 to the high one.
+            dst[2 * i] = (src[i] & 0xF) | ((src[8 + i] & 0xF) << 4);
+            dst[2 * i + 1] = (src[i] >> 4) | (src[8 + i] & 0xF0);
+        }
+        *scale = s[r * blocks_per_row + b];
+    }
+    Packed { w0, w1 }
+}
+
+/// An MXFP4-quantized weight matrix `[rows, cols]` in HF layout, usable as a
+/// [`Mxfp4Op`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Mxfp4Tensor {
+    rows: usize,
+    cols: usize,
+    w: Vec<u8>,
+    s: Vec<u8>,
+}
+
+impl Mxfp4Tensor {
+    /// Validates the HF layout: `w` is `[rows, cols/2]`, `s` is `[rows, cols/32]`.
+    pub fn new(rows: usize, cols: usize, w: Vec<u8>, s: Vec<u8>) -> Result<Self> {
+        ensure!(
+            cols.is_multiple_of(32),
+            "nemochonk: MXFP4 columns {cols} are not a multiple of 32"
+        );
+        ensure!(
+            w.len() == rows * cols / 2,
+            "nemochonk: MXFP4 weight bytes {} != {rows}x{cols}/2",
+            w.len()
+        );
+        ensure!(
+            s.len() == rows * cols / 32,
+            "nemochonk: MXFP4 scale bytes {} != {rows}x{cols}/32",
+            s.len()
+        );
+        Ok(Self { rows, cols, w, s })
+    }
+
+    pub fn weights(&self) -> &[u8] {
+        &self.w
+    }
+
+    pub fn scales(&self) -> &[u8] {
+        &self.s
+    }
+
+    /// The whole tensor dequantized to f32, row-major.
+    pub fn dequant(&self) -> Vec<f32> {
+        dequant_mxfp4_hf(&self.w, &self.s, self.rows, self.cols)
+    }
+
+    /// The tensor repacked into the GPU MXFP4 layout.
+    pub fn pack_gpu(&self) -> Packed {
+        pack_mxfp4_hf_to_gpu(&self.w, &self.s, self.rows, self.cols)
+    }
+}
+
+impl Mxfp4Op for Mxfp4Tensor {
+    fn shape(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    fn dot(&self, row: usize, x: &[f32]) -> Result<f32> {
+        ensure!(
+            row < self.rows,
+            "nemochonk: MXFP4 row {row} out of range {}",
+            self.rows
+        );
+        ensure!(
+            x.len() == self.cols,
+            "nemochonk: MXFP4 input has {} values, expected {}",
+            x.len(),
+            self.cols
+        );
+        Ok(mxfp4_hf_dot(
+            &self.w[row * self.cols / 2..][..self.cols / 2],
+            &self.s[row * self.cols / 32..][..self.cols / 32],
+            x,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::{self, GgmlType, fmt};
+
+    /// Deterministic byte source (no rand dependency).
+    fn lcg(state: &mut u64) -> u8 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*state >> 33) as u8
+    }
+
+    fn random_weights(rows: usize, cols: usize, seed: u64) -> (Vec<u8>, Vec<u8>) {
+        let mut st = seed;
+        let w = (0..rows * cols / 2).map(|_| lcg(&mut st)).collect();
+        // Normal-range E8M0 exponents so every scale is a finite power of two.
+        let s = (0..rows * cols / 32)
+            .map(|_| 100 + (lcg(&mut st) % 60))
+            .collect();
+        (w, s)
+    }
+
+    fn row_w(w: &[u8], cols: usize, r: usize) -> &[u8] {
+        &w[r * cols / 2..][..cols / 2]
+    }
+
+    fn row_s<'a>(s: &'a [u8], cols: usize, r: usize) -> &'a [u8] {
+        &s[r * cols / 32..][..cols / 32]
+    }
+
+    /// The same logical values in GGML `block_mxfp4` order: `[E8M0, 16 bytes]`
+    /// with byte `i` holding element `i` low and element `i + 16` high.
+    fn ggml_bytes(w: &[u8], s: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(rows * cols / 32 * 17);
+        for r in 0..rows {
+            for b in 0..cols / 32 {
+                out.push(row_s(s, cols, r)[b]);
+                for i in 0..16 {
+                    let lo = nibble(row_w(w, cols, r), b * 32 + i);
+                    let hi = nibble(row_w(w, cols, r), b * 32 + i + 16);
+                    out.push(lo | (hi << 4));
+                }
+            }
+        }
+        out
+    }
+
+    /// Inverse of `pack_mxfp4_hf_to_gpu`: recovers the HF nibble order and scales.
+    fn hf_from_gpu(p: &Packed, rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
+        let w0b: &[u8] = bytemuck::cast_slice(&p.w0);
+        let w1b: &[u8] = bytemuck::cast_slice(&p.w1);
+        let mut w = vec![0u8; rows * cols / 2];
+        let mut s = vec![0u8; rows * cols / 32];
+        for r in 0..rows {
+            for b in 0..cols / 32 {
+                let gb = r * (cols / 32) + b;
+                let dst = &mut w[r * cols / 2 + b * 16..][..16];
+                for i in 0..16 {
+                    let byte = w0b[gb * 16 + i];
+                    dst[i / 2] |= (byte & 0xF) << (4 * (i & 1));
+                    dst[8 + i / 2] |= (byte >> 4) << (4 * (i & 1));
+                }
+                s[gb] = w1b[gb];
+            }
+        }
+        (w, s)
+    }
+
+    /// Zero mantissa (normal) or a single mantissa bit (subnormal).
+    fn is_power_of_two(v: f32) -> bool {
+        let bits = v.to_bits();
+        v > 0.0 && (bits & 0x7F_FFFF == 0 || bits.count_ones() == 1)
+    }
+
+    #[test]
+    fn e2m1_codes_decode_to_the_table() {
+        // 32 values, scale 1.0: codes 0..=15 twice.
+        let mut w = vec![0u8; 16];
+        for (i, byte) in w.iter_mut().enumerate() {
+            *byte = (2 * i as u8 % 16) | (((2 * i as u8 + 1) % 16) << 4);
+        }
+        let out = dequant_mxfp4_hf(&w, &[127], 1, 32);
+        let table = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        for (j, v) in out.iter().enumerate() {
+            assert_eq!(*v, table[j % 16], "element {j}");
+        }
+        // Code 8 is -0 and must compare equal to 0.
+        assert_eq!(out[8], 0.0);
+        assert!(out[8].is_sign_negative());
+    }
+
+    #[test]
+    fn e8m0_scales_are_powers_of_two() {
+        assert_eq!(e8m0_to_f32(127), 1.0);
+        assert_eq!(e8m0_to_f32(128), 2.0);
+        assert_eq!(e8m0_to_f32(126), 0.5);
+        assert_eq!(e8m0_to_f32(0), 2f32.powi(-127));
+        assert!(e8m0_to_f32(0).is_subnormal());
+        // OCP MX reserves 0xFF for NaN; it is not 2^128.
+        assert!(e8m0_to_f32(0xFF).is_nan());
+        for e in 0..=254u8 {
+            let v = e8m0_to_f32(e);
+            assert!(v > 0.0 && v.is_finite(), "e {e}: {v}");
+            assert!(is_power_of_two(v), "e {e}: {v} is not a power of two");
+            assert_eq!(v, 2f32.powi(e as i32 - 127), "e {e}");
+        }
+    }
+
+    #[test]
+    fn nan_scale_propagates_and_is_not_a_zero_scale() {
+        // Two rows of 64: row 1 has a 0xFF scale over its second group.
+        let w = vec![0x11u8; 64];
+        let s = [127u8, 127, 0xFF, 127];
+        assert_eq!(count_zero_scales(&s), 0);
+
+        let out = dequant_mxfp4_hf(&w, &s, 2, 64);
+        assert!(out[..64].iter().all(|&v| v == 0.5));
+        assert!(out[64..96].iter().all(|v| v.is_nan()));
+        assert!(out[96..].iter().all(|&v| v == 0.5));
+
+        let x = vec![1.0f32; 64];
+        let t = Mxfp4Tensor::new(2, 64, w, s.to_vec()).unwrap();
+        assert!((t.dot(0, &x).unwrap() - 32.0).abs() < 1e-6);
+        assert!(t.dot(1, &x).unwrap().is_nan());
+        let mut y = vec![0f32; 2];
+        t.matvec(&x, &mut y).unwrap();
+        assert_eq!((y[0], y[1].is_nan()), (32.0, true));
+    }
+
+    #[test]
+    fn one_scale_covers_each_group_of_32() {
+        // 2 rows x 64 cols, all codes 1 (element even) / 2 (element odd) = 0.5 / 1.
+        let w = vec![0x21u8; 64];
+        let s = [127u8, 128, 126, 129];
+        let out = dequant_mxfp4_hf(&w, &s, 2, 64);
+        for r in 0..2 {
+            for j in 0..64 {
+                let want =
+                    if j % 2 == 0 { 0.5 } else { 1.0 } * 2f32.powi(s[r * 2 + j / 32] as i32 - 127);
+                assert_eq!(out[r * 64 + j], want, "row {r} element {j}");
+            }
+        }
+        // The group boundary flips the scale exactly at j = 32.
+        assert_eq!((out[0], out[31]), (0.5, 1.0));
+        assert_eq!((out[32], out[33]), (1.0, 2.0));
+    }
+
+    #[test]
+    fn pack_round_trips_bit_exactly() {
+        let (rows, cols) = (4, 128);
+        let (w, s) = random_weights(rows, cols, 11);
+        let packed = pack_mxfp4_hf_to_gpu(&w, &s, rows, cols);
+        assert_eq!(packed.w0.len(), rows * cols / 8);
+        assert_eq!(packed.w1.len(), (rows * cols / 32).div_ceil(4));
+        let (w2, s2) = hf_from_gpu(&packed, rows, cols);
+        assert_eq!(w2, w);
+        assert_eq!(s2, s);
+    }
+
+    #[test]
+    fn packed_layout_matches_the_ggml_gpu_repack() {
+        let (rows, cols) = (5, 96);
+        let (w, s) = random_weights(rows, cols, 23);
+        let ggml = ggml_bytes(&w, &s, rows, cols);
+        let repacked = quant::repack(GgmlType::Mxfp4, &ggml);
+        assert_eq!(repacked.fmt, fmt::MXFP4);
+        let packed = pack_mxfp4_hf_to_gpu(&w, &s, rows, cols);
+        assert_eq!(packed.w0, repacked.w0);
+        assert_eq!(packed.w1, repacked.w1);
+    }
+
+    /// Nibble-order probe against ggml's `dequantize_row_mxfp4` (llama.cpp
+    /// `ggml/src/ggml-quants.c`: byte `j` low nibble is element `j`, high nibble
+    /// is element `j + 16`), through the model-loader reference dequant.
+    ///
+    /// The HF order (low nibble = even element) is what vLLM's MXFP4 packer
+    /// emits (`_compute_quant_and_scale`: `evens | odds << 4`); mistral.rs is
+    /// not available offline, so it is not probed here.
+    #[test]
+    fn ggml_dequant_probe_agrees() {
+        let (rows, cols) = (3, 64);
+        let (w, s) = random_weights(rows, cols, 5);
+        let ggml = ggml_bytes(&w, &s, rows, cols);
+        let mut ggml_out = vec![0f32; rows * cols];
+        quant::dequant(GgmlType::Mxfp4, &ggml, &mut ggml_out).unwrap();
+        assert_eq!(ggml_out, dequant_mxfp4_hf(&w, &s, rows, cols));
+    }
+
+    #[test]
+    fn dot_matches_dequant_then_dot_bit_exactly() {
+        let (rows, cols) = (3, 96);
+        let (w, s) = random_weights(rows, cols, 31);
+        let mut st = 99u64;
+        let x: Vec<f32> = (0..cols)
+            .map(|_| (lcg(&mut st) as f32 - 64.0) / 32.0)
+            .collect();
+        let d = dequant_mxfp4_hf(&w, &s, rows, cols);
+        for r in 0..rows {
+            let got = mxfp4_hf_dot(row_w(&w, cols, r), row_s(&s, cols, r), &x);
+            let want: f32 = (0..cols).map(|j| d[r * cols + j] * x[j]).sum();
+            assert_eq!(got, want, "row {r}");
+        }
+    }
+
+    #[test]
+    fn dot_and_dequant_match_an_f64_reference() {
+        let (rows, cols) = (3, 96);
+        let (w, s) = random_weights(rows, cols, 41);
+        let mut st = 7u64;
+        let x: Vec<f32> = (0..cols)
+            .map(|_| (lcg(&mut st) as f32 - 64.0) / 32.0)
+            .collect();
+        let d = dequant_mxfp4_hf(&w, &s, rows, cols);
+        for r in 0..rows {
+            let mut want = 0f64;
+            for j in 0..cols {
+                let val = E2M1[nibble(row_w(&w, cols, r), j) as usize] as f64;
+                let scale = 2f64.powi(row_s(&s, cols, r)[j / 32] as i32 - 127);
+                want += val * scale * x[j] as f64;
+                let got = d[r * cols + j] as f64;
+                let one = val * scale;
+                assert!(
+                    (got - one).abs() <= 1e-4 * one.abs() + 1e-6,
+                    "row {r} element {j}: {got} vs {one}"
+                );
+            }
+            let got = mxfp4_hf_dot(row_w(&w, cols, r), row_s(&s, cols, r), &x) as f64;
+            assert!(
+                (got - want).abs() <= 1e-4 * want.abs() + 1e-6,
+                "row {r} dot: {got} vs {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn nan_in_x_propagates_to_every_row() {
+        let (rows, cols) = (2, 32);
+        let w = vec![0x11u8; rows * 16];
+        let s = vec![127u8; rows];
+        let mut x = vec![1.0f32; cols];
+        x[5] = f32::NAN;
+        for r in 0..rows {
+            assert!(mxfp4_hf_dot(row_w(&w, cols, r), row_s(&s, cols, r), &x).is_nan());
+        }
+    }
+
+    #[test]
+    fn zero_scales_are_counted_and_decode_to_2_pow_minus_127() {
+        let s = [0u8, 127];
+        assert_eq!(count_zero_scales(&s), 1);
+        let out = dequant_mxfp4_hf(&[0xFF; 32], &s, 1, 64);
+        assert_eq!(out[0], -6.0 * 2f32.powi(-127));
+        assert_eq!(out[32], -6.0);
+    }
+
+    #[test]
+    fn empty_tensor_is_a_no_op() {
+        assert!(dequant_mxfp4_hf(&[], &[], 0, 32).is_empty());
+        assert!(dequant_mxfp4_hf(&[], &[], 4, 0).is_empty());
+        let p = pack_mxfp4_hf_to_gpu(&[], &[], 0, 32);
+        assert!(p.w0.is_empty() && p.w1.is_empty());
+        assert_eq!(mxfp4_hf_dot(&[], &[], &[]), 0.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "multiple of 32")]
+    fn rejects_non_multiple_of_32() {
+        dequant_mxfp4_hf(&[0; 1], &[127], 1, 31);
+    }
+
+    #[test]
+    #[should_panic(expected = "weight bytes")]
+    fn rejects_short_weights() {
+        dequant_mxfp4_hf(&[0; 15], &[127], 1, 32);
+    }
+
+    #[test]
+    #[should_panic(expected = "scale bytes")]
+    fn rejects_short_scales() {
+        pack_mxfp4_hf_to_gpu(&[0; 16], &[], 1, 32);
+    }
+
+    #[test]
+    fn tensor_implements_mxfp4_op() {
+        let (rows, cols) = (2, 64);
+        let (w, s) = random_weights(rows, cols, 3);
+        let t = Mxfp4Tensor::new(rows, cols, w, s).unwrap();
+        assert_eq!(t.shape(), (rows, cols));
+        let mut st = 13u64;
+        let x: Vec<f32> = (0..cols)
+            .map(|_| (lcg(&mut st) as f32 - 64.0) / 32.0)
+            .collect();
+        let mut out = vec![0f32; rows];
+        t.matvec(&x, &mut out).unwrap();
+        for r in 0..rows {
+            assert_eq!(out[r], t.dot(r, &x).unwrap());
+            assert_eq!(
+                out[r],
+                mxfp4_hf_dot(
+                    &t.weights()[r * cols / 2..][..cols / 2],
+                    &t.scales()[r * cols / 32..][..cols / 32],
+                    &x
+                )
+            );
+        }
+        assert_eq!(t.dequant().len(), rows * cols);
+        assert_eq!(
+            t.pack_gpu(),
+            pack_mxfp4_hf_to_gpu(t.weights(), t.scales(), rows, cols)
+        );
+        assert!(t.dot(rows, &x).is_err());
+        assert!(t.dot(0, &x[..cols - 1]).is_err());
+        assert!(Mxfp4Tensor::new(1, 33, vec![0; 16], vec![127]).is_err());
+        assert!(Mxfp4Tensor::new(1, 32, vec![0; 15], vec![127]).is_err());
+        assert!(Mxfp4Tensor::new(1, 32, vec![0; 16], vec![]).is_err());
+    }
+}
