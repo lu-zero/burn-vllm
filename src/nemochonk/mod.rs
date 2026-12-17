@@ -253,7 +253,7 @@ mod tests {
 
         assert!(moe::route(&cfg, &x).is_err());
         assert!(moe::forward(&cfg, &MoeW, &x).is_err());
-        assert!(ffn::forward(&cfg, &FfnW, &x).is_err());
+        assert!(ffn::forward(&cfg, &FfnW::default(), &x).is_err());
 
         let mut wide = WideResidual::default();
         assert!(wide.read().is_err());
