@@ -242,8 +242,8 @@ mod tests {
 
         let x = vec![0.0f32; cfg.dim];
         let mut attn = AttnState::default();
-        assert!(attention::forward(&cfg, &AttnW, &x, &mut attn, 0, None).is_err());
-        assert!(attention::forward(&cfg, &AttnW, &x, &mut attn, 0, Some(&[0])).is_err());
+        assert!(attention::forward(&cfg, &AttnW::default(), &x, &mut attn, 0, None).is_err());
+        assert!(attention::forward(&cfg, &AttnW::default(), &x, &mut attn, 0, Some(&[0])).is_err());
 
         let mut gdp = GdpState::default();
         assert!(gdp::forward(&cfg, &GdpW, &x, &mut gdp).is_err());
