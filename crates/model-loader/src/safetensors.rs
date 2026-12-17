@@ -1,7 +1,7 @@
 //! Backend-neutral safetensors readers: one over a read-only mmap or byte buffer
-//! (Olmicro), one for sharded indexes (EXL3).
+//! (Olmicro), one for sharded indexes (EXL3, Megatron consolidated checkpoints).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::fs::File;
 use std::ops::Range;
@@ -26,6 +26,7 @@ pub enum Dtype {
     BF16,
     F32,
     F64,
+    F8E4M3,
 }
 
 impl Dtype {
@@ -44,6 +45,7 @@ impl Dtype {
             "BF16" => Self::BF16,
             "F32" => Self::F32,
             "F64" => Self::F64,
+            "F8_E4M3" => Self::F8E4M3,
             other => {
                 return Err(Exl3Error(format!("unknown dtype {other:?}")).into());
             }
@@ -53,7 +55,7 @@ impl Dtype {
     /// Bytes per element.
     pub fn size(self) -> usize {
         match self {
-            Self::Bool | Self::U8 | Self::I8 => 1,
+            Self::Bool | Self::U8 | Self::I8 | Self::F8E4M3 => 1,
             Self::U16 | Self::I16 | Self::F16 | Self::BF16 => 2,
             Self::U32 | Self::I32 | Self::F32 => 4,
             Self::U64 | Self::I64 | Self::F64 => 8,
@@ -105,8 +107,10 @@ pub struct SafeTensors {
 impl SafeTensors {
     /// Open and validate a safetensors file.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
-        let mmap = unsafe { Mmap::map(&file)? };
+        let file = File::open(path).map_err(|e| Error::io(Some(path.to_path_buf()), e))?;
+        // SAFETY: the mapping is read-only and the file is not mutated through this handle.
+        let mmap =
+            unsafe { Mmap::map(&file) }.map_err(|e| Error::io(Some(path.to_path_buf()), e))?;
         if mmap.len() < 8 {
             return Err(Exl3Error(format!(
                 "{}: shorter than the 8-byte header length",
@@ -170,7 +174,9 @@ impl SafeTensors {
             }
             let start = offsets[0].as_u64().unwrap_or(0) as usize;
             let end = offsets[1].as_u64().unwrap_or(0) as usize;
-            if end < start || data_start + end > mmap.len() {
+            let in_bounds =
+                end >= start && data_start.checked_add(end).is_some_and(|e| e <= mmap.len());
+            if !in_bounds {
                 return Err(
                     Exl3Error(format!("{name}: data [{start}, {end}) outside the file")).into(),
                 );
@@ -229,10 +235,18 @@ impl SafeTensors {
     }
 }
 
+/// Metadata recorded by a sharded safetensors index file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexMetadata {
+    /// Total byte size of all shards, when the index declares it.
+    pub total_size: Option<u64>,
+}
+
 /// A single safetensors file or a sharded model directory.
 pub struct ShardedSafeTensors {
     shards: Vec<SafeTensors>,
     index: HashMap<String, (usize, usize)>,
+    metadata: IndexMetadata,
 }
 
 impl ShardedSafeTensors {
@@ -258,25 +272,55 @@ impl ShardedSafeTensors {
             return Ok(Self {
                 shards: vec![shard],
                 index,
+                metadata: IndexMetadata::default(),
             });
         }
 
-        let index_path = directory.join("model.safetensors.index.json");
-        let index: serde_json::Value = serde_json::from_slice(&fs::read(&index_path)?)
-            .map_err(|err| Exl3Error(format!("{}: {err}", index_path.display())))?;
-        let weight_map = index["weight_map"]
-            .as_object()
-            .ok_or_else(|| Exl3Error(format!("{}: missing weight_map", index_path.display())))?;
+        Self::open_with_index(&directory, "model.safetensors.index.json")
+    }
 
-        let mut files = Vec::<String>::new();
-        for file in weight_map.values() {
-            let file = file.as_str().ok_or_else(|| {
-                Exl3Error(format!("{}: non-string shard name", index_path.display()))
+    /// Open a sharded checkpoint through an explicitly named index file, e.g.
+    /// `consolidated.safetensors.index.json` for Megatron-style consolidated checkpoints.
+    pub fn open_with_index(directory: &Path, index_file: &str) -> Result<Self> {
+        let index_path = directory.join(index_file);
+        let bytes = fs::read(&index_path).map_err(|e| Error::io(Some(index_path.clone()), e))?;
+        let index: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| {
+            SafetensorsError::InvalidHeader(format!("{}: {err}", index_path.display()))
+        })?;
+        let metadata = IndexMetadata {
+            total_size: match index.get("metadata").and_then(|m| m.get("total_size")) {
+                None => None,
+                Some(value) => Some(value.as_u64().ok_or_else(|| {
+                    SafetensorsError::InvalidHeader(format!(
+                        "{}: metadata.total_size is not an unsigned integer",
+                        index_path.display()
+                    ))
+                })?),
+            },
+        };
+        let weight_map = index
+            .get("weight_map")
+            .and_then(|m| m.as_object())
+            .ok_or_else(|| SafetensorsError::MissingField {
+                what: index_path.display().to_string(),
+                field: "weight_map",
             })?;
-            if !files.iter().any(|known| known == file) {
-                files.push(file.to_string());
-            }
+
+        let mut files = BTreeSet::new();
+        let mut entries = Vec::with_capacity(weight_map.len());
+        for (name, file) in weight_map {
+            let file = file
+                .as_str()
+                .ok_or_else(|| SafetensorsError::InvalidField {
+                    what: format!("tensor {name:?}"),
+                    field: "weight_map",
+                    value: file.to_string(),
+                })?;
+            files.insert(file.to_string());
+            entries.push((name.as_str(), file));
         }
+
+        let files: Vec<String> = files.into_iter().collect();
         let shards = files
             .iter()
             .map(|file| SafeTensors::open(&directory.join(file)))
@@ -287,21 +331,26 @@ impl ShardedSafeTensors {
             .map(|(i, file)| (file.as_str(), i))
             .collect();
 
-        let mut tensors = HashMap::new();
-        for (name, file) in weight_map {
-            let file = file.as_str().unwrap();
+        let mut tensors = HashMap::with_capacity(entries.len());
+        for (name, file) in entries {
             let shard = file_index[file];
-            let tensor = shards[shard]
-                .index
-                .get(name)
-                .copied()
-                .ok_or_else(|| Exl3Error(format!("{name}: missing from shard {file}")))?;
-            tensors.insert(name.clone(), (shard, tensor));
+            let tensor = shards[shard].index.get(name).copied().ok_or_else(|| {
+                SafetensorsError::MissingTensor {
+                    name: format!("{name} in shard {file}"),
+                }
+            })?;
+            tensors.insert(name.to_string(), (shard, tensor));
         }
         Ok(Self {
             shards,
             index: tensors,
+            metadata,
         })
+    }
+
+    /// Index metadata (`total_size`).
+    pub fn metadata(&self) -> &IndexMetadata {
+        &self.metadata
     }
 
     /// Shard files.
@@ -318,6 +367,17 @@ impl ShardedSafeTensors {
     pub fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
         let (shard, index) = *self.index.get(name)?;
         self.shards[shard].tensor_at(index)
+    }
+
+    /// Look up one tensor by name, failing with [`SafetensorsError::MissingTensor`]
+    /// when the index does not contain it.
+    pub fn tensor_required(&self, name: &str) -> Result<TensorView<'_>> {
+        self.tensor(name).ok_or_else(|| {
+            SafetensorsError::MissingTensor {
+                name: name.to_string(),
+            }
+            .into()
+        })
     }
 }
 
@@ -620,5 +680,390 @@ impl Safetensors {
     /// Decode a named tensor to f32.
     pub fn tensor_f32(&self, name: &str) -> Result<Vec<f32>> {
         self.read_f32(self.tensor(name)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const CONSOLIDATED: &str = "consolidated.safetensors.index.json";
+
+    /// Builds a safetensors file from (name, dtype, shape, raw bytes) entries.
+    fn st_bytes(entries: &[(&str, &str, &[usize], &[u8])]) -> Vec<u8> {
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, dtype, shape, raw) in entries {
+            let start = data.len();
+            data.extend_from_slice(raw);
+            header.insert(
+                (*name).to_string(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, data.len()],
+                }),
+            );
+        }
+        let header = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(&header);
+        file.extend_from_slice(&data);
+        file
+    }
+
+    fn bf16(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect()
+    }
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "burn_vllm_st_{label}_{}_{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_index(dir: &Path, name: &str, index: serde_json::Value) {
+        fs::write(dir.join(name), serde_json::to_vec(&index).unwrap()).unwrap();
+    }
+
+    /// Two shards with Megatron-style names covering every supported dtype.
+    fn consolidated_checkpoint() -> TempDir {
+        let dir = TempDir::new("consolidated");
+        let shard1 = dir.path().join("consolidated-00001-of-00004.safetensors");
+        let shard2 = dir.path().join("consolidated-00002-of-00004.safetensors");
+        fs::write(
+            &shard1,
+            st_bytes(&[
+                (
+                    "layers.12.attention.wq.weight",
+                    "BF16",
+                    &[2, 2],
+                    &bf16(&[1.0, 2.0, 3.0, 4.0]),
+                ),
+                (
+                    "layers.12.attention.wq.qscale_weight",
+                    "F32",
+                    &[2],
+                    &f32_bytes(&[0.5, 0.25]),
+                ),
+                (
+                    "layers.12.experts.0.w1.weight",
+                    "U8",
+                    &[2, 3],
+                    &[0xA5, 0x5A, 0x01, 0x02, 0x03, 0x04],
+                ),
+                (
+                    "layers.12.attention.indexer.wk.weight",
+                    "F8_E4M3",
+                    &[4],
+                    &[0x00, 0x38, 0xB8, 0x7E],
+                ),
+            ]),
+        )
+        .unwrap();
+        fs::write(
+            &shard2,
+            st_bytes(&[
+                (
+                    "mtp_layers.0.gate.weight",
+                    "BF16",
+                    &[1, 2],
+                    &bf16(&[-1.5, 0.5]),
+                ),
+                (
+                    "tok_embeddings.weight",
+                    "F32",
+                    &[2],
+                    &f32_bytes(&[9.0, -9.0]),
+                ),
+                ("mtp_norm.weight", "F32", &[3], &f32_bytes(&[1.0, 2.0, 3.0])),
+            ]),
+        )
+        .unwrap();
+        write_index(
+            dir.path(),
+            CONSOLIDATED,
+            serde_json::json!({
+                "metadata": { "total_size": 4096 },
+                "weight_map": {
+                    "layers.12.attention.wq.weight": "consolidated-00001-of-00004.safetensors",
+                    "layers.12.attention.wq.qscale_weight": "consolidated-00001-of-00004.safetensors",
+                    "layers.12.experts.0.w1.weight": "consolidated-00001-of-00004.safetensors",
+                    "layers.12.attention.indexer.wk.weight": "consolidated-00001-of-00004.safetensors",
+                    "mtp_layers.0.gate.weight": "consolidated-00002-of-00004.safetensors",
+                    "tok_embeddings.weight": "consolidated-00002-of-00004.safetensors",
+                    "mtp_norm.weight": "consolidated-00002-of-00004.safetensors",
+                },
+            }),
+        );
+        dir
+    }
+
+    fn expect_err(result: Result<ShardedSafeTensors>) -> Error {
+        match result {
+            Ok(_) => panic!("expected an error, got a reader"),
+            Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn consolidated_index_parses_and_tensors_resolve_across_shards() {
+        let dir = consolidated_checkpoint();
+        let reader = ShardedSafeTensors::open_with_index(dir.path(), CONSOLIDATED).unwrap();
+
+        assert_eq!(reader.shards().len(), 2);
+        assert_eq!(reader.metadata().total_size, Some(4096));
+        assert_eq!(reader.names().count(), 7);
+
+        // The index routes each Megatron name to the shard that actually holds it.
+        assert!(
+            reader.shards()[0]
+                .tensor("layers.12.attention.wq.weight")
+                .is_some()
+        );
+        assert!(
+            reader.shards()[0]
+                .tensor("mtp_layers.0.gate.weight")
+                .is_none()
+        );
+        assert!(
+            reader.shards()[1]
+                .tensor("mtp_layers.0.gate.weight")
+                .is_some()
+        );
+
+        let wq = reader
+            .tensor_required("layers.12.attention.wq.weight")
+            .unwrap();
+        assert_eq!(wq.dtype, Dtype::BF16);
+        assert_eq!(wq.shape, &[2, 2]);
+        assert_eq!(wq.data, bf16(&[1.0, 2.0, 3.0, 4.0]));
+
+        let gate = reader.tensor_required("mtp_layers.0.gate.weight").unwrap();
+        assert_eq!(gate.dtype, Dtype::BF16);
+        assert_eq!(gate.shape, &[1, 2]);
+        assert_eq!(gate.data, bf16(&[-1.5, 0.5]));
+
+        let expert = reader
+            .tensor_required("layers.12.experts.0.w1.weight")
+            .unwrap();
+        assert_eq!(expert.dtype, Dtype::U8);
+        assert_eq!(expert.shape, &[2, 3]);
+        assert_eq!(expert.data, &[0xA5, 0x5A, 0x01, 0x02, 0x03, 0x04]);
+
+        let scale = reader
+            .tensor_required("layers.12.attention.wq.qscale_weight")
+            .unwrap();
+        assert_eq!(scale.dtype, Dtype::F32);
+        assert_eq!(scale.data, f32_bytes(&[0.5, 0.25]));
+
+        let fp8 = reader
+            .tensor_required("layers.12.attention.indexer.wk.weight")
+            .unwrap();
+        assert_eq!(fp8.dtype, Dtype::F8E4M3);
+        assert_eq!(fp8.shape, &[4]);
+        assert_eq!(fp8.data, &[0x00, 0x38, 0xB8, 0x7E]);
+    }
+
+    #[test]
+    fn index_without_metadata_has_no_total_size() {
+        let dir = TempDir::new("no-metadata");
+        fs::write(
+            dir.path().join("model-00001-of-00001.safetensors"),
+            st_bytes(&[("a.weight", "F32", &[1], &f32_bytes(&[1.0]))]),
+        )
+        .unwrap();
+        write_index(
+            dir.path(),
+            CONSOLIDATED,
+            serde_json::json!({
+                "weight_map": { "a.weight": "model-00001-of-00001.safetensors" },
+            }),
+        );
+        let reader = ShardedSafeTensors::open_with_index(dir.path(), CONSOLIDATED).unwrap();
+        assert_eq!(reader.metadata().total_size, None);
+        assert_eq!(reader.tensor("a.weight").unwrap().data, f32_bytes(&[1.0]));
+    }
+
+    #[test]
+    fn open_with_index_is_needed_for_consolidated_names() {
+        let dir = consolidated_checkpoint();
+        // `open` only knows model.safetensors[.index.json].
+        assert!(matches!(
+            ShardedSafeTensors::open(dir.path()),
+            Err(Error::Io { path: Some(_), .. })
+        ));
+        assert!(ShardedSafeTensors::open_with_index(dir.path(), CONSOLIDATED).is_ok());
+    }
+
+    #[test]
+    fn missing_index_is_an_io_error_with_the_path() {
+        let dir = TempDir::new("missing-index");
+        match expect_err(ShardedSafeTensors::open_with_index(
+            dir.path(),
+            CONSOLIDATED,
+        )) {
+            Error::Io {
+                path: Some(path), ..
+            } => assert!(path.ends_with(CONSOLIDATED), "path: {path:?}"),
+            err => panic!("unexpected error: {err}"),
+        }
+    }
+
+    #[test]
+    fn missing_shard_is_an_io_error_with_the_path() {
+        let dir = TempDir::new("missing-shard");
+        write_index(
+            dir.path(),
+            CONSOLIDATED,
+            serde_json::json!({
+                "metadata": { "total_size": 1 },
+                "weight_map": { "a.weight": "consolidated-00009-of-00009.safetensors" },
+            }),
+        );
+        match expect_err(ShardedSafeTensors::open_with_index(
+            dir.path(),
+            CONSOLIDATED,
+        )) {
+            Error::Io {
+                path: Some(path), ..
+            } => assert!(
+                path.ends_with("consolidated-00009-of-00009.safetensors"),
+                "path: {path:?}"
+            ),
+            err => panic!("unexpected error: {err}"),
+        }
+    }
+
+    #[test]
+    fn tensor_listed_in_index_but_absent_from_its_shard_is_reported() {
+        let dir = TempDir::new("ghost-tensor");
+        fs::write(
+            dir.path().join("shard.safetensors"),
+            st_bytes(&[("present.weight", "F32", &[1], &f32_bytes(&[1.0]))]),
+        )
+        .unwrap();
+        write_index(
+            dir.path(),
+            CONSOLIDATED,
+            serde_json::json!({
+                "weight_map": { "ghost.weight": "shard.safetensors" },
+            }),
+        );
+        match expect_err(ShardedSafeTensors::open_with_index(
+            dir.path(),
+            CONSOLIDATED,
+        )) {
+            Error::Safetensors(SafetensorsError::MissingTensor { name }) => {
+                assert!(name.contains("ghost.weight"), "name: {name}");
+                assert!(name.contains("shard.safetensors"), "name: {name}");
+            }
+            err => panic!("unexpected error: {err}"),
+        }
+    }
+
+    #[test]
+    fn malformed_index_is_rejected() {
+        let dir = TempDir::new("bad-index");
+        fs::write(dir.path().join(CONSOLIDATED), b"not json").unwrap();
+        assert!(matches!(
+            ShardedSafeTensors::open_with_index(dir.path(), CONSOLIDATED),
+            Err(Error::Safetensors(SafetensorsError::InvalidHeader(_)))
+        ));
+
+        write_index(
+            dir.path(),
+            CONSOLIDATED,
+            serde_json::json!({ "metadata": {} }),
+        );
+        assert!(matches!(
+            ShardedSafeTensors::open_with_index(dir.path(), CONSOLIDATED),
+            Err(Error::Safetensors(SafetensorsError::MissingField {
+                field: "weight_map",
+                ..
+            }))
+        ));
+
+        write_index(
+            dir.path(),
+            CONSOLIDATED,
+            serde_json::json!({ "weight_map": { "a.weight": 7 } }),
+        );
+        assert!(matches!(
+            ShardedSafeTensors::open_with_index(dir.path(), CONSOLIDATED),
+            Err(Error::Safetensors(SafetensorsError::InvalidField {
+                field: "weight_map",
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn shard_header_offsets_past_the_file_are_rejected() {
+        let dir = TempDir::new("bad-offsets");
+        let header = serde_json::json!({
+            "w.weight": { "dtype": "F32", "shape": [2], "data_offsets": [0, 8] },
+        });
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(&header);
+        file.extend_from_slice(&[0u8; 4]);
+        fs::write(dir.path().join("shard.safetensors"), file).unwrap();
+        write_index(
+            dir.path(),
+            CONSOLIDATED,
+            serde_json::json!({ "weight_map": { "w.weight": "shard.safetensors" } }),
+        );
+        match expect_err(ShardedSafeTensors::open_with_index(
+            dir.path(),
+            CONSOLIDATED,
+        )) {
+            Error::Exl3(Exl3Error(msg)) => {
+                assert!(msg.contains("outside the file"), "msg: {msg}")
+            }
+            err => panic!("unexpected error: {err}"),
+        }
+    }
+
+    #[test]
+    fn missing_tensor_lookup_is_none_and_required_is_an_error() {
+        let dir = consolidated_checkpoint();
+        let reader = ShardedSafeTensors::open_with_index(dir.path(), CONSOLIDATED).unwrap();
+        assert!(reader.tensor("nope.weight").is_none());
+        match reader.tensor_required("nope.weight") {
+            Err(Error::Safetensors(SafetensorsError::MissingTensor { name })) => {
+                assert_eq!(name, "nope.weight");
+            }
+            other => panic!("unexpected result: {:?}", other.map(|_| ())),
+        }
     }
 }
