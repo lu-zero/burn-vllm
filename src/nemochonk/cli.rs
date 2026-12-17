@@ -19,8 +19,11 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 use lm_loader::models::nemochonk::INDEX_FILE;
 
+use crate::sampler::SamplingMode;
 use crate::{Cli, CpuAdapter, cpu_options, generate, sampler, server, tokenizer};
 
+use super::model::NemoSpec;
+use super::mtp::{SpecTarget, spec_cycle};
 use super::{NemoModel, NemoState};
 
 /// Whether `path` is a NemoChonk checkpoint directory: `params.json` plus the
@@ -85,17 +88,10 @@ pub fn run(args: &Cli) -> Result<()> {
     );
     let tok = load_tokenizer(dir, args)?;
 
-    // The MTP head is a C7 hook the C8 assembly leaves empty, and the
-    // speculative loop needs its weights in an MtpState; like the GPU path for
-    // a GGUF without an MTP block, the flag is accepted but decodes plainly.
-    if args.mtp > 0 {
-        eprintln!(
-            "warning: --mtp needs the checkpoint's MTP head, which is not loaded; \
-             decoding plainly"
-        );
-    }
-
     if let Some(addr) = args.serve {
+        if args.mtp > 0 {
+            eprintln!("warning: --mtp is not wired into the server path; serving plain decode");
+        }
         let tok =
             tok.context("nemochonk: --serve needs a tokenizer; pass --tokenizer <tokenizer.json>")?;
         // The server calls the runner through `&self`; the decoder needs
@@ -120,35 +116,123 @@ pub fn run(args: &Cli) -> Result<()> {
         let prompt = prompt_ids(tok.as_ref(), raw_prompt)?;
         ensure!(!prompt.is_empty(), "nemochonk: empty prompt");
         let mut st = NemoState::new(&cfg)?;
+        let mut printer = generate::TokenPrinter::default();
+
+        // `--mtp K` drafts up to K tokens, but never more than the depth the
+        // MTP head was trained for. The speculative loop is greedy-only.
+        let spec_depth = if args.mtp == 0 {
+            None
+        } else if !model.has_mtp() {
+            eprintln!(
+                "warning: --mtp needs the checkpoint's MTP head (MTP weights and \
+                 mtp_depth > 0); decoding plainly"
+            );
+            None
+        } else if sampler.mode() != SamplingMode::Greedy {
+            eprintln!(
+                "warning: --mtp speculative decode is greedy-only; decoding plainly with \
+                 sampling (use --temp 0 or --top-k 1)"
+            );
+            None
+        } else {
+            Some(args.mtp.min(cfg.mtp_depth))
+        };
 
         let started = Instant::now();
         let mut logits = Vec::new();
-        for chunk in prompt.chunks(args.chunk.max(1)) {
-            logits = model.forward(&mut st, chunk)?;
+        let mut spec = None;
+        let mut st = Some(st);
+        if let Some(depth) = spec_depth {
+            let mut mtp = model.mtp_state(depth).expect("checked has_mtp above");
+            let (hidden, l) = model.prefill_spec(
+                st.as_mut().expect("state is not taken yet"),
+                &mut mtp,
+                &prompt,
+                args.chunk.max(1),
+            )?;
+            logits = l;
+            spec = Some((
+                NemoSpec::new(
+                    &mut model,
+                    st.take().expect("state is not taken yet"),
+                    hidden,
+                    &prompt,
+                )?,
+                mtp,
+            ));
+        } else {
+            let st = st.as_mut().expect("state is not taken yet");
+            for chunk in prompt.chunks(args.chunk.max(1)) {
+                logits = model.forward(st, chunk)?;
+            }
         }
         let prefill = started.elapsed();
 
-        let mut printer = generate::TokenPrinter::default();
         let decode = Instant::now();
         let mut generated = 0usize;
-        for _ in 0..args.n {
-            if st.pos >= args.ctx {
-                eprintln!("nemochonk: context limit {} reached", args.ctx);
-                break;
-            }
-            let next = sampler.sample(&logits);
-            if stop.contains(&next) {
-                break;
-            }
-            match tok.as_ref() {
-                Some(t) => printer.push(&t.token_bytes(next), &mut std::io::stdout())?,
-                None => {
-                    print!("{next} ");
-                    std::io::stdout().flush()?;
+        match spec {
+            Some((mut target, mut mtp)) => {
+                let depth = spec_depth.expect("speculative decode has a depth");
+                let limit = args.ctx.min(cfg.max_pos);
+                let mut pending = sampler.sample(&logits);
+                let mut can_spec = true;
+                while generated < args.n {
+                    if stop.contains(&pending) {
+                        break;
+                    }
+                    print_token(tok.as_ref(), &mut printer, pending)?;
+                    generated += 1;
+                    if generated >= args.n {
+                        break;
+                    }
+                    if can_spec && target.pos() + depth + 1 <= limit {
+                        let cycle = spec_cycle(&mut target, &mut mtp, pending)?;
+                        let last = cycle.tokens.len() - 1;
+                        pending = cycle.tokens[last];
+                        let mut stop_cycle = false;
+                        for &t in &cycle.tokens[1..last] {
+                            if stop.contains(&t) {
+                                stop_cycle = true;
+                                break;
+                            }
+                            print_token(tok.as_ref(), &mut printer, t)?;
+                            generated += 1;
+                            if generated >= args.n {
+                                stop_cycle = true;
+                                break;
+                            }
+                        }
+                        if stop_cycle {
+                            break;
+                        }
+                    } else if target.pos() < limit {
+                        // No room for a full window: finish plainly. The MTP
+                        // caches stop advancing, so no further draft runs.
+                        can_spec = false;
+                        let v = target.verify(&[pending])?;
+                        pending = v.greedy[0];
+                    } else {
+                        eprintln!("nemochonk: context limit {} reached", args.ctx);
+                        break;
+                    }
                 }
             }
-            generated += 1;
-            logits = model.forward(&mut st, &[next])?;
+            None => {
+                let st = st.as_mut().expect("plain decode keeps its state");
+                for _ in 0..args.n {
+                    if st.pos >= args.ctx {
+                        eprintln!("nemochonk: context limit {} reached", args.ctx);
+                        break;
+                    }
+                    let next = sampler.sample(&logits);
+                    if stop.contains(&next) {
+                        break;
+                    }
+                    print_token(tok.as_ref(), &mut printer, next)?;
+                    generated += 1;
+                    logits = model.forward(st, &[next])?;
+                }
+            }
         }
         println!();
         let decode_secs = decode.elapsed().as_secs_f64();
@@ -163,6 +247,22 @@ pub fn run(args: &Cli) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Prints one generated token: its bytes through the tokenizer, or the id.
+fn print_token(
+    tok: Option<&tokenizer::Tokenizer>,
+    printer: &mut generate::TokenPrinter,
+    next: u32,
+) -> Result<()> {
+    match tok {
+        Some(t) => Ok(printer.push(&t.token_bytes(next), &mut std::io::stdout())?),
+        None => {
+            print!("{next} ");
+            std::io::stdout().flush()?;
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

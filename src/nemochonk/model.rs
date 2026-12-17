@@ -32,6 +32,7 @@
 //! block scale is applied into the effective f32 matrix a component consumes.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use lm_loader::models::nemochonk::INDEX_FILE;
@@ -42,6 +43,7 @@ use lm_loader::{
 use rayon::prelude::*;
 
 use super::moe::ExpertW;
+use super::mtp::{MtpState, SpecTarget, Verify};
 use super::{
     AttnW, FfnW, GdpW, IndexerW, MoeW, MtpW, NemoConfig, NemoState, WideResidual, attention, dump,
     dump_end_step, ffn, fp8, gdp, indexer, moe,
@@ -52,18 +54,19 @@ use super::{
 pub struct NemoModel {
     /// Runtime hyperparameters shared with every component.
     pub cfg: NemoConfig,
-    /// Token embedding `[vocab, dim]`.
-    embed: Vec<f32>,
+    /// Token embedding `[vocab, dim]`, shared with the MTP head.
+    embed: Arc<Vec<f32>>,
     /// Final RMSNorm before the head `[dim]`.
     final_norm: Vec<f32>,
-    /// Untied output head `[vocab, dim]`.
-    head: Vec<f32>,
+    /// Untied output head `[vocab, dim]`, shared with the MTP head.
+    head: Arc<Vec<f32>>,
     /// Model-level wide-residual readout logits `[streams]`.
     wide_readout: Vec<f32>,
     /// One entry per Megatron slot, in plan order.
     blocks: Vec<Block>,
-    /// MTP head hook; C7 fills it (`super::mtp` owns the tensors and the draft).
-    pub mtp: MtpW,
+    /// MTP head (`super::mtp` owns the tensors and the draft); `None` when the
+    /// checkpoint has no MTP layers. `Arc` so every `MtpState` shares it.
+    mtp: Option<Arc<MtpW>>,
 }
 
 /// Wide-residual connection logits of one sublayer.
@@ -128,7 +131,11 @@ impl NemoModel {
         let reader = ShardedSafeTensors::open_with_index(dir, INDEX_FILE)?;
         let cfg = runtime_config(&params);
 
-        let embed = f32_tensor(&reader, "tok_embeddings.weight", cfg.vocab * cfg.dim)?;
+        let embed = Arc::new(f32_tensor(
+            &reader,
+            "tok_embeddings.weight",
+            cfg.vocab * cfg.dim,
+        )?);
         let final_norm = f32_tensor(&reader, "norm.weight", cfg.dim)?;
         let wide_readout = f32_tensor(
             &reader,
@@ -136,10 +143,11 @@ impl NemoModel {
             cfg.wide_streams,
         )?;
         let head = if params.tied_embeddings {
-            embed.clone()
+            Arc::clone(&embed)
         } else {
-            f32_tensor(&reader, "output.weight", cfg.vocab * cfg.dim)?
+            Arc::new(f32_tensor(&reader, "output.weight", cfg.vocab * cfg.dim)?)
         };
+        let mtp = load_mtp(&reader, &cfg, &params, &embed, &head)?;
 
         let mut blocks = Vec::with_capacity(plan.len());
         for (slot_index, slot) in plan.slots().iter().enumerate() {
@@ -153,15 +161,39 @@ impl NemoModel {
             head,
             wide_readout,
             blocks,
-            mtp: MtpW::default(),
+            mtp,
         })
     }
 
     /// Runs `tokens` and returns the logits of the last position, `[vocab]`.
     pub fn forward(&mut self, st: &mut NemoState, tokens: &[u32]) -> Result<Vec<f32>> {
         let hidden = self.forward_hidden(st, tokens)?;
+        self.logits(&hidden)
+    }
+
+    /// Logits of one hidden state, `[vocab]`: the final norm and the untied head.
+    pub fn logits(&self, hidden: &[f32]) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
-        let h = rms_norm(&hidden, &self.final_norm, cfg.norm_eps)?;
+        ensure!(
+            hidden.len() == cfg.dim,
+            "nemochonk: hidden has {} values, expected {}",
+            hidden.len(),
+            cfg.dim
+        );
+        ensure!(
+            self.final_norm.len() == cfg.dim,
+            "nemochonk: final norm has {} weights, expected {}",
+            self.final_norm.len(),
+            cfg.dim
+        );
+        ensure!(
+            self.head.len() == cfg.vocab * cfg.dim,
+            "nemochonk: output head has {} values, expected {}x{}",
+            self.head.len(),
+            cfg.vocab,
+            cfg.dim
+        );
+        let h = rms_norm(hidden, &self.final_norm, cfg.norm_eps)?;
         let mut logits = vec![0.0f32; cfg.vocab];
         logits.par_iter_mut().enumerate().for_each(|(row, out)| {
             *out = dot(&self.head[row * cfg.dim..(row + 1) * cfg.dim], &h);
@@ -172,6 +204,23 @@ impl NemoModel {
     /// Runs `tokens` and returns the last hidden state, `[dim]`, before the
     /// final norm and the head (the state the MTP head consumes).
     pub fn forward_hidden(&mut self, st: &mut NemoState, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.run_tokens(st, tokens, None)
+    }
+
+    /// Runs `tokens` and returns every hidden state, `[tokens.len(), dim]`,
+    /// token-major (the rows the MTP catch-up pairs with the next tokens).
+    pub fn forward_hidden_all(&mut self, st: &mut NemoState, tokens: &[u32]) -> Result<Vec<f32>> {
+        let mut all = Vec::new();
+        self.run_tokens(st, tokens, Some(&mut all))?;
+        Ok(all)
+    }
+
+    fn run_tokens(
+        &mut self,
+        st: &mut NemoState,
+        tokens: &[u32],
+        mut all_hidden: Option<&mut Vec<f32>>,
+    ) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
         ensure!(
             !tokens.is_empty(),
@@ -257,8 +306,191 @@ impl NemoModel {
             last = st.wide.readout()?;
             dump("hidden", &last);
             dump_end_step();
+            if let Some(all) = &mut all_hidden {
+                all.extend_from_slice(&last);
+            }
         }
         Ok(last)
+    }
+
+    /// Whether the checkpoint carries a usable MTP head.
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some() && self.cfg.mtp_depth > 0
+    }
+
+    /// A fresh MTP drafting state at the checkpoint's depth, capped at
+    /// `max_depth`; `None` without MTP weights or with a zero depth.
+    pub fn mtp_state(&self, max_depth: usize) -> Option<MtpState> {
+        let w = self.mtp.as_ref()?;
+        let depth = self.cfg.mtp_depth.min(max_depth);
+        if depth == 0 {
+            return None;
+        }
+        let mut cfg = self.cfg.clone();
+        cfg.mtp_depth = depth;
+        Some(MtpState::new(cfg, Arc::clone(w)))
+    }
+
+    /// Prefills `prompt` in chunks of `chunk`, filling the MTP caches for every
+    /// position but the last, and returns the last hidden state and its logits.
+    ///
+    /// The MTP entry at position `q` pairs the main hidden at `q` with the
+    /// token at `q + 1`, so the last prompt token's entry is left to the first
+    /// draft (the anchor after this is `prompt.len() - 1`).
+    pub fn prefill_spec(
+        &mut self,
+        st: &mut NemoState,
+        mtp: &mut MtpState,
+        prompt: &[u32],
+        chunk: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        ensure!(
+            !prompt.is_empty(),
+            "nemochonk: speculative prefill needs at least one token"
+        );
+        let dim = self.cfg.dim;
+        let mut carry: Option<Vec<f32>> = None;
+        for part in prompt.chunks(chunk.max(1)) {
+            let rows = self.forward_hidden_all(st, part)?;
+            if let Some(prev) = carry.take() {
+                mtp.catch_up(&prev, &part[..1])?;
+            }
+            if part.len() > 1 {
+                mtp.catch_up(&rows[..(part.len() - 1) * dim], &part[1..])?;
+            }
+            carry = Some(rows[(part.len() - 1) * dim..].to_vec());
+        }
+        let hidden = carry.expect("non-empty prompt");
+        let logits = self.logits(&hidden)?;
+        Ok((hidden, logits))
+    }
+}
+
+/// The assembled decoder with one decode state: the [`SpecTarget`] the MTP
+/// speculative loop (`super::mtp::spec_greedy`) drafts against.
+///
+/// A rewind restores a snapshot and replays the tokens after it, so the KV and
+/// indexer caches, the GDP recurrence and convolution history and the
+/// wide-residual streams end up exactly as in a decode that never fed the
+/// dropped tokens. The snapshot is refreshed at the start of every verify; a
+/// rewind before it replays the whole timeline from position 0.
+pub struct NemoSpec<'a> {
+    model: &'a mut NemoModel,
+    state: NemoState,
+    hidden: Vec<f32>,
+    /// Every token fed on the current timeline, from position 0.
+    history: Vec<u32>,
+    /// `(position, state, hidden)` snapshot for cheap recent rewinds.
+    baseline: Option<(usize, NemoState, Vec<f32>)>,
+}
+
+impl<'a> NemoSpec<'a> {
+    /// Wraps `model` and the state after prefill of `history` (`state.pos ==
+    /// history.len()`), with the hidden state of the last fed position.
+    pub fn new(
+        model: &'a mut NemoModel,
+        state: NemoState,
+        hidden: Vec<f32>,
+        history: &[u32],
+    ) -> Result<Self> {
+        ensure!(
+            state.pos == history.len(),
+            "nemochonk spec: the state is at position {} but the history has {} tokens",
+            state.pos,
+            history.len()
+        );
+        if state.pos > 0 {
+            ensure!(
+                hidden.len() == model.cfg.dim,
+                "nemochonk spec: hidden has {} values, expected {}",
+                hidden.len(),
+                model.cfg.dim
+            );
+        }
+        Ok(Self {
+            model,
+            state,
+            hidden,
+            history: history.to_vec(),
+            baseline: None,
+        })
+    }
+}
+
+impl SpecTarget for NemoSpec<'_> {
+    fn pos(&self) -> usize {
+        self.state.pos
+    }
+
+    fn hidden(&self) -> &[f32] {
+        &self.hidden
+    }
+
+    fn verify(&mut self, tokens: &[u32]) -> Result<Verify> {
+        let dim = self.model.cfg.dim;
+        self.baseline = Some((self.state.pos, self.state.clone(), self.hidden.clone()));
+        let mut greedy = Vec::with_capacity(tokens.len());
+        let mut hidden = Vec::with_capacity(tokens.len() * dim);
+        for &tok in tokens {
+            let h = self.model.forward_hidden(&mut self.state, &[tok])?;
+            let logits = self.model.logits(&h)?;
+            // The sampler's greedy rule, so a speculative decode emits exactly
+            // the plain greedy tokens (ties keep the last maximum).
+            greedy.push(crate::vec::backend().argmax(&logits) as u32);
+            hidden.extend_from_slice(&h);
+            self.hidden = h;
+            self.history.push(tok);
+        }
+        Ok(Verify { greedy, hidden })
+    }
+
+    fn rewind(&mut self, pos: usize) -> Result<()> {
+        ensure!(
+            pos <= self.state.pos,
+            "nemochonk spec: cannot rewind from {} to {pos}",
+            self.state.pos
+        );
+        if pos == self.state.pos {
+            self.baseline = Some((pos, self.state.clone(), self.hidden.clone()));
+            return Ok(());
+        }
+        let cfg = self.model.cfg.clone();
+        let base = self
+            .baseline
+            .as_ref()
+            .filter(|(bp, ..)| *bp <= pos)
+            .map(|(bp, state, hidden)| (*bp, state.clone(), hidden.clone()));
+        let replay = match base {
+            Some((bp, state, hidden)) => {
+                self.state = state;
+                self.hidden = hidden;
+                self.history[bp..pos].to_vec()
+            }
+            None => {
+                self.state = NemoState::new(&cfg)?;
+                self.hidden = Vec::new();
+                self.history[..pos].to_vec()
+            }
+        };
+        for tok in replay {
+            self.hidden = self.model.forward_hidden(&mut self.state, &[tok])?;
+        }
+        ensure!(
+            self.state.pos == pos,
+            "nemochonk spec: replay reached {} instead of {pos}",
+            self.state.pos
+        );
+        self.history.truncate(pos);
+        // Leave the caches a decode at `pos` would have: no stale tail from
+        // the dropped tokens.
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let block_pos = self.state.pos;
+        for block in &mut self.state.blocks {
+            block.attn.kv.truncate(block.attn.pos * 2 * kv_dim);
+            block.indexer_keys.truncate(block_pos * cfg.dsa_head_dim);
+        }
+        self.baseline = Some((pos, self.state.clone(), self.hidden.clone()));
+        Ok(())
     }
 }
 
@@ -431,7 +663,7 @@ fn load_block(
     if slot.has(SlotKind::Moe) {
         block.ffn_norm = f32_tensor(reader, &format!("{p}ffn_norm.weight"), cfg.dim)?;
         block.ffn_conn = load_connection(reader, &p, "ffn_connection", cfg.wide_streams)?;
-        block.ffn = Some(Ffn::Moe(load_moe(reader, cfg, &p)?));
+        block.ffn = Some(Ffn::Moe(load_moe(reader, cfg, &p, true)?));
     } else if slot.has(SlotKind::DenseFfn) {
         block.ffn_norm = f32_tensor(reader, &format!("{p}ffn_norm.weight"), cfg.dim)?;
         block.ffn_conn = load_connection(reader, &p, "ffn_connection", cfg.wide_streams)?;
@@ -546,7 +778,12 @@ fn load_gdp(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Result<Gd
     })
 }
 
-fn load_moe(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Result<MoeW> {
+fn load_moe(
+    reader: &ShardedSafeTensors,
+    cfg: &NemoConfig,
+    p: &str,
+    shortcut_reader: bool,
+) -> Result<MoeW> {
     let n = cfg.n_experts;
     let hidden = cfg.expert_hidden;
     let latent = cfg.expert_latent;
@@ -599,12 +836,53 @@ fn load_moe(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Result<Mo
             d * (hidden / fp8::BLOCK),
         )?,
         shortcut_pre_norm: f32_tensor(reader, &format!("{p}shortcut_moe_pre_norm.weight"), d)?,
-        shortcut_reader: f32_tensor(
-            reader,
-            &format!("{p}shortcut_moe_reader.read_logit"),
-            cfg.wide_streams,
-        )?,
+        shortcut_reader: if shortcut_reader {
+            f32_tensor(
+                reader,
+                &format!("{p}shortcut_moe_reader.read_logit"),
+                cfg.wide_streams,
+            )?
+        } else {
+            // The MTP block has no wide residual, so no shortcut reader.
+            Vec::new()
+        },
     })
+}
+
+/// Loads the MTP head (C7's `MtpW`): the global norms and `mtp_linear`, the one
+/// reused DSA+MoE block at `mtp_layers.0`, and the model's own embedding and
+/// output tables (shared, never copied).
+fn load_mtp(
+    reader: &ShardedSafeTensors,
+    cfg: &NemoConfig,
+    params: &NemoChonkConfig,
+    embed: &Arc<Vec<f32>>,
+    head: &Arc<Vec<f32>>,
+) -> Result<Option<Arc<MtpW>>> {
+    if params.mtp.n_layers == 0 {
+        return Ok(None);
+    }
+    ensure!(
+        params.mtp.n_layers == 1,
+        "nemochonk: mtp.n_layers is {}, but the MTP head is one reused layer",
+        params.mtp.n_layers
+    );
+    let d = cfg.dim;
+    let p = "mtp_layers.0.";
+    Ok(Some(Arc::new(MtpW {
+        norm_e: f32_tensor(reader, "mtp_norm_e.weight", d)?,
+        norm_h: f32_tensor(reader, "mtp_norm_h.weight", d)?,
+        linear: bf16_tensor(reader, "mtp_linear.weight", d * 2 * d)?,
+        linear_qscale: f32_tensor(reader, "mtp_linear.qscale_weight", d * (2 * d / fp8::BLOCK))?,
+        norm: f32_tensor(reader, "mtp_norm.weight", d)?,
+        attn_norm: f32_tensor(reader, &format!("{p}attention_norm.weight"), d)?,
+        attn: load_attn(reader, cfg, p, true)?,
+        indexer: load_indexer(reader, cfg, p)?,
+        ffn_norm: f32_tensor(reader, &format!("{p}ffn_norm.weight"), d)?,
+        moe: load_moe(reader, cfg, p, false)?,
+        embed: Arc::clone(embed),
+        head: Arc::clone(head),
+    })))
 }
 
 fn load_dense_ffn(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Result<FfnW> {
@@ -859,7 +1137,7 @@ mod tests {
         "norm_eps": 1e-5,
         "vocab_size": 16,
         "tied_embeddings": false,
-        "max_position_embeddings": 16,
+        "max_position_embeddings": 64,
         "dsa": {
             "topk": 4, "n_heads": 1, "head_dim": 4, "rope_head_dim": 0, "match_nope": true,
             "norm_eps": 1e-6, "sharing": "off,off,full,off,off,full,off,off",
@@ -882,7 +1160,7 @@ mod tests {
             "rope_theta": 10000.0
         },
         "mtp": {
-            "n_layers": 0, "depth": 0, "norm_strategy": "megatron", "is_moe": true,
+            "n_layers": 1, "depth": 3, "norm_strategy": "megatron", "is_moe": true,
             "dsa": { "topk": 4, "n_heads": 1, "head_dim": 4, "rope_head_dim": 0, "match_nope": true }
         },
         "hybrid_layer_pattern": "M-*EM*--",
@@ -973,6 +1251,7 @@ mod tests {
         cfg: &NemoConfig,
         rng: &mut Lcg,
         kind: MixerKind,
+        connections: bool,
     ) {
         // GDP stores its own projections under the attention names.
         let (wq, wk, wv, wo) = match kind {
@@ -1013,21 +1292,23 @@ mod tests {
             cfg.dim * wo,
             rng,
         ));
-        entries.push(f32_entry(
-            format!("{p}attention_connection.reader.read_logit"),
-            cfg.wide_streams,
-            rng,
-        ));
-        entries.push(f32_entry(
-            format!("{p}attention_connection.writer.write_logit"),
-            cfg.wide_streams,
-            rng,
-        ));
-        entries.push(f32_entry(
-            format!("{p}attention_connection.writer.discount.retention_logit"),
-            cfg.wide_streams,
-            rng,
-        ));
+        if connections {
+            entries.push(f32_entry(
+                format!("{p}attention_connection.reader.read_logit"),
+                cfg.wide_streams,
+                rng,
+            ));
+            entries.push(f32_entry(
+                format!("{p}attention_connection.writer.write_logit"),
+                cfg.wide_streams,
+                rng,
+            ));
+            entries.push(f32_entry(
+                format!("{p}attention_connection.writer.discount.retention_logit"),
+                cfg.wide_streams,
+                rng,
+            ));
+        }
         if matches!(kind, MixerKind::Dsa) {
             for (name, rows, cols) in [
                 ("wq", wq, cfg.dim),
@@ -1128,24 +1409,33 @@ mod tests {
         ));
     }
 
-    fn push_moe(entries: &mut Vec<Entry>, p: &str, cfg: &NemoConfig, rng: &mut Lcg) {
+    fn push_moe(
+        entries: &mut Vec<Entry>,
+        p: &str,
+        cfg: &NemoConfig,
+        rng: &mut Lcg,
+        connections: bool,
+        shortcut_reader: bool,
+    ) {
         let d = cfg.dim;
         entries.push(norm_entry(format!("{p}ffn_norm.weight"), d, rng));
-        entries.push(f32_entry(
-            format!("{p}ffn_connection.reader.read_logit"),
-            cfg.wide_streams,
-            rng,
-        ));
-        entries.push(f32_entry(
-            format!("{p}ffn_connection.writer.write_logit"),
-            cfg.wide_streams,
-            rng,
-        ));
-        entries.push(f32_entry(
-            format!("{p}ffn_connection.writer.discount.retention_logit"),
-            cfg.wide_streams,
-            rng,
-        ));
+        if connections {
+            entries.push(f32_entry(
+                format!("{p}ffn_connection.reader.read_logit"),
+                cfg.wide_streams,
+                rng,
+            ));
+            entries.push(f32_entry(
+                format!("{p}ffn_connection.writer.write_logit"),
+                cfg.wide_streams,
+                rng,
+            ));
+            entries.push(f32_entry(
+                format!("{p}ffn_connection.writer.discount.retention_logit"),
+                cfg.wide_streams,
+                rng,
+            ));
+        }
         entries.push(f32_entry(format!("{p}gate.weight"), cfg.n_experts * d, rng));
         entries.push(f32_entry(format!("{p}router_biases"), cfg.n_experts, rng));
         entries.push(f32_entry(
@@ -1168,11 +1458,13 @@ mod tests {
             d,
             rng,
         ));
-        entries.push(f32_entry(
-            format!("{p}shortcut_moe_reader.read_logit"),
-            cfg.wide_streams,
-            rng,
-        ));
+        if shortcut_reader {
+            entries.push(f32_entry(
+                format!("{p}shortcut_moe_reader.read_logit"),
+                cfg.wide_streams,
+                rng,
+            ));
+        }
         entries.push(bf16_entry(
             format!("{p}shared_experts.w1.weight"),
             cfg.expert_hidden * d,
@@ -1273,21 +1565,39 @@ mod tests {
             let p = format!("layers.{slot}.");
             match spec.mixer {
                 Some(MixerKind::Gdp) => {
-                    push_attn_common(&mut entries, &p, &cfg, &mut rng, MixerKind::Gdp);
+                    push_attn_common(&mut entries, &p, &cfg, &mut rng, MixerKind::Gdp, true);
                     push_gdp(&mut entries, &p, &cfg, &mut rng);
                 }
                 Some(MixerKind::Dsa) => {
-                    push_attn_common(&mut entries, &p, &cfg, &mut rng, MixerKind::Dsa);
+                    push_attn_common(&mut entries, &p, &cfg, &mut rng, MixerKind::Dsa, true);
                     push_indexer(&mut entries, &p, &cfg, &mut rng);
                 }
                 None => {}
             }
             match spec.ffn {
-                Some(FfnKind::Moe) => push_moe(&mut entries, &p, &cfg, &mut rng),
+                Some(FfnKind::Moe) => push_moe(&mut entries, &p, &cfg, &mut rng, true, true),
                 Some(FfnKind::Dense) => push_dense(&mut entries, &p, &cfg, &mut rng),
                 None => {}
             }
         }
+
+        // The MTP head: global norms and `mtp_linear`, then the one reused
+        // DSA+MoE block (no wide residual: no connection tensors, no shortcut
+        // reader).
+        let d = cfg.dim;
+        entries.push(norm_entry("mtp_norm.weight", d, &mut rng));
+        entries.push(norm_entry("mtp_norm_e.weight", d, &mut rng));
+        entries.push(norm_entry("mtp_norm_h.weight", d, &mut rng));
+        entries.push(bf16_entry("mtp_linear.weight", d * 2 * d, &mut rng));
+        entries.push(qscale_entry(
+            "mtp_linear.qscale_weight",
+            d * (2 * d / fp8::BLOCK),
+            &mut rng,
+        ));
+        let p = "mtp_layers.0.";
+        push_attn_common(&mut entries, p, &cfg, &mut rng, MixerKind::Dsa, false);
+        push_indexer(&mut entries, p, &cfg, &mut rng);
+        push_moe(&mut entries, p, &cfg, &mut rng, false, false);
         (cfg, entries)
     }
 
@@ -1543,6 +1853,200 @@ mod tests {
             format!("{err:#}").contains("tok_embeddings.weight"),
             "{err:#}"
         );
+    }
+
+    fn assert_state_eq(got: &NemoState, want: &NemoState) {
+        assert_eq!(got.pos, want.pos, "position");
+        assert_eq!(got.blocks.len(), want.blocks.len(), "slots");
+        for (i, (g, w)) in got.blocks.iter().zip(&want.blocks).enumerate() {
+            assert_eq!(g.attn.pos, w.attn.pos, "slot {i} attention position");
+            assert_eq!(g.attn.kv, w.attn.kv, "slot {i} KV cache");
+            assert_eq!(g.indexer_keys, w.indexer_keys, "slot {i} indexer keys");
+            assert_eq!(g.gdp.ssm, w.gdp.ssm, "slot {i} GDP recurrence");
+            assert_eq!(g.gdp.conv, w.gdp.conv, "slot {i} GDP convolution");
+        }
+        assert_eq!(got.wide.streams, want.wide.streams, "wide streams");
+        assert_eq!(got.wide.read_logit, want.wide.read_logit);
+        assert_eq!(got.wide.write_logit, want.wide.write_logit);
+        assert_eq!(got.wide.retention_logit, want.wide.retention_logit);
+        assert_eq!(got.wide.readout_logit, want.wide.readout_logit);
+        assert_eq!(got.wide.max_forget, want.wide.max_forget);
+    }
+
+    /// Plain greedy decode from the pending token `first`.
+    fn plain_greedy(model: &mut NemoModel, st: &mut NemoState, first: u32, n: usize) -> Vec<u32> {
+        let mut out = vec![first];
+        let mut tok = first;
+        while out.len() < n {
+            let logits = model.forward(st, &[tok]).unwrap();
+            tok = crate::vec::backend().argmax(&logits) as u32;
+            out.push(tok);
+        }
+        out
+    }
+
+    /// One speculative greedy run at `depth` over the tiny checkpoint.
+    fn spec_greedy_run(model: &mut NemoModel, prompt: &[u32], depth: usize, n: usize) -> Vec<u32> {
+        let cfg = model.cfg.clone();
+        let mut st = NemoState::new(&cfg).unwrap();
+        let mut mtp = if depth == 0 {
+            let mut zero = cfg.clone();
+            zero.mtp_depth = 0;
+            MtpState::new(zero, Arc::clone(model.mtp.as_ref().unwrap()))
+        } else {
+            model.mtp_state(depth).unwrap()
+        };
+        let (hidden, logits) = model.prefill_spec(&mut st, &mut mtp, prompt, 2).unwrap();
+        let first = crate::vec::backend().argmax(&logits) as u32;
+        let mut spec = NemoSpec::new(model, st, hidden, prompt).unwrap();
+        crate::nemochonk::mtp::spec_greedy(&mut spec, &mut mtp, first, n).unwrap()
+    }
+
+    #[test]
+    fn mtp_head_loads_and_shares_the_tables() {
+        let (_dir, model) = load_tiny();
+        assert!(model.has_mtp());
+        let w = model.mtp.as_ref().unwrap();
+        assert_eq!(w.embed.as_slice(), model.embed.as_slice());
+        assert_eq!(w.head.as_slice(), model.head.as_slice());
+        assert_eq!(w.linear.len(), model.cfg.dim * 2 * model.cfg.dim);
+        assert!(w.moe.shortcut_reader.is_empty());
+        assert!(w.moe.gate.len() == model.cfg.n_experts * model.cfg.dim);
+        let st = model.mtp_state(3).unwrap();
+        assert_eq!(st.pos, 0);
+        assert!(model.mtp_state(0).is_none());
+    }
+
+    #[test]
+    fn checkpoint_without_mtp_loads_none() {
+        let dir = TempDir::new("no-mtp");
+        let (_, entries) = tiny_fixture();
+        let mut params: serde_json::Value = serde_json::from_str(TINY_PARAMS).unwrap();
+        params["mtp"]["n_layers"] = serde_json::json!(0);
+        let entries: Vec<Entry> = entries
+            .into_iter()
+            .filter(|e| !e.0.starts_with("mtp"))
+            .collect();
+        write_checkpoint(dir.path(), &params.to_string(), entries);
+        let model = NemoModel::load(dir.path()).unwrap();
+        assert!(!model.has_mtp());
+        assert!(model.mtp.is_none());
+    }
+
+    #[test]
+    fn speculative_greedy_equals_plain_greedy_at_depth_0_1_3() {
+        let (_dir, mut model) = load_tiny();
+        let prompt = tokens();
+        let n = 8;
+
+        let mut st = NemoState::new(&model.cfg).unwrap();
+        let mut logits = Vec::new();
+        for chunk in prompt.chunks(2) {
+            logits = model.forward(&mut st, chunk).unwrap();
+        }
+        let first = crate::vec::backend().argmax(&logits) as u32;
+        let want = plain_greedy(&mut model, &mut st, first, n);
+
+        for depth in [0usize, 1, 3] {
+            let got = spec_greedy_run(&mut model, &prompt, depth, n);
+            assert_eq!(got, want, "depth {depth}");
+        }
+    }
+
+    #[test]
+    fn rewind_restores_the_state_exactly() {
+        let (_dir, mut model) = load_tiny();
+        let cfg = model.cfg.clone();
+        let prompt = tokens();
+        let mut st = NemoState::new(&cfg).unwrap();
+        let mut mtp = model.mtp_state(3).unwrap();
+        let (hidden, _) = model.prefill_spec(&mut st, &mut mtp, &prompt, 2).unwrap();
+        let mut spec = NemoSpec::new(&mut model, st, hidden, &prompt).unwrap();
+
+        let p = spec.pos();
+        let before = spec.state.clone();
+        let v = spec.verify(&[6, 2, 9]).unwrap();
+        assert_eq!(spec.pos(), p + 3);
+
+        // Inside the verified window, the hidden state is the verified row.
+        spec.rewind(p + 1).unwrap();
+        assert_eq!(spec.pos(), p + 1);
+        assert_eq!(spec.hidden, v.hidden[..cfg.dim]);
+
+        // Back to the window start: bit-identical to the snapshot.
+        spec.rewind(p).unwrap();
+        assert_state_eq(&spec.state, &before);
+
+        // Before every baseline: the whole timeline is replayed from zero.
+        spec.rewind(0).unwrap();
+        assert_eq!(spec.pos(), 0);
+        assert!(
+            spec.state
+                .blocks
+                .iter()
+                .all(|b| b.attn.kv.is_empty() && b.indexer_keys.is_empty())
+        );
+    }
+
+    #[test]
+    fn rejected_draft_rewinds_to_the_committed_state() {
+        let (_dir, mut model) = load_tiny();
+        let cfg = model.cfg.clone();
+        let dim = cfg.dim;
+        let prompt = tokens();
+        let mut st = NemoState::new(&cfg).unwrap();
+        let mut mtp = model.mtp_state(3).unwrap();
+        let (hidden, _) = model.prefill_spec(&mut st, &mut mtp, &prompt, 2).unwrap();
+        let mut spec = NemoSpec::new(&mut model, st, hidden, &prompt).unwrap();
+
+        // Find a pending token whose first cycle rejects a draft.
+        let mut found = None;
+        for cand in 0..cfg.vocab as u32 {
+            let p = spec.pos();
+            let before_state = spec.state.clone();
+            let before_hidden = spec.hidden.clone();
+            let cycle = crate::nemochonk::mtp::spec_cycle(&mut spec, &mut mtp, cand).unwrap();
+            if cycle.accepted < cycle.drafted {
+                found = Some((cand, cycle, before_state, before_hidden));
+                break;
+            }
+            spec.rewind(p).unwrap();
+            mtp.rewind(p - 1).unwrap();
+        }
+        let (pending, cycle, before_state, before_hidden) =
+            found.expect("no pending token rejected a draft");
+
+        // The committed sequence: the pending token plus the accepted drafts.
+        let committed: Vec<u32> = std::iter::once(pending)
+            .chain(cycle.tokens[1..cycle.tokens.len() - 1].iter().copied())
+            .collect();
+        assert!(cycle.accepted < cycle.drafted);
+
+        // The target state equals a decode that never fed the rejected tail.
+        let NemoSpec {
+            state: got_state,
+            hidden: got_hidden,
+            ..
+        } = spec;
+        let mut want_state = before_state;
+        let mut want_hidden = before_hidden;
+        for &t in &committed {
+            want_hidden = model.forward_hidden(&mut want_state, &[t]).unwrap();
+        }
+        assert_state_eq(&got_state, &want_state);
+        assert_eq!(got_hidden, want_hidden);
+
+        // And the MTP caches equal a fresh catch-up over the true positions.
+        let seq: Vec<u32> = prompt.iter().chain(&committed).copied().collect();
+        let mut fresh_state = NemoState::new(&cfg).unwrap();
+        let rows = model.forward_hidden_all(&mut fresh_state, &seq).unwrap();
+        let mut fresh_mtp = model.mtp_state(3).unwrap();
+        fresh_mtp
+            .catch_up(&rows[..(seq.len() - 1) * dim], &seq[1..])
+            .unwrap();
+        assert_eq!(fresh_mtp.pos, mtp.pos);
+        assert_eq!(fresh_mtp.cached_kv(), mtp.cached_kv());
+        assert_eq!(fresh_mtp.cached_indexer_keys(), mtp.cached_indexer_keys());
     }
 
     // The dump writer is process-global (env once, shared step counter), so the

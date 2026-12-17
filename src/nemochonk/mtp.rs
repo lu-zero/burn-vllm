@@ -60,35 +60,13 @@ pub struct MtpW {
     pub ffn_norm: Vec<f32>,
     /// The MTP block's MoE.
     pub moe: MoeW,
-    /// Shared token embedding `[vocab, dim]` (`tok_embeddings`).
-    pub embed: Vec<f32>,
-    /// Shared output head `[vocab, dim]` (the untied `output`).
-    pub head: Vec<f32>,
+    /// Shared token embedding `[vocab, dim]` (`tok_embeddings`), the same
+    /// table the assembled model stores (an `Arc`, never a copy).
+    pub embed: Arc<Vec<f32>>,
+    /// Shared output head `[vocab, dim]` (the untied `output`), shared the
+    /// same way.
+    pub head: Arc<Vec<f32>>,
 }
-
-impl MtpW {
-    const fn empty() -> Self {
-        Self {
-            norm_e: Vec::new(),
-            norm_h: Vec::new(),
-            linear: Vec::new(),
-            linear_qscale: Vec::new(),
-            norm: Vec::new(),
-            attn_norm: Vec::new(),
-            attn: AttnW,
-            indexer: IndexerW,
-            ffn_norm: Vec::new(),
-            moe: MoeW,
-            embed: Vec::new(),
-            head: Vec::new(),
-        }
-    }
-}
-
-/// An empty block, keeping `MtpW` usable in value position as the unit struct
-/// it replaced.
-#[allow(non_upper_case_globals)]
-pub const MtpW: MtpW = MtpW::empty();
 
 /// MTP decode state: the block's own caches plus the draft anchor.
 #[derive(Debug, Default)]
@@ -114,6 +92,18 @@ impl MtpState {
             kv: attention::AttnState::default(),
             idx_k: Vec::new(),
         }
+    }
+
+    /// The cached MTP KV values (tests compare a rewound cache exactly).
+    #[cfg(test)]
+    pub(crate) fn cached_kv(&self) -> &[f32] {
+        &self.kv.kv
+    }
+
+    /// The cached MTP indexer keys.
+    #[cfg(test)]
+    pub(crate) fn cached_indexer_keys(&self) -> &[f32] {
+        &self.idx_k
     }
 
     fn weights(&self) -> Result<Arc<MtpW>> {
@@ -150,6 +140,8 @@ impl MtpState {
             "nemochonk MTP: indexer cache has {} values, needs {rows} for position {pos}",
             self.idx_k.len()
         );
+        let kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
+        self.kv.kv.truncate(pos * 2 * kv_dim);
         self.kv.pos = pos;
         self.pos = pos;
         self.idx_k.truncate(rows);
@@ -191,7 +183,7 @@ impl MtpState {
         for _ in 0..self.cfg.mtp_depth {
             let z = self.step(&w, &cur, tok, true)?;
             let z = rms_norm(&z, &w.norm, self.cfg.norm_eps)?;
-            matvec(&w.head, dim, &z, &mut logits);
+            matvec(w.head.as_slice(), dim, &z, &mut logits);
             tok = argmax(&logits)?;
             out.push(tok);
             cur = z;
@@ -658,8 +650,8 @@ mod tests {
             indexer: random_indexer(cfg, &mut rng),
             ffn_norm: (0..dim).map(|_| 1.0 + 0.1 * rng.f32()).collect(),
             moe: random_moe(cfg, &mut rng),
-            embed: rng.vec(cfg.vocab * dim, 0.5),
-            head: rng.vec(cfg.vocab * dim, 0.5),
+            embed: Arc::new(rng.vec(cfg.vocab * dim, 0.5)),
+            head: Arc::new(rng.vec(cfg.vocab * dim, 0.5)),
         }
     }
 
@@ -913,10 +905,11 @@ mod tests {
         let mut raw = head_only_mtp(&cfg, 3);
         // The head reads z directly, so the argmax is as sensitive to the
         // concat order as z itself.
-        raw.head = vec![0.0; cfg.vocab * cfg.dim];
+        let mut head = vec![0.0; cfg.vocab * cfg.dim];
         for r in 0..cfg.vocab {
-            raw.head[r * cfg.dim + r] = 1.0;
+            head[r * cfg.dim + r] = 1.0;
         }
+        raw.head = Arc::new(head);
         let w = Arc::new(raw);
         let h = hidden(&cfg, 4);
         let tok = 7;
@@ -962,7 +955,7 @@ mod tests {
         // A zero head drafts token 0 every time; the target alternates 0 and 1
         // by position, so some cycles accept and some reject a draft.
         let mut w = random_mtp(&cfg, 7);
-        w.head = vec![0.0; cfg.vocab * cfg.dim];
+        w.head = Arc::new(vec![0.0; cfg.vocab * cfg.dim]);
         let mut mtp = MtpState::new(cfg.clone(), Arc::new(w));
         let mut spec = TinyTarget::new(cfg.dim, cfg.vocab, 11);
         spec.forced_cycle = Some(vec![0, 1]);
@@ -1000,7 +993,7 @@ mod tests {
         // A zero head drafts token 0 every time; a target forced to 1 rejects
         // every draft.
         let mut w = random_mtp(&cfg, 3);
-        w.head = vec![0.0; cfg.vocab * cfg.dim];
+        w.head = Arc::new(vec![0.0; cfg.vocab * cfg.dim]);
         let w = Arc::new(w);
         let mut mtp = MtpState::new(cfg.clone(), w.clone());
         let mut t = TinyTarget::new(cfg.dim, cfg.vocab, 5);
@@ -1040,7 +1033,7 @@ mod tests {
         // A zero head drafts token 0 every time; a target forced to 0 accepts
         // every draft.
         let mut w = random_mtp(&cfg, 3);
-        w.head = vec![0.0; cfg.vocab * cfg.dim];
+        w.head = Arc::new(vec![0.0; cfg.vocab * cfg.dim]);
         let w = Arc::new(w);
         let mut mtp = MtpState::new(cfg.clone(), w.clone());
         let mut t = TinyTarget::new(cfg.dim, cfg.vocab, 5);
@@ -1081,7 +1074,7 @@ mod tests {
         assert!(st.draft(&h, cfg.vocab as u32).is_err());
         // A head table that does not cover the vocabulary.
         let mut w = random_mtp(&cfg, 1);
-        w.head.pop();
+        Arc::make_mut(&mut w.head).pop();
         let mut st = MtpState::new(cfg.clone(), Arc::new(w));
         assert!(st.draft(&h, 0).is_err());
         // Missing norm weights.
