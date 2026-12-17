@@ -243,11 +243,18 @@ impl fmt::Display for GgmlType {
     }
 }
 
-const MXFP4_VALUES: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+/// Doubled E2M1 values (so an E8M0-half scale is exact): code 8 is `-0`, as in
+/// OCP MX, and codes 9..15 are the negatives of 1..7.
+const MXFP4_VALUES: [f32; 16] = [
+    0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, -0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0,
+];
 
 fn e8m0_half(e: u8) -> f32 {
-    // 2^(e - 128), matching ggml's GGML_E8M0_TO_FP32_HALF.
-    if e < 2 {
+    // 2^(e - 128), matching ggml's GGML_E8M0_TO_FP32_HALF. 0xFF is NaN in OCP
+    // MX (as in the NemoChonk MXFP4 path), not 2^127.
+    if e == 0xFF {
+        f32::NAN
+    } else if e < 2 {
         (e as f32 - 128.0).exp2()
     } else {
         f32::from_bits(((e as u32) - 1) << 23)
@@ -360,8 +367,8 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), LayoutEr
             for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
                 let d = e8m0_half(b[0]);
                 for j in 0..16 {
-                    y[j] = d * MXFP4_VALUES[(b[1 + j] & 0xF) as usize] as f32;
-                    y[j + 16] = d * MXFP4_VALUES[(b[1 + j] >> 4) as usize] as f32;
+                    y[j] = d * MXFP4_VALUES[(b[1 + j] & 0xF) as usize];
+                    y[j + 16] = d * MXFP4_VALUES[(b[1 + j] >> 4) as usize];
                 }
             }
         }
@@ -372,8 +379,8 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), LayoutEr
                     let qs = &b[4 + 8 * s..4 + 8 * s + 8];
                     let ys = &mut y[16 * s..16 * s + 16];
                     for j in 0..8 {
-                        ys[j] = d * MXFP4_VALUES[(qs[j] & 0xF) as usize] as f32;
-                        ys[j + 8] = d * MXFP4_VALUES[(qs[j] >> 4) as usize] as f32;
+                        ys[j] = d * MXFP4_VALUES[(qs[j] & 0xF) as usize];
+                        ys[j + 8] = d * MXFP4_VALUES[(qs[j] >> 4) as usize];
                     }
                 }
             }
@@ -1061,5 +1068,26 @@ mod tests {
         assert_eq!(e8m0_half(128), 1.0);
         assert_eq!(e8m0_half(127), 0.5);
         assert_eq!(e8m0_half(130), 4.0);
+        // OCP MX reserves 0xFF for NaN; it is not 2^127.
+        assert!(e8m0_half(0xFF).is_nan());
+    }
+
+    #[test]
+    fn mxfp4_sign_and_nan_scale() {
+        // One block, scale 128 (1.0): codes 8 (low nibble) and 0 (high) are
+        // both zero, but code 8 is negative zero.
+        let mut block = [0u8; 17];
+        block[0] = 128;
+        block[1] = 0x08;
+        let out = dequant_to_vec(GgmlType::Mxfp4, &block, 32).unwrap();
+        assert_eq!(out[0], 0.0);
+        assert!(out[0].is_sign_negative());
+        assert_eq!(out[16], 0.0);
+        assert!(out[16].is_sign_positive());
+
+        // A 0xFF scale makes the whole 32-value group NaN, not 2^127 * value.
+        block[0] = 0xFF;
+        let out = dequant_to_vec(GgmlType::Mxfp4, &block, 32).unwrap();
+        assert!(out.iter().all(|v| v.is_nan()));
     }
 }
