@@ -255,7 +255,7 @@ mod tests {
         assert!(gdp::forward(&cfg, &GdpW::default(), &x, &mut gdp).is_err());
 
         let mut sel = [0u32; 8];
-        assert!(indexer::select(&cfg, &IndexerW, &x, &[], 0, &mut sel).is_err());
+        assert!(indexer::select(&cfg, &IndexerW::default(), &x, &[], 0, &mut sel).is_err());
 
         assert!(moe::route(&cfg, &x).is_err());
         assert!(moe::forward(&cfg, &MoeW::default(), &x).is_err());
