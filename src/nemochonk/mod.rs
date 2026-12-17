@@ -32,6 +32,7 @@ pub mod indexer;
 pub mod model;
 pub mod moe;
 pub mod mtp;
+pub mod mxfp4;
 pub mod residual;
 pub mod selftest;
 pub mod state;
