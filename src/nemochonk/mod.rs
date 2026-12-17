@@ -255,7 +255,7 @@ mod tests {
         assert!(indexer::select(&cfg, &IndexerW, &x, &[], 0, &mut sel).is_err());
 
         assert!(moe::route(&cfg, &x).is_err());
-        assert!(moe::forward(&cfg, &MoeW, &x).is_err());
+        assert!(moe::forward(&cfg, &MoeW::default(), &x).is_err());
         assert!(ffn::forward(&cfg, &FfnW, &x).is_err());
 
         let mut wide = WideResidual::default();
