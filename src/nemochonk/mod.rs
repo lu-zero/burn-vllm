@@ -108,6 +108,9 @@ pub struct NemoConfig {
     pub gdp_conv_kernel: usize,
     /// Householder factors per GDP block (`num_householder`, 3).
     pub gdp_householder: usize,
+    /// Minimum GDP log-decay (`gdp.decay.lower_bound`); `None` leaves the
+    /// reference's `clamp_min` off.
+    pub gdp_decay_lower_bound: Option<f32>,
     /// Wide-residual streams (3).
     pub wide_streams: usize,
     /// Initial wide-residual retention (0.999).
@@ -246,7 +249,7 @@ mod tests {
         assert!(attention::forward(&cfg, &AttnW::default(), &x, &mut attn, 0, Some(&[0])).is_err());
 
         let mut gdp = GdpState::default();
-        assert!(gdp::forward(&cfg, &GdpW, &x, &mut gdp).is_err());
+        assert!(gdp::forward(&cfg, &GdpW::default(), &x, &mut gdp).is_err());
 
         let mut sel = [0u32; 8];
         assert!(indexer::select(&cfg, &IndexerW, &x, &[], 0, &mut sel).is_err());
