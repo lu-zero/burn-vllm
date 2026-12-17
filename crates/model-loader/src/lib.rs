@@ -21,10 +21,11 @@ pub use exl3::{
 pub use ggml::{BlockLayout, GgmlType, dequant, dequant_to_vec, ksign, q3k_scale};
 pub use gguf::{Gguf, SplitNotice, TensorInfo, TensorSession, Value};
 pub use models::{
-    BienenelfeConfig, ContrastiveConfig, ExpertGating, Inkling2Config, LlamaConfig, OlmicroConfig,
-    OlmicroLayer, Qwen4Config, Qwen35Config, olmicro_tensor_inventory, validate_bienenelfe,
-    validate_contrastive, validate_inkling2, validate_llama, validate_olmicro, validate_qwen4,
-    validate_qwen4_with_ple, validate_qwen35,
+    BienenelfeConfig, ContrastiveConfig, ExpertGating, Inkling2Config, LayerPlan, LayerSlot,
+    LlamaConfig, NemoChonkConfig, OlmicroConfig, OlmicroLayer, Qwen4Config, Qwen35Config, SlotKind,
+    TensorIndex, ValidationMode, olmicro_tensor_inventory, validate_bienenelfe,
+    validate_contrastive, validate_inkling2, validate_llama, validate_nemochonk, validate_olmicro,
+    validate_qwen4, validate_qwen4_with_ple, validate_qwen35,
 };
 pub use safetensors::{
     Dtype as SafetensorsDtype, SafeTensors, Safetensors, ShardedSafeTensors, StDtype, StTensor,
