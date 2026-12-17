@@ -183,3 +183,345 @@ For each value head `h in 0..NV` (mapped to key head `kh = h % NK` in GGUF tiled
   - `inkling2_loop.attention.head_count` and `head_count_kv` are stored as GGUF arrays (per-layer) rather than scalars.
   - Some quantized checkpoints encode `ffn_down_exps.weight` as `Q5_1` (type `7`) and may include optional `*.scale` (`F32`) per-expert output scale tensors.
   - `general.alignment` defaults to `32` bytes when omitted.
+
+---
+
+## 7. NemoChonk (`nemochonk`)
+
+A Mistral/Megatron-format hybrid decoder: 72 slots, 44 populated layer groups, hidden 3072,
+vocab 262144, 1M positions, 28 MoE layers, 32 gated-delta-product mixers, 8 DSA attention
+layers and 4 dense FFN layers. This section is the numeric contract for the new ops
+(`src/nemochonk/*`, `crates/model-loader/src/models/nemochonk/*`).
+
+Every statement is tagged:
+
+- `[metadata]` - observed in `params.json`, the consolidated index, or a readable shard
+  header.
+- `[reading]` - a chosen interpretation of an undocumented behaviour. Alternatives,
+  invariants and unlock criteria are in [`nemochonk-oracle.md`](nemochonk-oracle.md) §5.
+- `[prior art]` - taken from an existing implementation (named), not from this model.
+- `[invariant]` - must hold whichever reading is right, and is what the tests assert.
+
+No statement in this section has been checked against a released NemoChonk reference.
+Matching this spec proves that the port is self-consistent, not that it is correct; see
+`nemochonk-oracle.md` §1-§2 before claiming any level.
+
+### 7.0 Geometry and layer plan
+
+`[metadata]` Hidden 3072, 16 q heads of 256, 1 KV head of 256, 24 GDP heads with qk 128
+and v 64, vocab 262144, untied head, 1M positions, norms eps 1e-5, a `rope_theta` 1e4
+field attention does not use (NoPE), DSA top-k 2048 with 4 indexer heads of 128 and eps
+1e-6, MoE 512 experts top-10 with
+latent 768, expert hidden 4096, one shared expert, routed scale 3.16, squared-ReLU clamp
+16, 3 residual streams with retention init 0.999 and max forget 0.1.
+
+Shapes from shard 1's header (a readable subset; the index names the rest):
+
+| tensors | shape | role |
+|---|---|---|
+| `attention.wq` [4096,3072], `wk`/`wv` [256,3072], `wo` [3072,4096] | DSA layer | 16 q heads x 256, 1 KV head |
+| `attention.wq` [3072,3072], `wk` [9216,3072], `wv` [4608,3072], `wo` [3072,1536] | GDP layer | 24 heads; 3 x 128 for k, 3 x 64 for v |
+| `q_conv1d` [3072,4], `k_conv1d` [9216,4], `v_conv1d` [4608,4] | GDP layer | depthwise causal conv, k=4 |
+| `w_beta` [72,3072], `w_decay` [24,3072], `A_log`/`dt_bias` [24] | GDP layer | 3 betas x 24 heads |
+| `o_norm` [1536], `wo_gate` [1536,3072] | GDP layer | 24 x 64 output norm and gate |
+| `indexer.wk` [128,3072], `wq_b` [512,3072] + qscale [512,96], `weights_proj` [4,3072], `q_input_norm` [3072] + bias, `k_norm` [128] + bias | DSA layer | |
+| `gate` [512,3072], `router_biases` [512] | MoE layer | |
+| `routed_expert_down_proj` [768,3072], `up_proj` [3072,768], `norm` [768] | MoE layer | latent path |
+| `experts.E.w1` U8 [4096,384] + scale [4096,24], `w2` U8 [768,2048] + scale [768,128] | MoE layer | MXFP4, group 32 |
+| `shared_experts.w1` [4096,3072] + qscale [4096,96], `w2` [3072,4096] + qscale [3072,128] | MoE layer | |
+| `ffn.ffn.w1` [12288,3072] + qscale [12288,96], `w2` [3072,12288] + qscale [3072,384] | dense FFN layer | |
+| `*_connection.{reader.read_logit, writer.write_logit, writer.discount.retention_logit}` [3] | per sublayer | wide residual |
+| `shortcut_moe_reader.read_logit` [3], `shortcut_moe_pre_norm` [3072] | MoE layer | |
+| `mtp_linear` [3072,6144] + qscale [3072,192], `mtp_norm`/`mtp_norm_e`/`mtp_norm_h` [3072] | MTP | |
+| `tok_embeddings` [262144,3072], `output` [262144,3072], `norm` [3072], `wide_residual_readout.read_logit` [3] | global | untied head |
+
+Slot rule `[metadata]`: `hybrid_layer_pattern` is a 72-component list, not a layer list.
+`M` = GDP mixer, `*` = DSA attention, `-` = dense FFN, `E` = a MoE block decorating the
+nearest preceding non-`E` component. A layer id is the pattern position of a non-`E`
+component, which yields exactly the 44 `layers.N` ids in the index. `[invariant]` the
+counts are 32/28/8/4, the `*` positions `{5,12,21,30,39,48,57,64}` equal the `full`
+entries of `dsa.sharing`, and every `E` maps to a layer that carries `experts.*`.
+
+### 7.1 MXFP4-HF dequant and dot (`mxfp4_hf`)
+
+#### Inputs & Outputs
+- `w: [R, K/2]` U8 packed E2M1 pairs, `s: [R, K/32]` U8 E8M0 scales, `x: [K]` f32,
+  `y: [R]` f32. `K % 32 == 0`.
+- Used by routed experts (`w1 [4096,768]`, `w2 [768,4096]`) `[metadata]`.
+
+#### Math & Reduction Order
+- E2M1 code `c` (3 magnitude bits, 1 sign bit) maps to `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`;
+  code 8 sets the sign bit.
+- `d[r,b] = 2^(s[r,b] - 127)` (E8M0, bias 127).
+- `wq[r,j] = e2m1(nibble(w[r, j>>1], j&1)) * d[r, j>>5]`, with `j&1 == 0` the low nibble
+  `[reading]` (Q15).
+- Dot reference: one f32 accumulator per row, `y[r] = sum_j wq[r,j] * x[j]` in ascending
+  `j`. A blocked kernel may accumulate each 32-value block and add `d * partial` in
+  ascending block order.
+
+#### Numeric Contract
+- The E2M1 values are exact binary fractions and the scale is a power of two, so each
+  product is exact except when the result is subnormal in f32.
+- Dot vs dequant-then-dot: `<= 1e-5` relative (`<= 1e-6` absolute); bit-identical when the
+  accumulation order is the same.
+- A scale with `s == 0` (2^-127) is legal per OCP MX but must be counted and reported; on
+  real weights it is expected to be absent.
+
+#### Negative-Control Cases
+- `K % 32 != 0`, `s` shape mismatch, `R == 0` or `K == 0`: rejected or a no-op, never an
+  out-of-bounds read.
+- All 16 nibble codes must decode to the table values, including `-0` (code 8) which must
+  compare equal to `0`.
+- An NaN in `x` must propagate to every affected `y[r]`, not be silently skipped.
+- Nibble order is a probe, not an oracle: the test compares against ggml
+  `dequantize_row_mxfp4` and mistral.rs and records the result; disagreement is a failure,
+  agreement is still not model proof.
+
+### 7.2 FP8 block-scaled matvec (`fp8_block_matvec`)
+
+#### Inputs & Outputs
+- `w: [R, K]` BF16, `qs: [R, K/32]` F32 UE8M0, `x: [K]` f32, `y: [R]` f32.
+  `K % 32 == 0`.
+- Used by DSA `wq/wk/wv/wo`, indexer `wq_b`, shared experts, dense FFN, `mtp_linear`
+  `[metadata]`. The GDP projections and the latent `up/down` projections have no qscale
+  tensor: they are plain BF16.
+
+#### Math & Reduction Order
+- `wq[r,j] = bf16_to_f32(w[r,j]) * qs[r, j>>5]`.
+- Reference order: for each block `b` ascending, `partial_b = sum_{j in block} bf16(w[r,j]) * x[j]`
+  in ascending `j`, then `y[r] += partial_b * qs[r,b]`.
+- Elementwise dequant-then-dot (7.1-style ascending `j` over `wq`) must agree with the
+  reference within `1e-5` relative.
+
+#### Numeric Contract
+- `qs` must be positive and an exact power of two: the stored F32 is the scale itself,
+  not an exponent `[reading]`. Observed: all 8 fully readable qscale tensors are exact
+  powers of two in `2^-71..2^-9` with no zeros.
+- `qs == 1` reproduces a plain BF16 matvec within `1e-6` relative.
+- Activation quantization (`qdynamic_act`, E4M3 + UE8M0 per 32) is **not** part of this
+  reference. A separate simulated variant may quantize `x`; the difference between the two
+  is activation-quantization error, reported, not a bug.
+
+#### Negative-Control Cases
+- A non-power-of-two, zero or negative `qs` is rejected (it would falsify the UE8M0
+  reading).
+- Perturbing one `x[j]` changes only the partial of its own 32-block.
+- `K % 32 != 0`, NaN in `w` or `x`, `R == 0`: rejected or no-op.
+- If the BF16 weights were fake-quantized to E4M3, their low 4 mantissa bits are zero and
+  their exponents lie in the E4M3 range; this is checked once the weights are readable
+  (not yet).
+
+### 7.3 DSA indexer selection (`dsa_select`)
+
+#### Inputs & Outputs
+- `x: [3072]`, `q_in_norm {w,b}: [3072]`, `wq_b: [512,3072]` + `qs: [512,96]`,
+  `wk: [128,3072]`, `k_norm {w,b}: [128]`, `weights_proj: [4,3072]`,
+  indexer K cache `[pos+1, 128]`, `topk: usize`, `eps = 1e-6`.
+- Output: `out: [u32; topk]` (valid prefix) and the selected count.
+
+#### Math & Reduction Order
+1. `xn = LayerNorm(x; q_in_norm.w, q_in_norm.b, eps 1e-6)`: the query path only.
+2. `q[h,:] = fp8_block_matvec(wq_b, qs, xn)` for `h in 0..4`.
+3. `k = LayerNorm(wk @ x; k_norm.w, k_norm.b, eps 1e-6)` from the **unnormalized**
+   block input, appended to the indexer K cache at `pos`.
+4. `w[h] = (weights_proj[h] · x) * (head_dim * n_heads)^-0.5`, also from the
+   unnormalized `x`: the `1/sqrt(head_dim * n_heads)` scale is folded into the head
+   weight.
+5. `score[j] = sum_h w[h] * relu(q[h] · k[j])`, `relu(s) = max(s, 0)`; no further
+   `1/sqrt(d)` scale.
+6. Select the `min(topk, pos+1)` highest scores; on exact ties keep the lower index.
+   There is no forced inclusion of the current token.
+
+#### Numeric Contract
+- Scores are judged against an f64 reference at `1e-4` relative; selection is exact for
+  distinct scores and deterministic for ties.
+- `[invariant]` `q_input_norm` changes only `q`: the cached key and the head weights are
+  independent of it.
+- `[invariant]` selected indices are distinct and inside `[0, pos]`; the count is
+  `min(topk, pos+1)`.
+- `[invariant]` when `pos+1 <= topk` the selection is every key, and the downstream
+  attention (iterating selected keys in ascending order) is bit-identical to the dense
+  causal path.
+
+#### Negative-Control Cases
+- `pos == 0` selects `{0}`; `topk > pos+1` selects all; `topk == 0` is rejected.
+- A NaN score is an error, not a silent last place.
+- The indexer cache must rewind with the KV cache: after a rejected draft token the set is
+  exactly the pre-draft set.
+- Sharing: this checkpoint has no `off` attention slots, so cross-layer indexer sharing is
+  not exercised. Do not claim it works.
+
+### 7.4 GDP delta-product mixer (`gdp`)
+
+#### Inputs & Outputs
+- `x: [3072]`; weights per 7.0; conv state `[3, C]` for `C in {3072, 9216, 4608}`;
+  recurrent state `S: [24, 64, 128]` (one `[v_dim, k_dim]` block per value head).
+- Output `y: [3072]`.
+
+#### Math & Reduction Order
+1. Projections: `q = wq @ x` [3072], `k = wk @ x` [9216], `v = wv @ x` [4608].
+2. Causal depthwise conv (kernel 4) and SiLU per channel, as `gdn_conv` (§3a) but with
+   independent widths: `q' = silu(conv4(q))`, `k' = silu(conv4(k))`, `v' = silu(conv4(v))`.
+   The conv history is oldest-first and updates after each token; the window at `t` is
+   `x_{t-3..t}`.
+3. Per token, per head `h in 0..24`, with `k'_i` and `v'_i` the `i`-th 128/64 slice:
+   - `g = exp(-exp(A_log[h]) * softplus(w_decay[h] · x + dt_bias[h]))`
+   - `beta_i = sigmoid(w_beta[3h+i] · x)`
+   - the token is three consecutive delta-rule steps `i = 0,1,2` in increasing order:
+     the state is decayed by `g` on step 0 only, and `qhat` reads it after the last step:
+     `khat_i = k'_i / sqrt(||k'_i||^2 + 1e-6)`,
+     `S_h <- S_h (I - beta_i khat_i khat_i^T) + beta_i khat_i v_i'^T`
+   - `o_h = S_h^T qhat_h` with `qhat_h` L2-normalized the same way, `o: [1536]`.
+4. `o = rmsnorm(o; o_norm, eps 1e-5)` per head over 64.
+5. `y = wo @ (o * silu(wo_gate @ x))`.
+
+#### Numeric Contract
+- f64 reference of the recurrence: `1e-4` relative for `T <= 8`; longer runs are judged
+  by the invariants below and by stability, not parity.
+- `[invariant]` with all `beta_i = 0`, `S_h` only decays.
+- `[invariant]` with `v = 0` and `beta_i in (0,1)`, `||S_h||_F` is non-increasing (a
+  product of `I - beta k k^T` is a contraction for normalized `k`).
+- `[invariant]` with one Householder factor the update is exactly the GDN delta rule
+  (§3b): `delta = (v - S^T khat) beta`, `S <- S + khat delta`.
+- `[invariant]` conv output at `t` depends only on `x_{t-3..t}`; chunked prefill equals
+  per-token; rewind restores `S` and the conv history exactly.
+- `[invariant]` zero `k` does not produce NaN (the 1e-6 floor).
+
+#### Negative-Control Cases
+- `beta = 0`, `beta = 1`, `g = 1`, `g = 0`, `k = 0`, `v = 0` are separate tested cases.
+- Householder order (Q5) is 0,1,2: reversing `i` must change the result for distinct
+  factors, so the test records which order is implemented rather than accepting either.
+
+### 7.5 Squared-ReLU FFN (`srelu_ffn`)
+
+#### Inputs & Outputs
+- `w1: [H, D]` BF16 + `qs1: [H, D/32]`, `w2: [D, H]` + `qs2: [D, H/32]`, `x: [D]`,
+  clamp scale `s = 16`; `D = 3072`, `H = 12288` for the dense FFN.
+
+#### Math & Reduction Order
+- `h = fp8_block_matvec(w1, qs1, x)` (§7.2).
+- `srelu(h) = (s * tanh(relu(h) / s))^2` with `s = 16` `[reading]`: the clamp is applied
+  to the pre-square value. Boundary values: `h = 0 -> 0`,
+  `h = 16 -> (16 tanh 1)^2 = 148.486...`, `h -> inf -> 256`; `s -> inf` is plain
+  squared ReLU.
+- `y = fp8_block_matvec(w2, qs2, srelu(h))`.
+
+#### Numeric Contract
+- f64 reference `1e-4` relative; the activation is elementwise and monotone on `h >= 0`.
+- `[invariant]` `h <= 0` gives exactly `0`; the output is bounded by `s^2 = 256`;
+  `srelu` is continuous at `h = 0`.
+
+#### Negative-Control Cases
+- `h = -1`, `h = 0`, `h = 16`, `h = 1e6`, NaN.
+- `params.json` specifies the clamp at the model level (`ffn_type: squared_relu`,
+  `squared_relu_tanh_clamp_scale: 16`), so the same `srelu` is used by the dense FFN, the
+  shared expert, the routed experts and the MTP MoE `[reading]`; whether the clamp
+  applies to the experts as well is not separately documented (Q18).
+
+### 7.6 Wide residual (`wide_residual`)
+
+#### Inputs & Outputs
+- Streams `S: [3, 3072]`, `read_logit/write_logit/retention_logit: [3]`,
+  `max_forget = 0.1`, sublayer output `y: [3072]`.
+- `read() -> [3072]`, `write(y)`, `readout() -> [3072]`.
+
+#### Math & Reduction Order
+- `p_s = sigmoid(read_logit_s)`, `h = sum_s p_s S_s`.
+- `u_s = 2 * sigmoid(write_logit_s)`,
+  `r_s = 1 - max_forget * sigmoid(-retention_logit_s)`, `S_s <- r_s S_s + u_s y`.
+- `readout()` reads with `sigmoid(wide_residual_readout.read_logit)`.
+- Embedding initialization (Q10): every stream starts as the token embedding,
+  `S_s = embed` for all `s` (the embedding is repeated into all 3 streams).
+
+#### Numeric Contract
+- f64 reference `1e-4`.
+- `[invariant]` each read factor is in `(0, 1)` and each write factor in `(0, 2)`, so
+  `sum_s p_s <= 3` and `sum_s u_s <= 6` for 3 streams.
+- `[invariant]` `r_s in (1 - max_forget, 1) = (0.9, 1)`.
+- `[invariant]` 1000 steps with `||y|| <= 1` keep `||S_s|| <= ||S_0|| + 2000`: each step
+  adds at most `u_s <= 2`, linear at worst, never exponential. A test that sets
+  `r > 1` must detect blow-up.
+- `[invariant]` with `read_logit = +inf` (factor 1), `write_logit = 0` (factor 1) and
+  `r_0 = 1`, one stream is a plain residual.
+
+#### Negative-Control Cases
+- NaN logits, all-equal logits (equal factors), extreme logits (saturation, finite
+  factors), zero `y` (streams only decay).
+
+### 7.7 Shortcut MoE (`moe512`)
+
+#### Inputs & Outputs
+- `x: [3072]`; `gate: [512,3072]`, `router_biases: [512]`, `down: [768,3072]`,
+  `norm: [768]`, `up: [3072,768]`, expert MXFP4 `w1 [4096,768]`, `w2 [768,4096]`,
+  shared `w1 [4096,3072] + qs`, `w2 [3072,4096] + qs`.
+- Output `y: [3072]`.
+
+#### Math & Reduction Order
+1. `s = sigmoid(gate @ x)`; `sb = s + router_biases`; select top-10 by descending `sb`
+   (ties: lower expert id).
+2. `w_k = s[sel_k] / sum_j s[sel_j] * 3.16` `[reading]`: the bias drives selection only,
+   the weights are normalized raw scores (Q6).
+3. `xl = down @ x`; `yk = mxfp4_dot(w2_k, srelu(mxfp4_dot(w1_k, xl)))`;
+   `yr = sum_k w_k yk`; `yr = rmsnorm(yr; norm, eps 1e-5)`; `y = up @ yr` (Q8).
+4. Shared expert, ungated `[reading]` (Q7):
+   `y += fp8_block_matvec(w2s, qs2, srelu(fp8_block_matvec(w1s, qs1, x)))`.
+5. The shortcut reader (Q9) and the wide-residual write are model-level wiring; see §7.9.
+
+#### Numeric Contract
+- Router against an f64 reference `1e-4`; weights sum to `3.16` within `1e-6`.
+- Expert dot == dequant-then-dot (`1e-5`); shared FP8 path == f64 reference (`1e-4`).
+
+#### Negative-Control Cases
+- `topk = 10 <= 512`; ties at the cutoff are deterministic; all-zero `x` gives
+  `s = 0.5` everywhere and a bias-determined selection with weights `0.1 * 3.16`.
+- A zero router weight for an expert must skip it exactly (no NaN from an empty dot).
+- Expert weights are MXFP4: an all-zero packed expert is legal and yields zero.
+
+### 7.8 MTP draft (`mtp_draft`)
+
+#### Inputs & Outputs
+- `h: [3072]` (last main-layer hidden), `tok: u32`, `mtp_norm_e/h: [3072]`,
+  `mtp_linear: [3072,6144] + qs`, the MTP block (DSA attention + MoE, no wide residual,
+  no connection tensors `[metadata]`), `mtp_norm: [3072]`, output head.
+- Output: drafted token ids.
+
+#### Math & Reduction Order
+`[reading]` (Q11):
+1. `z = mtp_linear([mtp_norm_e(embed(tok)); mtp_norm_h(h)])` (concatenation order is a
+   reading).
+2. Run the MTP block; `z = mtp_norm(z)`.
+3. `draft = argmax(output_head(z))`; feed the draft back as `tok` with the new hidden for
+   `depth = 3` iterations.
+
+#### Numeric Contract
+- The correctness contract is not a tolerance: **speculative greedy decoding must
+  produce exactly the same tokens as plain greedy decoding** over 32 tokens. A mismatch
+  is a failure, independent of the acceptance rate.
+- Acceptance rate is a performance statistic only; it is BLOCKED until an oracle
+  exists and is never a correctness claim.
+
+#### Negative-Control Cases
+- Every draft is rejected: the output must equal plain greedy.
+- Every draft is accepted: the output must equal plain greedy.
+- A rejected draft must rewind KV, indexer cache, GDP state, conv history and wide
+  residual streams exactly (bit-identical state to the pre-draft state).
+- `depth = 0` drafts nothing.
+
+### 7.9 Model-level assembly invariants
+
+- `[metadata]` Sub-layer order is mixer then FFN, each with its own norm and wide-residual
+  connection group (Q12). The MTP block has no connection tensors.
+- `[invariant]` Every index tensor is consumed exactly once; the vision group is an
+  explicitly deferred inventory group, never silently unconsumed.
+- `[invariant]` `tok_embeddings` and `output` are separate (untied); the final `norm` is
+  applied before the head; logits are f32.
+- `[invariant]` KV cache row is `[K 256 | V 256]` f32 (512 values per position) in
+  phase 1 (Q13). The reference's serving path instead stores 528-byte rows
+  `[K e4m3 256 | V e4m3 256 | 4 fp32 scales]`, one power-of-two scale per 128 values;
+  FP8 is the post-parity variant, not the phase-1 contract.
+- `[invariant]` Prefill equals per-token: bit-exact for the scalar loop, `1e-5` for a
+  reassociating batched path, and the path is named in the report.
+- `[invariant]` Two runs on the same host and thread count produce byte-identical
+  `NEMO_DUMP` output.
+- `[invariant]` Experts are streamed from mmap; the loader never materializes all
+  expert parameters as f32.
