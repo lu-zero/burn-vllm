@@ -23,6 +23,7 @@ mod kq_tile;
 mod mc_eval;
 #[cfg(feature = "cubecl")]
 mod model;
+mod nemochonk;
 mod olala;
 mod olmicro;
 mod q8k;
