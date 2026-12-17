@@ -32,6 +32,7 @@ pub mod ffn;
 pub mod fp8;
 pub mod gdp;
 pub mod indexer;
+pub mod l2;
 pub mod model;
 pub mod moe;
 pub mod mtp;

@@ -2149,4 +2149,58 @@ mod tests {
             assert_eq!(d.data.len(), cfg.dim, "{}_{}", d.step, d.name);
         }
     }
+
+    /// Real-checkpoint smoke test (the L1 "runs" claim): ignored because it
+    /// needs the ~59 GiB NemoChonk weights, which are not part of the test setup.
+    ///
+    /// `NEMOCHONK_DIR=<checkpoint> cargo test --release nemochonk_runs_on_the_real_checkpoint -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs the real NemoChonk checkpoint in NEMOCHONK_DIR"]
+    fn nemochonk_runs_on_the_real_checkpoint() {
+        let Ok(dir) = std::env::var("NEMOCHONK_DIR") else {
+            eprintln!("NEMOCHONK_DIR is unset; skipping the real-checkpoint test");
+            return;
+        };
+        let started = std::time::Instant::now();
+        let mut model = NemoModel::load(Path::new(&dir)).expect("load the real checkpoint");
+        let loaded = started.elapsed();
+        let cfg = model.cfg.clone();
+
+        // Short: a few ids that exist in the real vocabulary, a handful of
+        // token passes. No timing is claimed beyond what is printed.
+        let tokens = [1u32, 2, 3];
+        let mut st = NemoState::new(&cfg).unwrap();
+        let forward = std::time::Instant::now();
+        let logits = model.forward(&mut st, &tokens).unwrap();
+        let forward_time = forward.elapsed();
+        assert_eq!(logits.len(), cfg.vocab, "logits shape");
+        assert!(logits.iter().all(|v| v.is_finite()), "non-finite logits");
+        let lo = logits.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let top = crate::vec::backend().argmax(&logits);
+        eprintln!(
+            "real checkpoint: loaded in {:.1}s; {} tokens in {:.1}s; \
+             logits [{}] min {lo:.4} max {hi:.4} top-1 {top} ({:.4})",
+            loaded.as_secs_f64(),
+            tokens.len(),
+            forward_time.as_secs_f64(),
+            cfg.vocab,
+            logits[top],
+        );
+
+        // Determinism: a fresh run on the same tokens gives the same logits.
+        let mut st = NemoState::new(&cfg).unwrap();
+        let again = model.forward(&mut st, &tokens).unwrap();
+        assert_eq!(logits, again, "two runs differ");
+
+        // Prefill == per-token, bit exact.
+        let mut st = NemoState::new(&cfg).unwrap();
+        let mut step = Vec::new();
+        for &tok in &tokens {
+            step = model.forward(&mut st, &[tok]).unwrap();
+        }
+        assert_eq!(st.pos, tokens.len());
+        assert_eq!(logits, step, "prefill and per-token logits differ");
+        eprintln!("real checkpoint: deterministic and prefill == per-token (bit exact)");
+    }
 }
