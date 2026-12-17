@@ -2,18 +2,64 @@
 //! Householder factors, 24 QK heads x 128 / 24 V heads x 64, Mamba2 output gate.
 //!
 //! The public shape is frozen by `super`; C3 adds the weight fields and the
-//! recurrence here.
+//! recurrence here. The numeric contract is `docs/kernel-specs.md` §7.4.
+//!
+//! Layout readings (no oracle exists for this model):
+//! - key/value factors are stored head-major, factor-minor, `[h][i][:]`, which
+//!   matches the documented `w_beta[3h + i]` row order;
+//! - the recurrent state stores `S^T`, one independent row of `qk_dim` per
+//!   `(value head, value index)`, so the three factors apply per row in
+//!   ascending `i` and rows never read each other.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, ensure};
+use rayon::prelude::*;
 
 use super::NemoConfig;
 
+/// L2-normalization floor of the delta factors (`1e-6`, §7.4).
+const DELTA_EPS: f32 = 1e-6;
+
 /// GDP mixer weights for one block.
-#[derive(Debug, Default)]
-pub struct GdpW;
+///
+/// Shapes are relative to [`NemoConfig`]; `hh = gdp_householder`,
+/// `nk = gdp_qk_heads`, `nh = gdp_v_heads`, `dk = gdp_qk_dim`, `dv = gdp_v_dim`.
+/// Every matrix is row-major `[rows, cols]` (`out = W x`).
+#[derive(Debug, Default, Clone)]
+pub struct GdpW {
+    /// `wq`: `[nk * dk, dim]`.
+    pub wq: Vec<f32>,
+    /// `wk`: `[hh * nk * dk, dim]`, factor `(h, i)` at rows `(h * hh + i) * dk`.
+    pub wk: Vec<f32>,
+    /// `wv`: `[hh * nh * dv, dim]`, factor `(h, i)` at rows `(h * hh + i) * dv`.
+    pub wv: Vec<f32>,
+    /// `q_conv1d`: `[nk * dk, kernel]`, channel `c` taps at `c * kernel`.
+    pub conv_q: Vec<f32>,
+    /// `k_conv1d`: `[hh * nk * dk, kernel]`.
+    pub conv_k: Vec<f32>,
+    /// `v_conv1d`: `[hh * nh * dv, kernel]`.
+    pub conv_v: Vec<f32>,
+    /// `w_decay`: `[nh, dim]`.
+    pub w_decay: Vec<f32>,
+    /// `A_log`: `[nh]`.
+    pub a_log: Vec<f32>,
+    /// `dt_bias`: `[nh]`.
+    pub dt_bias: Vec<f32>,
+    /// `w_beta`: `[hh * nh, dim]`, row `h * hh + i`.
+    pub w_beta: Vec<f32>,
+    /// `o_norm`: `[nh * dv]`.
+    pub o_norm: Vec<f32>,
+    /// `wo_gate`: `[nh * dv, dim]`.
+    pub wo_gate: Vec<f32>,
+    /// `wo`: `[dim, nh * dv]`.
+    pub wo: Vec<f32>,
+}
 
 /// GDP recurrent state.
-#[derive(Debug, Default)]
+///
+/// `ssm` is `[nh][dv][dk]` (see the module note on the `S^T` layout); `conv` is
+/// the `kernel - 1` deep history of the three convolution streams,
+/// concatenated `[q | k | v]` and oldest-first within each stream.
+#[derive(Debug, Default, Clone)]
 pub struct GdpState {
     /// Recurrent SSM state.
     pub ssm: Vec<f32>,
@@ -22,6 +68,631 @@ pub struct GdpState {
 }
 
 /// One GDP mixer applied to `x` (`[dim]`), advancing `st`.
-pub fn forward(_cfg: &NemoConfig, _w: &GdpW, _x: &[f32], _st: &mut GdpState) -> Result<Vec<f32>> {
-    bail!("nemochonk: GDP mixer is not implemented yet")
+pub fn forward(cfg: &NemoConfig, w: &GdpW, x: &[f32], st: &mut GdpState) -> Result<Vec<f32>> {
+    let dim = cfg.dim;
+    let nk = cfg.gdp_qk_heads;
+    let nh = cfg.gdp_v_heads;
+    let dk = cfg.gdp_qk_dim;
+    let dv = cfg.gdp_v_dim;
+    let hh = cfg.gdp_householder;
+    let kernel = cfg.gdp_conv_kernel;
+    ensure!(
+        dim > 0 && nk > 0 && nh > 0 && dk > 0 && dv > 0 && hh > 0 && kernel > 0,
+        "nemochonk: GDP needs non-zero dim, heads, head dims, householder and conv kernel"
+    );
+    ensure!(
+        x.len() == dim,
+        "nemochonk: GDP input has {} values, expected {dim}",
+        x.len()
+    );
+    ensure!(
+        nh % nk == 0,
+        "nemochonk: GDP has {nh} value heads, not a multiple of {nk} qk heads"
+    );
+
+    let qw = nk * dk;
+    let kw = hh * nk * dk;
+    let vw = hh * nh * dv;
+    let ow = nh * dv;
+
+    expect_len("wq", w.wq.len(), qw * dim)?;
+    expect_len("wk", w.wk.len(), kw * dim)?;
+    expect_len("wv", w.wv.len(), vw * dim)?;
+    expect_len("q_conv1d", w.conv_q.len(), qw * kernel)?;
+    expect_len("k_conv1d", w.conv_k.len(), kw * kernel)?;
+    expect_len("v_conv1d", w.conv_v.len(), vw * kernel)?;
+    expect_len("w_decay", w.w_decay.len(), nh * dim)?;
+    expect_len("A_log", w.a_log.len(), nh)?;
+    expect_len("dt_bias", w.dt_bias.len(), nh)?;
+    expect_len("w_beta", w.w_beta.len(), hh * nh * dim)?;
+    expect_len("o_norm", w.o_norm.len(), ow)?;
+    expect_len("wo_gate", w.wo_gate.len(), ow * dim)?;
+    expect_len("wo", w.wo.len(), dim * ow)?;
+
+    let ssm_len = nh * dv * dk;
+    let hist = kernel - 1;
+    let conv_len = hist * (qw + kw + vw);
+    if st.ssm.is_empty() {
+        st.ssm = vec![0.0; ssm_len];
+    }
+    if st.conv.is_empty() {
+        st.conv = vec![0.0; conv_len];
+    }
+    ensure!(
+        st.ssm.len() == ssm_len,
+        "nemochonk: GDP ssm state has {} values, expected {ssm_len}",
+        st.ssm.len()
+    );
+    ensure!(
+        st.conv.len() == conv_len,
+        "nemochonk: GDP conv state has {} values, expected {conv_len}",
+        st.conv.len()
+    );
+
+    let q_raw = matvec(&w.wq, dim, x);
+    let k_raw = matvec(&w.wk, dim, x);
+    let v_raw = matvec(&w.wv, dim, x);
+    let (q_hist, rest) = st.conv.split_at_mut(hist * qw);
+    let (k_hist, v_hist) = rest.split_at_mut(hist * kw);
+    let q = conv_stream(q_hist, &w.conv_q, &q_raw, kernel);
+    let k = conv_stream(k_hist, &w.conv_k, &k_raw, kernel);
+    let v = conv_stream(v_hist, &w.conv_v, &v_raw, kernel);
+
+    let decay: Vec<f32> = (0..nh)
+        .map(|h| {
+            let z = dot(&w.w_decay[h * dim..(h + 1) * dim], x) + w.dt_bias[h];
+            (-(w.a_log[h].exp()) * softplus(z)).exp()
+        })
+        .collect();
+    let beta: Vec<f32> = (0..hh * nh)
+        .map(|r| sigmoid(dot(&w.w_beta[r * dim..(r + 1) * dim], x)))
+        .collect();
+    let khat: Vec<f32> = (0..hh * nk)
+        .flat_map(|f| l2_normalize(&k[f * dk..(f + 1) * dk], DELTA_EPS))
+        .collect();
+    let qhat: Vec<f32> = (0..nk)
+        .flat_map(|h| l2_normalize(&q[h * dk..(h + 1) * dk], DELTA_EPS))
+        .collect();
+
+    // Every `(head, value index)` row is independent: decay, the three factors
+    // in ascending order, then the query read-out.
+    let mut o: Vec<f32> = st
+        .ssm
+        .par_chunks_mut(dk)
+        .enumerate()
+        .map(|(row, s)| {
+            let h = row / dv;
+            let e = row % dv;
+            let kh = h % nk;
+            for sv in s.iter_mut() {
+                *sv *= decay[h];
+            }
+            for i in 0..hh {
+                let f = kh * hh + i;
+                delta_update_row(
+                    s,
+                    &khat[f * dk..(f + 1) * dk],
+                    beta[h * hh + i],
+                    v[(h * hh + i) * dv + e],
+                );
+            }
+            dot(s, &qhat[kh * dk..(kh + 1) * dk])
+        })
+        .collect();
+
+    let eps = cfg.norm_eps;
+    for h in 0..nh {
+        let row = &mut o[h * dv..(h + 1) * dv];
+        let scale = rms_scale(row, eps);
+        for (v, n) in row.iter_mut().zip(&w.o_norm[h * dv..(h + 1) * dv]) {
+            *v = *v * scale * n;
+        }
+    }
+
+    let gate = matvec(&w.wo_gate, dim, x);
+    for (v, g) in o.iter_mut().zip(gate) {
+        *v *= silu(g);
+    }
+    Ok(matvec(&w.wo, ow, &o))
+}
+
+/// One generalized Householder factor on a state row:
+/// `row <- row (I - beta k k^T) + beta v k^T = row + beta (v - row . k) k`.
+#[inline]
+fn delta_update_row(row: &mut [f32], khat: &[f32], beta: f32, v: f32) {
+    let coeff = beta * (v - dot(row, khat));
+    for (r, k) in row.iter_mut().zip(khat) {
+        *r = k.mul_add(coeff, *r);
+    }
+}
+
+/// Causal depthwise convolution (kernel `kernel`) followed by SiLU, updating
+/// the oldest-first history.
+fn conv_stream(hist: &mut [f32], w: &[f32], x: &[f32], kernel: usize) -> Vec<f32> {
+    let width = x.len();
+    let taps = kernel - 1;
+    let mut out = vec![0.0f32; width];
+    for (c, o) in out.iter_mut().enumerate() {
+        let mut acc = 0.0f32;
+        for t in 0..taps {
+            acc = hist[t * width + c].mul_add(w[c * kernel + t], acc);
+        }
+        acc = x[c].mul_add(w[c * kernel + taps], acc);
+        *o = silu(acc);
+    }
+    if taps > 0 {
+        hist.copy_within(width.., 0);
+        hist[(taps - 1) * width..].copy_from_slice(x);
+    }
+    out
+}
+
+fn matvec(w: &[f32], cols: usize, x: &[f32]) -> Vec<f32> {
+    w.par_chunks(cols).map(|row| dot(row, x)).collect()
+}
+
+#[inline]
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = 0.0f32;
+    for (&x, &y) in a.iter().zip(b) {
+        s = x.mul_add(y, s);
+    }
+    s
+}
+
+fn l2_normalize(x: &[f32], eps: f32) -> Vec<f32> {
+    let n2: f32 = x.iter().map(|v| v * v).sum();
+    let inv = 1.0 / (n2 + eps).sqrt();
+    x.iter().map(|v| v * inv).collect()
+}
+
+fn rms_scale(x: &[f32], eps: f32) -> f32 {
+    let mean = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    1.0 / (mean + eps).sqrt()
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// `log(1 + exp(x))`, stable above 20.
+fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { x.exp().ln_1p() }
+}
+
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+fn expect_len(name: &str, got: usize, want: usize) -> Result<()> {
+    ensure!(
+        got == want,
+        "nemochonk: GDP {name} has {got} values, expected {want}"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic weights in `[-1, 1]` without a rand dependency.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn f32(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        }
+
+        fn vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
+            (0..n).map(|_| self.f32() * scale).collect()
+        }
+    }
+
+    /// Small but non-degenerate: 2 qk heads, 4 value heads, 3x2 head dims,
+    /// 3 factors, kernel 4, width 5.
+    fn cfg() -> NemoConfig {
+        NemoConfig {
+            dim: 5,
+            gdp_qk_heads: 2,
+            gdp_v_heads: 4,
+            gdp_qk_dim: 3,
+            gdp_v_dim: 2,
+            gdp_conv_kernel: 4,
+            gdp_householder: 3,
+            norm_eps: 1e-5,
+            ..Default::default()
+        }
+    }
+
+    fn weights(c: &NemoConfig, rng: &mut Lcg) -> GdpW {
+        let dim = c.dim;
+        let qw = c.gdp_qk_heads * c.gdp_qk_dim;
+        let kw = c.gdp_householder * qw;
+        let vw = c.gdp_householder * c.gdp_v_heads * c.gdp_v_dim;
+        let ow = c.gdp_v_heads * c.gdp_v_dim;
+        let kern = c.gdp_conv_kernel;
+        GdpW {
+            wq: rng.vec(qw * dim, 0.5),
+            wk: rng.vec(kw * dim, 0.5),
+            wv: rng.vec(vw * dim, 0.5),
+            conv_q: rng.vec(qw * kern, 0.5),
+            conv_k: rng.vec(kw * kern, 0.5),
+            conv_v: rng.vec(vw * kern, 0.5),
+            w_decay: rng.vec(c.gdp_v_heads * dim, 0.5),
+            a_log: rng.vec(c.gdp_v_heads, 0.5),
+            dt_bias: rng.vec(c.gdp_v_heads, 0.5),
+            w_beta: rng.vec(c.gdp_householder * c.gdp_v_heads * dim, 0.5),
+            o_norm: (0..ow).map(|i| 0.5 + 0.1 * i as f32).collect(),
+            wo_gate: rng.vec(ow * dim, 0.5),
+            wo: rng.vec(dim * ow, 0.5),
+        }
+    }
+
+    /// Independent f64 implementation of the §7.4 recurrence: explicit
+    /// matrix form `S <- S (I - beta k k^T) + beta v k^T` on `[dv, dk]`
+    /// state blocks, f64 convolution and f64 norms.
+    struct Reference {
+        ssm: Vec<f64>,
+        conv: [Vec<f64>; 3],
+        widths: [usize; 3],
+    }
+
+    impl Reference {
+        fn new(c: &NemoConfig) -> Self {
+            let qw = c.gdp_qk_heads * c.gdp_qk_dim;
+            let kw = c.gdp_householder * qw;
+            let vw = c.gdp_householder * c.gdp_v_heads * c.gdp_v_dim;
+            let widths = [qw, kw, vw];
+            let hist = c.gdp_conv_kernel - 1;
+            Self {
+                ssm: vec![0.0; c.gdp_v_heads * c.gdp_v_dim * c.gdp_qk_dim],
+                conv: [
+                    vec![0.0; hist * qw],
+                    vec![0.0; hist * kw],
+                    vec![0.0; hist * vw],
+                ],
+                widths,
+            }
+        }
+
+        fn step(&mut self, c: &NemoConfig, w: &GdpW, x: &[f32]) -> Vec<f64> {
+            let dim = c.dim;
+            let nk = c.gdp_qk_heads;
+            let nh = c.gdp_v_heads;
+            let dk = c.gdp_qk_dim;
+            let dv = c.gdp_v_dim;
+            let hh = c.gdp_householder;
+            let x: Vec<f64> = x.iter().map(|&v| v as f64).collect();
+
+            let q = mv64(&w.wq, dim, &x);
+            let k = mv64(&w.wk, dim, &x);
+            let v = mv64(&w.wv, dim, &x);
+            let ws = [&w.conv_q, &w.conv_k, &w.conv_v];
+            let xs = [q, k, v];
+            let mut conv = [Vec::new(), Vec::new(), Vec::new()];
+            for s in 0..3 {
+                conv[s] = conv64(
+                    &mut self.conv[s],
+                    ws[s],
+                    &xs[s],
+                    self.widths[s],
+                    c.gdp_conv_kernel,
+                );
+            }
+            let [q, k, v] = conv;
+
+            let mut g = vec![0.0f64; nh];
+            for h in 0..nh {
+                let z: f64 = (0..dim)
+                    .map(|j| w.w_decay[h * dim + j] as f64 * x[j])
+                    .sum::<f64>()
+                    + w.dt_bias[h] as f64;
+                let sp = if z > 20.0 { z } else { z.exp().ln_1p() };
+                g[h] = (-(w.a_log[h] as f64).exp() * sp).exp();
+            }
+
+            let mut o = vec![0.0f64; nh * dv];
+            for h in 0..nh {
+                let base = h * dv * dk;
+                for e in &mut self.ssm[base..base + dv * dk] {
+                    *e *= g[h];
+                }
+                for i in 0..hh {
+                    let f = (h % nk) * hh + i;
+                    let n2: f64 = k[f * dk..(f + 1) * dk].iter().map(|v| v * v).sum();
+                    let inv = 1.0 / (n2 + 1e-6).sqrt();
+                    let kh: Vec<f64> = k[f * dk..(f + 1) * dk].iter().map(|&v| v * inv).collect();
+                    let z: f64 = (0..dim)
+                        .map(|j| w.w_beta[(h * hh + i) * dim + j] as f64 * x[j])
+                        .sum();
+                    let beta = 1.0 / (1.0 + (-z).exp());
+                    for j in 0..dv {
+                        let row = &mut self.ssm[base + j * dk..base + (j + 1) * dk];
+                        let proj: f64 = row.iter().zip(&kh).map(|(a, b)| a * b).sum();
+                        let coeff = beta * (v[(h * hh + i) * dv + j] as f64 - proj);
+                        for (r, kk) in row.iter_mut().zip(&kh) {
+                            *r += kk * coeff;
+                        }
+                    }
+                }
+                for j in 0..dv {
+                    let row = &self.ssm[base + j * dk..base + (j + 1) * dk];
+                    let qh = &q[(h % nk) * dk..(h % nk + 1) * dk];
+                    let n2: f64 = qh.iter().map(|v| v * v).sum();
+                    let inv = 1.0 / (n2 + 1e-6).sqrt();
+                    o[h * dv + j] = row.iter().zip(qh).map(|(a, &b)| a * b * inv).sum();
+                }
+            }
+
+            let eps = c.norm_eps as f64;
+            for h in 0..nh {
+                let row = &mut o[h * dv..(h + 1) * dv];
+                let ms: f64 = row.iter().map(|v| v * v).sum::<f64>() / dv as f64;
+                let scale = 1.0 / (ms + eps).sqrt();
+                for (j, v) in row.iter_mut().enumerate() {
+                    *v = *v * scale * w.o_norm[h * dv + j] as f64;
+                }
+            }
+
+            let gate = mv64(&w.wo_gate, dim, &x);
+            let gated: Vec<f64> = o
+                .iter()
+                .zip(&gate)
+                .map(|(o, &g)| o * (g / (1.0 + (-g).exp())))
+                .collect();
+            mv64(&w.wo, gated.len(), &gated)
+        }
+    }
+
+    fn mv64(w: &[f32], cols: usize, x: &[f64]) -> Vec<f64> {
+        w.chunks(cols)
+            .map(|row| row.iter().zip(x).map(|(&a, &b)| a as f64 * b).sum())
+            .collect()
+    }
+
+    fn conv64(hist: &mut [f64], w: &[f32], x: &[f64], width: usize, kernel: usize) -> Vec<f64> {
+        let taps = kernel - 1;
+        let mut out = vec![0.0; width];
+        for (c, o) in out.iter_mut().enumerate() {
+            let mut acc = 0.0;
+            for t in 0..taps {
+                acc += hist[t * width + c] * w[c * kernel + t] as f64;
+            }
+            acc += x[c] * w[c * kernel + taps] as f64;
+            *o = acc / (1.0 + (-acc).exp());
+        }
+        if taps > 0 {
+            hist.copy_within(width.., 0);
+            hist[(taps - 1) * width..].copy_from_slice(x);
+        }
+        out
+    }
+
+    #[test]
+    fn recurrence_matches_f64_reference() {
+        let c = cfg();
+        let mut rng = Lcg::new(7);
+        let w = weights(&c, &mut rng);
+        let mut st = GdpState::default();
+        let mut reference = Reference::new(&c);
+        for t in 0..8 {
+            let x = rng.vec(c.dim, 1.0);
+            let got = forward(&c, &w, &x, &mut st).unwrap();
+            let want = reference.step(&c, &w, &x);
+            for (g, r) in got.iter().zip(&want) {
+                let err = (*g as f64 - r).abs();
+                assert!(
+                    err <= 1e-4 * r.abs() + 1e-6,
+                    "token {t}: {g} vs {r} (err {err})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn householder_factor_spectrum_and_involution() {
+        // Exactly normalized: the 1e-6 floor is a stability detail tested elsewhere.
+        let k = l2_normalize(&[0.3, -0.7, 0.2, 0.5], 0.0);
+        let norm = dot(&k, &k).sqrt();
+        let k: Vec<f32> = k.iter().map(|v| v / norm).collect();
+        let apply = |row: &[f32], beta: f32| {
+            let mut r = row.to_vec();
+            delta_update_row(&mut r, &k, beta, 0.0);
+            r
+        };
+
+        // Along k the eigenvalue is 1 - beta; the orthogonal complement is fixed.
+        for &beta in &[0.25f32, 0.5, 2.0] {
+            let r = apply(&k, beta);
+            for j in 0..k.len() {
+                assert!((r[j] - (1.0 - beta) * k[j]).abs() < 1e-6, "beta {beta}");
+            }
+        }
+        let mut w = vec![1.0, 1.0, 1.0, 1.0];
+        let proj = dot(&w, &k);
+        for j in 0..w.len() {
+            w[j] -= proj * k[j];
+        }
+        let r = apply(&w, 0.5);
+        for j in 0..w.len() {
+            assert!((r[j] - w[j]).abs() < 1e-6);
+        }
+
+        // beta = 2 is a true Householder reflector: orthogonal and involutive.
+        let mut e = vec![0.0; k.len()];
+        e[1] = 1.0;
+        let p = apply(&e, 2.0);
+        let pp = apply(&p, 2.0);
+        for j in 0..k.len() {
+            assert!((pp[j] - e[j]).abs() < 1e-6, "not involutive");
+        }
+        assert!((dot(&p, &p) - dot(&e, &e)).abs() < 1e-6, "not orthogonal");
+
+        // beta in (0, 1) is a contraction: the norm never grows.
+        let p = apply(&e, 0.5);
+        assert!(dot(&p, &p) <= dot(&e, &e) + 1e-6, "not a contraction");
+    }
+
+    #[test]
+    fn householder_order_is_recorded() {
+        let ks = [
+            l2_normalize(&[1.0, 0.2, -0.3], DELTA_EPS),
+            l2_normalize(&[-0.4, 0.9, 0.1], DELTA_EPS),
+            l2_normalize(&[0.2, -0.1, 0.8], DELTA_EPS),
+        ];
+        let vs = [0.7f32, -0.2, 0.4];
+        let betas = [0.3f32, 0.6, 0.8];
+        let mut ascending = vec![0.5f32, -0.3, 0.2];
+        let mut descending = ascending.clone();
+        for i in 0..3 {
+            delta_update_row(&mut ascending, &ks[i], betas[i], vs[i]);
+        }
+        for i in (0..3).rev() {
+            delta_update_row(&mut descending, &ks[i], betas[i], vs[i]);
+        }
+        assert!(
+            ascending
+                .iter()
+                .zip(&descending)
+                .any(|(a, b)| (a - b).abs() > 1e-4),
+            "factor order did not change the result: {ascending:?} vs {descending:?}"
+        );
+    }
+
+    #[test]
+    fn conv_is_causal_with_window_kernel() {
+        let kernel = 4;
+        let width = 3;
+        let w: Vec<f32> = (0..width * kernel).map(|i| 0.1 + i as f32 * 0.05).collect();
+        let run = |tokens: &[Vec<f32>]| {
+            let mut hist = vec![0.0f32; (kernel - 1) * width];
+            let mut last = Vec::new();
+            for t in tokens {
+                last = conv_stream(&mut hist, &w, t, kernel);
+            }
+            last
+        };
+        let toks: Vec<Vec<f32>> = vec![
+            vec![1.0, 2.0, 3.0],
+            vec![-1.0, 0.5, 2.0],
+            vec![0.2, -0.3, 0.7],
+            vec![0.9, 0.1, -0.4],
+        ];
+        // One token older than the window must not change the last output.
+        let y1 = run(&toks);
+        let mut shifted = vec![vec![5.0, -2.0, 1.0]];
+        shifted.extend(toks.clone());
+        let y2 = run(&shifted);
+        for j in 0..width {
+            assert!((y1[j] - y2[j]).abs() < 1e-6, "conv is not causal");
+        }
+
+        // Chunked convolution equals the per-token sliding window.
+        let seq: Vec<Vec<f32>> = (0..6)
+            .map(|t| vec![t as f32 + 0.5, 1.0 - t as f32, (t as f32) * 0.3 - 1.0])
+            .collect();
+        let mut hist = vec![0.0f32; (kernel - 1) * width];
+        for t in 0..seq.len() {
+            let got = conv_stream(&mut hist, &w, &seq[t], kernel);
+            for c in 0..width {
+                let mut want = 0.0f32;
+                for tap in 0..kernel {
+                    let idx = t as isize - (kernel - 1 - tap) as isize;
+                    let xv = if idx < 0 { 0.0 } else { seq[idx as usize][c] };
+                    want += xv * w[c * kernel + tap];
+                }
+                let want = silu(want);
+                assert!((got[c] - want).abs() < 1e-6, "token {t} channel {c}");
+            }
+        }
+    }
+
+    #[test]
+    fn state_rewind_is_exact() {
+        let c = cfg();
+        let mut rng = Lcg::new(3);
+        let w = weights(&c, &mut rng);
+        let x0 = rng.vec(c.dim, 1.0);
+        let x1 = rng.vec(c.dim, 1.0);
+        let x2 = rng.vec(c.dim, 1.0);
+        let mut st = GdpState::default();
+        forward(&c, &w, &x0, &mut st).unwrap();
+        let saved = st.clone();
+        let y1 = forward(&c, &w, &x1, &mut st).unwrap();
+        let y2 = forward(&c, &w, &x2, &mut st).unwrap();
+
+        st = saved.clone();
+        assert_eq!(forward(&c, &w, &x1, &mut st).unwrap(), y1);
+        assert_eq!(forward(&c, &w, &x2, &mut st).unwrap(), y2);
+
+        let mut replay = saved;
+        forward(&c, &w, &x1, &mut replay).unwrap();
+        forward(&c, &w, &x2, &mut replay).unwrap();
+        assert_eq!(st.ssm, replay.ssm);
+        assert_eq!(st.conv, replay.conv);
+    }
+
+    #[test]
+    fn zero_value_update_is_a_contraction() {
+        let c = cfg();
+        let mut rng = Lcg::new(11);
+        let mut w = weights(&c, &mut rng);
+        w.wv.fill(0.0);
+        let mut st = GdpState::default();
+        let mut prev = f64::INFINITY;
+        for _ in 0..6 {
+            let x = rng.vec(c.dim, 1.0);
+            forward(&c, &w, &x, &mut st).unwrap();
+            let norm = st
+                .ssm
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                .sqrt();
+            assert!(norm <= prev + 1e-5, "state norm grew: {norm} > {prev}");
+            prev = norm;
+        }
+    }
+
+    #[test]
+    fn zero_key_stays_finite() {
+        let c = cfg();
+        let mut rng = Lcg::new(5);
+        let mut w = weights(&c, &mut rng);
+        w.wk.fill(0.0);
+        w.conv_k.fill(0.0);
+        let mut st = GdpState::default();
+        for _ in 0..3 {
+            let x = rng.vec(c.dim, 1.0);
+            let y = forward(&c, &w, &x, &mut st).unwrap();
+            assert!(y.iter().all(|v| v.is_finite()), "zero k produced {y:?}");
+            assert!(st.ssm.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn rejects_bad_shapes() {
+        let c = cfg();
+        let mut rng = Lcg::new(1);
+        let w = weights(&c, &mut rng);
+        let mut st = GdpState::default();
+        assert!(forward(&c, &w, &[0.0; 2], &mut st).is_err());
+        let mut bad = weights(&c, &mut rng);
+        bad.wq.pop();
+        assert!(forward(&c, &bad, &vec![0.0; c.dim], &mut st).is_err());
+        let mut bad_state = GdpState {
+            ssm: vec![0.0; 1],
+            conv: Vec::new(),
+        };
+        assert!(forward(&c, &w, &vec![0.0; c.dim], &mut bad_state).is_err());
+    }
 }
