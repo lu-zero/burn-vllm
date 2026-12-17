@@ -270,7 +270,7 @@ mod tests {
 
         let mut mtp = MtpState::default();
         assert!(mtp.draft(&x, 0).is_err());
-        let _: MtpW = MtpW;
+        let _: MtpW = MtpW::default();
 
         assert!(vision::embed_images(&cfg, &VisionW, &[], 0, 0).is_err());
     }
