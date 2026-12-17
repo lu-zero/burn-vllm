@@ -244,7 +244,7 @@ mod tests {
         assert!(attention::forward(&cfg, &AttnW, &x, &mut attn, 0, Some(&[0])).is_err());
 
         let mut gdp = GdpState::default();
-        assert!(gdp::forward(&cfg, &GdpW, &x, &mut gdp).is_err());
+        assert!(gdp::forward(&cfg, &GdpW::default(), &x, &mut gdp).is_err());
 
         let mut sel = [0u32; 8];
         assert!(indexer::select(&cfg, &IndexerW, &x, &[], 0, &mut sel).is_err());
