@@ -27,6 +27,7 @@ use anyhow::{Result, ensure};
 
 pub mod attention;
 pub mod ffn;
+pub mod fp8;
 pub mod gdp;
 pub mod indexer;
 pub mod model;
