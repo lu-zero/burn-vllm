@@ -18,6 +18,11 @@ JIT-compiled at runtime (NVRTC on CUDA, WGSL/SPIR-V on wgpu), so the build is a 
   never syncs with the host for routing.
 - Also reads Ai2 **Olmicro** HF safetensors checkpoints (hybrid Gated DeltaNet / NoPE
   attention, 275M–2.7B) on the CPU path; see [docs/olmicro.md](docs/olmicro.md).
+- Also runs **NemoChonk** checkpoint directories (`params.json` + consolidated
+  safetensors index, text-only f32 CPU reference) with `--model <dir>`. The
+  checkpoint's Tekken tokenizer needs the `tekken-tokenizer` branch (PR #119);
+  until it lands, prompts are token ids from `NEMO_PROMPT_IDS` or text encoded
+  with a Hugging Face `tokenizer.json` passed via `--tokenizer`.
 
 ## Usage
 

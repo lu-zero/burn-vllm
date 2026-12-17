@@ -177,7 +177,8 @@ const DEFAULT_MODEL: &str = "/home/theo/.cache/huggingface/hub/models--unsloth--
 /// Qwen3.5-35B-A3B (qwen35moe GGUF) on CubeCL: generate from the command line.
 #[derive(Args, Debug)]
 struct Cli {
-    /// GGUF file (qwen35moe). Default: the Qwen3.5-35B-A3B MXFP4 snapshot in the HF cache.
+    /// GGUF file (qwen35moe), or a NemoChonk checkpoint directory. Default: the
+    /// Qwen3.5-35B-A3B MXFP4 snapshot in the HF cache.
     #[arg(long)]
     model: Option<PathBuf>,
     /// Runtime: cuda, wgpu or cpu (default: cuda if built, else wgpu, else cpu).
@@ -303,6 +304,7 @@ fn check_run_mode(arch: &str, mode: &RunMode) -> Result<()> {
             | "bienenelfe1"
             | "kolibri1"
             | "qwen35"
+            | "nemochonk"
     );
     let flag = match mode {
         RunMode::Selftest => "--selftest",
@@ -522,7 +524,15 @@ fn main() -> Result<()> {
     env_logger::init();
     #[cfg(feature = "cubecl")]
     enable_kernel_cache();
+    // NemoChonk checkpoints are directories, not GGUFs: route them before the
+    // GGUF open, which would otherwise reject the path.
     let model_path = args.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into());
+    if nemochonk::is_checkpoint(&model_path) {
+        // Publish all CPU thread shares before the model's Rayon pools initialize.
+        threads::CpuBudget::resolve(args.cpu_threads, None, None, None).init();
+        check_run_mode("nemochonk", &args.run_mode())?;
+        return nemochonk::run(&args);
+    }
     let gguf = lm_loader::Gguf::open(&model_path)
         .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?;
     // Olala is CPU-only and never touches the MOE or server pools, so give its
@@ -1157,6 +1167,7 @@ mod tests {
             "bienenelfe1",
             "kolibri1",
             "qwen35",
+            "nemochonk",
         ] {
             assert!(check_run_mode(arch, &RunMode::Selftest).is_err(), "{arch}");
             assert!(check_run_mode(arch, &RunMode::Bench).is_err(), "{arch}");

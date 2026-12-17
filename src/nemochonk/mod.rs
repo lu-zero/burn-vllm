@@ -16,8 +16,9 @@
 //! `<dir>/<step>_<name>.f32` (raw little-endian f32), with `step` advanced by
 //! [`dump_end_step`] after each forward.
 
-// Scaffold only: `main.rs` declares the module but nothing dispatches to it
-// until C9 lands, so the frozen surface is intentionally unused for now.
+// The CLI dispatch (C9) is the first real consumer of this surface; the
+// per-component placeholders keep the scaffold compiling until every package
+// lands.
 #![allow(dead_code, unused_imports)]
 
 use std::sync::OnceLock;
@@ -26,6 +27,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Result, ensure};
 
 pub mod attention;
+pub mod cli;
 pub mod ffn;
 pub mod fp8;
 pub mod gdp;
@@ -40,6 +42,7 @@ pub mod state;
 pub mod vision;
 
 pub use attention::{AttnState, AttnW};
+pub use cli::{is_checkpoint, run};
 pub use ffn::FfnW;
 pub use gdp::{GdpState, GdpW};
 pub use indexer::IndexerW;
