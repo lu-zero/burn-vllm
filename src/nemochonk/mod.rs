@@ -115,6 +115,9 @@ pub struct NemoConfig {
     pub wide_streams: usize,
     /// Initial wide-residual retention (0.999).
     pub wide_retention: f32,
+    /// Upper bound on the per-write forget fraction
+    /// (`residual.wide_residual.retention.max_forget`, 0.1).
+    pub wide_max_forget: f32,
     /// MTP depth (3).
     pub mtp_depth: usize,
 }
