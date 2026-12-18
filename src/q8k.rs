@@ -958,24 +958,47 @@ mod neon {
                                     vld1_s8(wi[2 * rp + 1].as_ptr().add(k0)),
                                 )
                             });
-                            for rp in 0..4 {
-                                for tp in 0..4 {
-                                    tile[rp * 4 + tp] = smmla(tile[rp * 4 + tp], ap[tp], bp[rp]);
-                                }
-                            }
+                            tile[0] = smmla(tile[0], ap[0], bp[0]);
+                            tile[1] = smmla(tile[1], ap[1], bp[0]);
+                            tile[2] = smmla(tile[2], ap[2], bp[0]);
+                            tile[3] = smmla(tile[3], ap[3], bp[0]);
+                            tile[4] = smmla(tile[4], ap[0], bp[1]);
+                            tile[5] = smmla(tile[5], ap[1], bp[1]);
+                            tile[6] = smmla(tile[6], ap[2], bp[1]);
+                            tile[7] = smmla(tile[7], ap[3], bp[1]);
+                            tile[8] = smmla(tile[8], ap[0], bp[2]);
+                            tile[9] = smmla(tile[9], ap[1], bp[2]);
+                            tile[10] = smmla(tile[10], ap[2], bp[2]);
+                            tile[11] = smmla(tile[11], ap[3], bp[2]);
+                            tile[12] = smmla(tile[12], ap[0], bp[3]);
+                            tile[13] = smmla(tile[13], ap[1], bp[3]);
+                            tile[14] = smmla(tile[14], ap[2], bp[3]);
+                            tile[15] = smmla(tile[15], ap[3], bp[3]);
                         }
-                        for rp in 0..4 {
+                        let scv: [int32x4_t; 4] = std::array::from_fn(|rp| {
                             let s0 = *w.get_unchecked((2 * rp) * rb + bi * Q6_K_SIZE + 192 + grp)
                                 as i8 as i32;
                             let s1 = *w
                                 .get_unchecked((2 * rp + 1) * rb + bi * Q6_K_SIZE + 192 + grp)
                                 as i8 as i32;
-                            let scv = vld1q_s32([s0, s1, s0, s1].as_ptr());
-                            for tp in 0..4 {
-                                acc[rp * 4 + tp] =
-                                    vaddq_s32(acc[rp * 4 + tp], vmulq_s32(tile[rp * 4 + tp], scv));
-                            }
-                        }
+                            vld1q_s32([s0, s1, s0, s1].as_ptr())
+                        });
+                        acc[0] = vmlaq_s32(acc[0], tile[0], scv[0]);
+                        acc[1] = vmlaq_s32(acc[1], tile[1], scv[0]);
+                        acc[2] = vmlaq_s32(acc[2], tile[2], scv[0]);
+                        acc[3] = vmlaq_s32(acc[3], tile[3], scv[0]);
+                        acc[4] = vmlaq_s32(acc[4], tile[4], scv[1]);
+                        acc[5] = vmlaq_s32(acc[5], tile[5], scv[1]);
+                        acc[6] = vmlaq_s32(acc[6], tile[6], scv[1]);
+                        acc[7] = vmlaq_s32(acc[7], tile[7], scv[1]);
+                        acc[8] = vmlaq_s32(acc[8], tile[8], scv[2]);
+                        acc[9] = vmlaq_s32(acc[9], tile[9], scv[2]);
+                        acc[10] = vmlaq_s32(acc[10], tile[10], scv[2]);
+                        acc[11] = vmlaq_s32(acc[11], tile[11], scv[2]);
+                        acc[12] = vmlaq_s32(acc[12], tile[12], scv[3]);
+                        acc[13] = vmlaq_s32(acc[13], tile[13], scv[3]);
+                        acc[14] = vmlaq_s32(acc[14], tile[14], scv[3]);
+                        acc[15] = vmlaq_s32(acc[15], tile[15], scv[3]);
                     }
                     for rp in 0..4 {
                         for tp in 0..4 {
