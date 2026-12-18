@@ -557,6 +557,11 @@ impl PackedW {
         &self.data[r * self.row_bytes()..][..self.row_bytes()]
     }
 
+    /// Encoded rows from `r` to the end.
+    pub(crate) fn rows_from(&self, r: usize) -> &[u8] {
+        &self.data[r * self.row_bytes()..]
+    }
+
     /// One row against a pre-quantized activation.
     pub(crate) fn q8_row(&self, r: usize, qx: &crate::cpu_moe::QuantX, x: &[f32]) -> f32 {
         crate::cpu_moe::dot_q8(self.ty, self.row(r), qx, x)
@@ -739,6 +744,33 @@ pub(crate) fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R 
         }
         f(&mut buf[..len])
     })
+}
+
+/// Runs the SMMLA tile over packed Q6_K rows when the stage is on, filling
+/// `out` `[rows][T]`. Returns whether it ran.
+pub(crate) fn q6k_tile_tokens<const T: usize>(
+    p: &PackedW,
+    q: &[crate::q8k::Q8K],
+    out: &mut [[f32; T]],
+) -> bool {
+    if !crate::q8k::smmla_enabled()
+        || p.ty() != crate::quant::GgmlType::Q6K
+        || T == 0
+        || T % 8 != 0
+        || p.rows() % 8 != 0
+    {
+        return false;
+    }
+    out.par_chunks_mut(8).enumerate().for_each(|(g, o8)| {
+        with_scratch(8 * T, |tile| {
+            crate::q8k::dot_q6_k_q8_k_tile8(p.rows_from(g * 8), q, T, tile)
+                .expect("checked tile shapes");
+            for (r, row) in o8.iter_mut().enumerate() {
+                row.copy_from_slice(&tile[r * T..(r + 1) * T]);
+            }
+        });
+    });
+    true
 }
 
 impl Proj {

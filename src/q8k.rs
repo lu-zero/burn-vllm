@@ -901,6 +901,100 @@ mod neon {
         }
     }
 
+    /// i8mm support for [`q6_k_tile8`].
+    #[inline]
+    pub(super) fn i8mm_available() -> bool {
+        std::arch::is_aarch64_feature_detected!("i8mm")
+    }
+
+    /// SMMLA wrapper (the `vmmlaq_s32` intrinsic is nightly-gated).
+    #[inline(always)]
+    unsafe fn smmla(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        unsafe {
+            std::arch::asm!(
+                ".arch_extension i8mm",
+                "smmla {acc}.4s, {a}.16b, {b}.16b",
+                a = in(vreg) a,
+                b = in(vreg) b,
+                acc = inout(vreg) acc,
+            );
+        }
+        acc
+    }
+
+    /// Eight Q6_K rows against `n` tokens (a multiple of 8) as 8x8 SMMLA
+    /// tiles; `out` is row-major `[8][n]` and must be zeroed by the caller.
+    ///
+    /// The integer products and their sums are exact. The f32 tail is one
+    /// `d * qd * total` per block and output, where [`q6_k_row_multi`] splits
+    /// the block into eight per-residue lanes and multiplies each by `d * qd`
+    /// before summing - so the outputs are close but not bit-identical.
+    pub(super) unsafe fn q6_k_tile8(w: &[u8], q: &[Q8K], n: usize, out: &mut [f32]) {
+        unsafe {
+            let nb = q.len() / n;
+            let rb = nb * Q6_K_SIZE;
+            let mut wi = [[0i8; QK_K]; 8];
+            for bi in 0..nb {
+                for (r, row) in wi.iter_mut().enumerate() {
+                    q6_k_unpack(w.as_ptr().add(r * rb + bi * Q6_K_SIZE), row);
+                }
+                let d: [f32; 8] = std::array::from_fn(|r| f16_at(w, r * rb + bi * Q6_K_SIZE + 208));
+                for tt in 0..n / 8 {
+                    let qd: [f32; 8] = std::array::from_fn(|t| q[(tt * 8 + t) * nb + bi].d);
+                    let mut acc = [vdupq_n_s32(0); 16];
+                    for grp in 0..16 {
+                        let mut tile = [vdupq_n_s32(0); 16];
+                        for half in 0..2 {
+                            let k0 = grp * 16 + half * 8;
+                            let ap: [int8x16_t; 4] = std::array::from_fn(|tp| {
+                                vcombine_s8(
+                                    vld1_s8(q[(tt * 8 + 2 * tp) * nb + bi].qs.as_ptr().add(k0)),
+                                    vld1_s8(q[(tt * 8 + 2 * tp + 1) * nb + bi].qs.as_ptr().add(k0)),
+                                )
+                            });
+                            let bp: [int8x16_t; 4] = std::array::from_fn(|rp| {
+                                vcombine_s8(
+                                    vld1_s8(wi[2 * rp].as_ptr().add(k0)),
+                                    vld1_s8(wi[2 * rp + 1].as_ptr().add(k0)),
+                                )
+                            });
+                            for rp in 0..4 {
+                                for tp in 0..4 {
+                                    tile[rp * 4 + tp] = smmla(tile[rp * 4 + tp], ap[tp], bp[rp]);
+                                }
+                            }
+                        }
+                        for rp in 0..4 {
+                            let s0 = *w.get_unchecked((2 * rp) * rb + bi * Q6_K_SIZE + 192 + grp)
+                                as i8 as i32;
+                            let s1 = *w
+                                .get_unchecked((2 * rp + 1) * rb + bi * Q6_K_SIZE + 192 + grp)
+                                as i8 as i32;
+                            let scv = vld1q_s32([s0, s1, s0, s1].as_ptr());
+                            for tp in 0..4 {
+                                acc[rp * 4 + tp] =
+                                    vaddq_s32(acc[rp * 4 + tp], vmulq_s32(tile[rp * 4 + tp], scv));
+                            }
+                        }
+                    }
+                    for rp in 0..4 {
+                        for tp in 0..4 {
+                            let mut lanes = [0i32; 4];
+                            vst1q_s32(lanes.as_mut_ptr(), acc[rp * 4 + tp]);
+                            for (l, &v) in lanes.iter().enumerate() {
+                                let r = 2 * rp + l % 2;
+                                let t = tt * 8 + 2 * tp + l / 2;
+                                let dq =
+                                    f16_at(w, r * rb + bi * Q6_K_SIZE + 208) * q[t * nb + bi].d;
+                                *out.get_unchecked_mut(r * n + t) += dq * v as f32;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Unpack one Q4_K block's 4-bit weights (8 groups of 32, `a[g]`) and
     /// scales/mins.
     #[target_feature(enable = "neon")]
@@ -1210,6 +1304,51 @@ pub fn dot_q6_k_q8_k_row_multi(
         let nb = q.len() / n;
         for ti in 0..n {
             out[ti] = dot_q6_k_q8_k_row(w, &q[ti * nb..(ti + 1) * nb])?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the SMMLA tile is used for the packed Q8_K dense rows
+/// (`NEMO_SMMLA=1`, an approximate opt-in stage).
+pub fn smmla_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NEMO_SMMLA").as_deref() == Ok("1"))
+}
+
+/// Eight Q6_K rows against `n` tokens (a multiple of 8) through an i8mm
+/// SMMLA tile; `out` is row-major `[8][n]`.
+///
+/// Approximate: the integer sums are exact but the f32 tail is grouped per
+/// block instead of per eight k-residue lanes. Falls back to the per-row
+/// kernel off aarch64 or without i8mm.
+pub fn dot_q6_k_q8_k_tile8(w: &[u8], q: &[Q8K], n: usize, out: &mut [f32]) -> Result<()> {
+    if n == 0 || n % 8 != 0 || !q.len().is_multiple_of(n) || out.len() < 8 * n {
+        bail!("bad Q6_K tile shape");
+    }
+    let nb = q.len() / n;
+    if w.len() < 8 * nb * Q6_K_SIZE {
+        bail!(
+            "Q6_K tile needs {} bytes, got {}",
+            8 * nb * Q6_K_SIZE,
+            w.len()
+        );
+    }
+    out[..8 * n].fill(0.0);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if neon::i8mm_available() {
+            // SAFETY: i8mm was detected and the shapes were checked above.
+            unsafe { neon::q6_k_tile8(w, q, n, out) };
+            return Ok(());
+        }
+    }
+    let mut scratch = vec![0.0f32; 8 * n];
+    let mut row = vec![0.0f32; n];
+    for r in 0..8 {
+        dot_q6_k_q8_k_row_multi(&w[r * nb * Q6_K_SIZE..], q, n, &mut row, &mut scratch)?;
+        for (t, &v) in row.iter().enumerate() {
+            out[r * n + t] = v;
         }
     }
     Ok(())
@@ -2444,6 +2583,40 @@ mod tests {
                 let ok = (out[ti].is_nan() && want.is_nan())
                     || (out[ti] - want).abs() <= 1e-4 * want.abs().max(1.0);
                 assert!(ok, "case {case} token {ti}: {} vs {want}", out[ti]);
+            }
+        }
+    }
+    #[test]
+    fn q6k_tile8_is_close_to_row_multi() {
+        let mut st = 13u64;
+        let mut next = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (st >> 33) as u8
+        };
+        let rows: Vec<Vec<u8>> = (0..8)
+            .map(|_| (0..Q6_K_SIZE).map(|_| next()).collect())
+            .collect();
+        let acts: Vec<Q8K> = (0..8)
+            .map(|_| {
+                let x: Vec<f32> = (0..QK_K).map(|_| next() as f32 / 255.0 - 0.5).collect();
+                quantize_q8_k_blocks(&x).unwrap()[0]
+            })
+            .collect();
+        let mut want = [[0f32; 8]; 8];
+        for r in 0..8 {
+            let mut out = [0f32; 8];
+            let mut scratch = [0f32; 64];
+            dot_q6_k_q8_k_row_multi(&rows[r], &acts, 8, &mut out, &mut scratch).unwrap();
+            want[r] = out;
+        }
+        let flat: Vec<u8> = rows.concat();
+        let mut got = vec![0f32; 64];
+        dot_q6_k_q8_k_tile8(&flat, &acts, 8, &mut got).unwrap();
+        for r in 0..8 {
+            for t in 0..8 {
+                let g = got[r * 8 + t];
+                let rel = (g - want[r][t]).abs() / want[r][t].abs().max(1e-3);
+                assert!(rel < 1e-3, "r{r} t{t}: {g} vs {} ({rel})", want[r][t]);
             }
         }
     }

@@ -119,6 +119,9 @@ impl Fp8Proj {
                 if gdp::packed_q8k() && gdp::has_q8k_kernel(p.ty()) {
                     let q = gdp::q8k_blocks(xs).expect("Q8_K blocks");
                     let mut out = vec![[0.0f32; T]; rows];
+                    if gdp::q6k_tile_tokens(p, &q, &mut out) {
+                        return Ok(std::array::from_fn(|t| out.iter().map(|a| a[t]).collect()));
+                    }
                     out.par_iter_mut().enumerate().for_each(|(r, o)| {
                         gdp::with_scratch(9 * T, |s| {
                             let (lanes, obuf) = s.split_at_mut(8 * T);
