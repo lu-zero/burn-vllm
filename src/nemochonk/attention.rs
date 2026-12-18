@@ -93,6 +93,16 @@ impl AttnProj {
     fn matvec(&self, x: &[f32], out: &mut [f32]) {
         match self {
             AttnProj::F32(w) => matvec(w, x.len(), x, out),
+            AttnProj::Packed(p) if gdp::packed_q8k() && gdp::has_q8k_kernel(p.ty()) => {
+                let q = crate::q8k::quantize_q8_k_blocks(x).expect("K-quant row width");
+                out.par_iter_mut().enumerate().for_each(|(r, o)| {
+                    gdp::with_scratch(9, |s| {
+                        let (lanes, obuf) = s.split_at_mut(8);
+                        gdp::kquant_row_multi(p.ty(), p.row(r), &q, 1, &mut obuf[..1], lanes);
+                        *o = obuf[0];
+                    });
+                });
+            }
             AttnProj::Packed(p) => match p.mode() {
                 PackedMode::Q8 => {
                     let qx = crate::cpu_moe::QuantX::from_f32(x);
@@ -116,6 +126,18 @@ impl AttnProj {
     fn matvec_tokens<const T: usize>(&self, xs: &[&[f32]; T]) -> [Vec<f32>; T] {
         match self {
             AttnProj::F32(w) => matvec_batch(w, xs[0].len(), xs),
+            AttnProj::Packed(p) if gdp::packed_q8k() && gdp::has_q8k_kernel(p.ty()) => {
+                let q = gdp::q8k_blocks(xs).expect("Q8_K blocks");
+                let mut out = vec![[0.0f32; T]; p.rows()];
+                out.par_iter_mut().enumerate().for_each(|(r, o)| {
+                    gdp::with_scratch(9 * T, |s| {
+                        let (lanes, obuf) = s.split_at_mut(8 * T);
+                        gdp::kquant_row_multi(p.ty(), p.row(r), &q, T, &mut obuf[..T], lanes);
+                        o.copy_from_slice(&obuf[..T]);
+                    });
+                });
+                std::array::from_fn(|t| out.iter().map(|a| a[t]).collect())
+            }
             AttnProj::Packed(p) => {
                 let mut out = vec![[0.0f32; T]; p.rows()];
                 match p.mode() {
