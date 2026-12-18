@@ -183,8 +183,6 @@ pub fn forward_split(
     shared: &[f32],
 ) -> Result<Vec<f32>> {
     let dim = cfg.dim;
-    let n = cfg.n_experts;
-    let hidden = cfg.expert_hidden;
     let latent = cfg.expert_latent;
     ensure!(dim > 0, "nemochonk MoE: dim must be non-zero");
     for (name, x) in [("routed", routed), ("shared", shared)] {
@@ -194,6 +192,25 @@ pub fn forward_split(
             x.len()
         );
     }
+    check_moe(cfg, w)?;
+
+    let (ids, weights) = w.route(cfg, routed)?;
+    let mut xl = vec![0.0f32; latent];
+    matvec(&w.down, dim, routed, &mut xl);
+    let mut y = expert_mix(cfg, w, &ids, &weights, &xl)?;
+    let sy = shared_expert(cfg, w, shared)?;
+    for (o, v) in y.iter_mut().zip(&sy) {
+        *o += v;
+    }
+    Ok(y)
+}
+
+/// Shape contract shared by the single-token and grouped MoE forwards.
+fn check_moe(cfg: &NemoConfig, w: &MoeW) -> Result<()> {
+    let dim = cfg.dim;
+    let n = cfg.n_experts;
+    let hidden = cfg.expert_hidden;
+    let latent = cfg.expert_latent;
     ensure!(
         hidden > 0 && latent > 0,
         "nemochonk MoE: expert width and latent width must be non-zero"
@@ -251,21 +268,12 @@ pub fn forward_split(
         w.shared_qs2.len(),
         dim * (hidden / fp8::BLOCK),
     )?;
-
-    let (ids, weights) = w.route(cfg, routed)?;
-    let mut xl = vec![0.0f32; latent];
-    matvec(&w.down, dim, routed, &mut xl);
-    let mut y = expert_mix(cfg, w, &ids, &weights, &xl)?;
-    let sy = shared_expert(cfg, w, shared)?;
-    for (o, v) in y.iter_mut().zip(&sy) {
-        *o += v;
-    }
-    Ok(y)
+    Ok(())
 }
 
-/// `T` tokens through one MoE block: the latent down projection and the shared
-/// expert read each weight row once for all tokens, the routing and the routed
-/// experts stay per token.
+/// `T` tokens through one MoE block: the router, the selected experts and every
+/// shared projection run as one flat task space per stage, and each token keeps
+/// its own accumulator order.
 pub fn forward_split_batch<const T: usize>(
     cfg: &NemoConfig,
     w: &MoeW,
@@ -274,6 +282,7 @@ pub fn forward_split_batch<const T: usize>(
 ) -> Result<[Vec<f32>; T]> {
     let dim = cfg.dim;
     let hidden = cfg.expert_hidden;
+    let latent = cfg.expert_latent;
     for (i, x) in routeds.iter().enumerate() {
         ensure!(
             x.len() == dim,
@@ -288,15 +297,80 @@ pub fn forward_split_batch<const T: usize>(
             x.len()
         );
     }
-    let routes: Vec<([u32; TOPK], [f32; TOPK])> = routeds
-        .iter()
-        .map(|x| w.route(cfg, x))
-        .collect::<Result<_>>()?;
-    let xls = matvec_tokens(&w.down, dim, routeds);
-    let mut ys: [Vec<f32>; T] = std::array::from_fn(|_| Vec::new());
-    for (t, (ids, weights)) in routes.iter().enumerate() {
-        ys[t] = expert_mix(cfg, w, ids, weights, &xls[t])?;
+    check_moe(cfg, w)?;
+
+    // Router: one region for every expert row against every token.
+    let scores = router_scores(cfg, w, routeds);
+    let mut routes: Vec<([u32; TOPK], [f32; TOPK])> = Vec::with_capacity(T);
+    for score in &scores {
+        let mut select = score.clone();
+        for (s, b) in select.iter_mut().zip(&w.router_biases) {
+            *s += b;
+        }
+        routes.push(select_and_weight(cfg, &select, score)?);
     }
+    let selected: Vec<Vec<(usize, f32)>> = routes
+        .iter()
+        .map(|(ids, weights)| {
+            (0..TOPK)
+                .filter(|&k| weights[k] != 0.0)
+                .map(|k| (ids[k] as usize, weights[k]))
+                .collect()
+        })
+        .collect();
+
+    // Latent down projection, shared across tokens.
+    let xls = matvec_tokens(&w.down, dim, routeds);
+
+    // Routed experts: one flat (token, expert, row) space for the up stage.
+    let up_off = offsets(selected.iter().map(|s| s.len() * hidden));
+    let mut hiddens = vec![0.0f32; up_off[T]];
+    hiddens.par_chunks_mut(4).enumerate().for_each(|(g, out)| {
+        let idx = g * 4;
+        let t = up_off.partition_point(|&o| o <= idx) - 1;
+        let local = idx - up_off[t];
+        expert_up(
+            cfg,
+            &w.experts[selected[t][local / hidden].0],
+            &xls[t],
+            local % hidden,
+            out,
+        );
+    });
+    for v in &mut hiddens {
+        *v = srelu(*v);
+    }
+    let down_off = offsets(selected.iter().map(|s| s.len() * latent));
+    let mut outs = vec![0.0f32; down_off[T]];
+    outs.par_chunks_mut(4).enumerate().for_each(|(g, out)| {
+        let idx = g * 4;
+        let t = down_off.partition_point(|&o| o <= idx) - 1;
+        let local = idx - down_off[t];
+        let k = local / latent;
+        expert_down(
+            cfg,
+            &w.experts[selected[t][k].0],
+            &hiddens[up_off[t] + k * hidden..][..hidden],
+            local % latent,
+            out,
+        );
+    });
+    let yrs: Vec<Vec<f32>> = (0..T)
+        .map(|t| {
+            let mut routed = vec![0.0f32; latent];
+            for (k, (_, weight)) in selected[t].iter().enumerate() {
+                for (o, v) in routed
+                    .iter_mut()
+                    .zip(&outs[down_off[t] + k * latent..][..latent])
+                {
+                    *o += weight * v;
+                }
+            }
+            rms_norm(&routed, &w.routed_norm, cfg.norm_eps)
+        })
+        .collect::<Result<_>>()?;
+    let yrefs: [&[f32]; T] = std::array::from_fn(|t| yrs[t].as_slice());
+    let mut ys = matvec_tokens(&w.up, latent, &yrefs);
 
     let mut shs = fp8::block_matmul_tokens(&w.shared_w1, &w.shared_qs1, hidden, dim, shareds)?;
     for sh in &mut shs {
@@ -312,6 +386,40 @@ pub fn forward_split_batch<const T: usize>(
         }
     }
     Ok(ys)
+}
+
+/// Exclusive prefix sums of `lens` plus the total.
+fn offsets(lens: impl Iterator<Item = usize> + Clone) -> Vec<usize> {
+    let mut v: Vec<usize> = lens.clone().collect();
+    let mut sum = 0;
+    for x in &mut v {
+        let cur = *x;
+        *x = sum;
+        sum += cur;
+    }
+    v.push(sum);
+    v
+}
+
+/// Router sigmoid scores `[T][n_experts]`, one region over the gate rows.
+fn router_scores<const T: usize>(cfg: &NemoConfig, w: &MoeW, xs: &[&[f32]; T]) -> [Vec<f32>; T] {
+    let n = cfg.n_experts;
+    let dim = cfg.dim;
+    let mut out = vec![[0.0f32; T]; n];
+    out.par_iter_mut().enumerate().for_each(|(e, o)| {
+        let row = &w.gate[e * dim..(e + 1) * dim];
+        let mut a = [0.0f32; T];
+        for (j, &wj) in row.iter().enumerate() {
+            for (t, x) in xs.iter().enumerate() {
+                a[t] += wj * x[j];
+            }
+        }
+        for v in a.iter_mut() {
+            *v = sigmoid(*v);
+        }
+        *o = a;
+    });
+    std::array::from_fn(|t| out.iter().map(|a| a[t]).collect())
 }
 
 /// The routed half of a MoE block from the latent input `xl`: every selected
