@@ -730,21 +730,20 @@ pub(crate) fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R 
 
 /// Runs the 8x8 SMMLA tile over packed Q6_K rows when the stage applies,
 /// filling `out` `[rows][T]` row-major. Returns whether it ran.
-fn q6k_tile_into<const T: usize>(p: &PackedW, q: &[crate::q8k::Q8K], out: &mut [[f32; T]]) -> bool {
-    if !crate::q8k::smmla_enabled()
-        || p.ty != crate::quant::GgmlType::Q6K
-        || T == 0
-        || T % 8 != 0
-        || p.rows % 8 != 0
-    {
+fn tile_into<const T: usize>(p: &PackedW, q: &[crate::q8k::Q8K], out: &mut [[f32; T]]) -> bool {
+    if !crate::q8k::smmla_enabled() || T == 0 || T % 8 != 0 || p.rows % 8 != 0 {
         return false;
     }
+    let tile = match p.ty {
+        crate::quant::GgmlType::Q6K => crate::q8k::dot_q6_k_q8_k_tile8,
+        crate::quant::GgmlType::Q5K => crate::q8k::dot_q5_k_q8_k_tile8,
+        _ => return false,
+    };
     out.par_chunks_mut(8).enumerate().for_each(|(g, o8)| {
-        with_scratch(8 * T, |tile| {
-            crate::q8k::dot_q6_k_q8_k_tile8(p.rows_from(g * 8), q, T, tile)
-                .expect("checked tile shapes");
+        with_scratch(8 * T, |tile_buf| {
+            tile(p.rows_from(g * 8), q, T, tile_buf).expect("checked tile shapes");
             for (r, row) in o8.iter_mut().enumerate() {
-                row.copy_from_slice(&tile[r * T..(r + 1) * T]);
+                row.copy_from_slice(&tile_buf[r * T..(r + 1) * T]);
             }
         });
     });
@@ -775,7 +774,7 @@ fn packed_tokens_q<const T: usize>(p: &PackedW, q: &[crate::q8k::Q8K]) -> Option
         return None;
     }
     let mut out = vec![[0.0f32; T]; p.rows];
-    if !q6k_tile_into(p, q, &mut out) {
+    if !tile_into(p, q, &mut out) {
         out.par_iter_mut().enumerate().for_each(|(r, o)| {
             with_scratch(9 * T, |s| {
                 let (lanes, obuf) = s.split_at_mut(8 * T);

@@ -1194,6 +1194,160 @@ mod neon {
         }
     }
 
+    /// Unpack one Q5_K block to `a` (0..31 per element) with its 8 sub-block
+    /// scales and mins.
+    unsafe fn q5_k_unpack(
+        wp: *const u8,
+        a: &mut [i8; QK_K],
+        scales: &mut [u8; 8],
+        mins: &mut [u8; 8],
+    ) {
+        unsafe {
+            let (sc, mn) = unpack_scales(std::slice::from_raw_parts(wp.add(4), K_SCALE_SIZE));
+            scales.copy_from_slice(&sc[..8]);
+            *mins = mn;
+            let lo4 = vdupq_n_u8(0x0f);
+            let sixteen = vdupq_n_u8(16);
+            let h0 = vld1q_u8(wp.add(16));
+            let h1 = vld1q_u8(wp.add(32));
+            for j in 0..4usize {
+                let v0 = vld1q_u8(wp.add(48 + 32 * j));
+                let v1 = vld1q_u8(wp.add(48 + 32 * j + 16));
+                let bit = vdupq_n_u8(1u8 << (2 * j));
+                let a0 = vaddq_u8(vandq_u8(v0, lo4), vandq_u8(vtstq_u8(h0, bit), sixteen));
+                let a1 = vaddq_u8(vandq_u8(v1, lo4), vandq_u8(vtstq_u8(h1, bit), sixteen));
+                vst1q_s8(a.as_mut_ptr().add((2 * j) * 32), vreinterpretq_s8_u8(a0));
+                vst1q_s8(
+                    a.as_mut_ptr().add((2 * j) * 32 + 16),
+                    vreinterpretq_s8_u8(a1),
+                );
+                let bit = vdupq_n_u8(1u8 << (2 * j + 1));
+                let a0 = vaddq_u8(vshrq_n_u8(v0, 4), vandq_u8(vtstq_u8(h0, bit), sixteen));
+                let a1 = vaddq_u8(vshrq_n_u8(v1, 4), vandq_u8(vtstq_u8(h1, bit), sixteen));
+                vst1q_s8(
+                    a.as_mut_ptr().add((2 * j + 1) * 32),
+                    vreinterpretq_s8_u8(a0),
+                );
+                vst1q_s8(
+                    a.as_mut_ptr().add((2 * j + 1) * 32 + 16),
+                    vreinterpretq_s8_u8(a1),
+                );
+            }
+        }
+    }
+
+    /// Eight Q5_K rows against `n` tokens (a multiple of 8) as 8x8 SMMLA
+    /// tiles; `out` is row-major `[8][n]`, zeroed by the caller.
+    ///
+    /// The integer main dot is exact; the f32 tail is one `d * qd * total`
+    /// per block and output (the row kernel splits it into eight per-residue
+    /// lanes), and the `-dmin * qd * sum(mins * bsums)` term is the same
+    /// expression as the row kernel's.
+    pub(super) unsafe fn q5_k_tile8(w: &[u8], q: &[Q8K], n: usize, out: &mut [f32]) {
+        unsafe {
+            let nb = q.len() / n;
+            let rb = nb * Q5_K_SIZE;
+            let mut wi = [[0i8; QK_K]; 8];
+            let mut scales = [[0u8; 8]; 8];
+            let mut mins = [[0u8; 8]; 8];
+            for bi in 0..nb {
+                for r in 0..8 {
+                    q5_k_unpack(
+                        w.as_ptr().add(r * rb + bi * Q5_K_SIZE),
+                        &mut wi[r],
+                        &mut scales[r],
+                        &mut mins[r],
+                    );
+                }
+                let d: [f32; 8] = std::array::from_fn(|r| f16_at(w, r * rb + bi * Q5_K_SIZE));
+                let dmin: [f32; 8] =
+                    std::array::from_fn(|r| f16_at(w, r * rb + bi * Q5_K_SIZE + 2));
+                for tt in 0..n / 8 {
+                    let qd: [f32; 8] = std::array::from_fn(|t| q[(tt * 8 + t) * nb + bi].d);
+                    let mut acc = [vdupq_n_s32(0); 16];
+                    for sg in 0..8 {
+                        let mut tile = [vdupq_n_s32(0); 16];
+                        for chunk in 0..4 {
+                            let k0 = sg * 32 + chunk * 8;
+                            let ap: [int8x16_t; 4] = std::array::from_fn(|tp| {
+                                vcombine_s8(
+                                    vld1_s8(q[(tt * 8 + 2 * tp) * nb + bi].qs.as_ptr().add(k0)),
+                                    vld1_s8(q[(tt * 8 + 2 * tp + 1) * nb + bi].qs.as_ptr().add(k0)),
+                                )
+                            });
+                            let bp: [int8x16_t; 4] = std::array::from_fn(|rp| {
+                                vcombine_s8(
+                                    vld1_s8(wi[2 * rp].as_ptr().add(k0)),
+                                    vld1_s8(wi[2 * rp + 1].as_ptr().add(k0)),
+                                )
+                            });
+                            tile[0] = smmla(tile[0], ap[0], bp[0]);
+                            tile[1] = smmla(tile[1], ap[1], bp[0]);
+                            tile[2] = smmla(tile[2], ap[2], bp[0]);
+                            tile[3] = smmla(tile[3], ap[3], bp[0]);
+                            tile[4] = smmla(tile[4], ap[0], bp[1]);
+                            tile[5] = smmla(tile[5], ap[1], bp[1]);
+                            tile[6] = smmla(tile[6], ap[2], bp[1]);
+                            tile[7] = smmla(tile[7], ap[3], bp[1]);
+                            tile[8] = smmla(tile[8], ap[0], bp[2]);
+                            tile[9] = smmla(tile[9], ap[1], bp[2]);
+                            tile[10] = smmla(tile[10], ap[2], bp[2]);
+                            tile[11] = smmla(tile[11], ap[3], bp[2]);
+                            tile[12] = smmla(tile[12], ap[0], bp[3]);
+                            tile[13] = smmla(tile[13], ap[1], bp[3]);
+                            tile[14] = smmla(tile[14], ap[2], bp[3]);
+                            tile[15] = smmla(tile[15], ap[3], bp[3]);
+                        }
+                        let scv: [int32x4_t; 4] = std::array::from_fn(|rp| {
+                            let s0 = scales[2 * rp][sg] as i32;
+                            let s1 = scales[2 * rp + 1][sg] as i32;
+                            vld1q_s32([s0, s1, s0, s1].as_ptr())
+                        });
+                        acc[0] = vmlaq_s32(acc[0], tile[0], scv[0]);
+                        acc[1] = vmlaq_s32(acc[1], tile[1], scv[0]);
+                        acc[2] = vmlaq_s32(acc[2], tile[2], scv[0]);
+                        acc[3] = vmlaq_s32(acc[3], tile[3], scv[0]);
+                        acc[4] = vmlaq_s32(acc[4], tile[4], scv[1]);
+                        acc[5] = vmlaq_s32(acc[5], tile[5], scv[1]);
+                        acc[6] = vmlaq_s32(acc[6], tile[6], scv[1]);
+                        acc[7] = vmlaq_s32(acc[7], tile[7], scv[1]);
+                        acc[8] = vmlaq_s32(acc[8], tile[8], scv[2]);
+                        acc[9] = vmlaq_s32(acc[9], tile[9], scv[2]);
+                        acc[10] = vmlaq_s32(acc[10], tile[10], scv[2]);
+                        acc[11] = vmlaq_s32(acc[11], tile[11], scv[2]);
+                        acc[12] = vmlaq_s32(acc[12], tile[12], scv[3]);
+                        acc[13] = vmlaq_s32(acc[13], tile[13], scv[3]);
+                        acc[14] = vmlaq_s32(acc[14], tile[14], scv[3]);
+                        acc[15] = vmlaq_s32(acc[15], tile[15], scv[3]);
+                    }
+                    // Min term: sum(mins[r] * bsum) per row and token, once.
+                    let bt: [[i32; 8]; 8] = std::array::from_fn(|t| {
+                        let qb = &q[(tt * 8 + t) * nb + bi];
+                        std::array::from_fn(|g| (qb.bsums[2 * g] + qb.bsums[2 * g + 1]) as i32)
+                    });
+                    for rp in 0..4 {
+                        for tp in 0..4 {
+                            let mut lanes = [0i32; 4];
+                            vst1q_s32(lanes.as_mut_ptr(), acc[rp * 4 + tp]);
+                            for (l, &v) in lanes.iter().enumerate() {
+                                let r = 2 * rp + l % 2;
+                                let tl = 2 * tp + l / 2;
+                                let t = tt * 8 + tl;
+                                let sumi: i32 = mins[r]
+                                    .iter()
+                                    .zip(&bt[tl])
+                                    .map(|(&m, &b)| m as i32 * b)
+                                    .sum();
+                                *out.get_unchecked_mut(r * n + t) +=
+                                    d[r] * qd[tl] * v as f32 - dmin[r] * qd[tl] * sumi as f32;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[target_feature(enable = "neon,dotprod")]
     pub(super) unsafe fn q5_k_row_multi_vdot(w: &[u8], q: &[Q8K], n: usize, out: &mut [f32]) {
         unsafe {
@@ -1370,6 +1524,44 @@ pub fn dot_q6_k_q8_k_tile8(w: &[u8], q: &[Q8K], n: usize, out: &mut [f32]) -> Re
     let mut row = vec![0.0f32; n];
     for r in 0..8 {
         dot_q6_k_q8_k_row_multi(&w[r * nb * Q6_K_SIZE..], q, n, &mut row, &mut scratch)?;
+        for (t, &v) in row.iter().enumerate() {
+            out[r * n + t] = v;
+        }
+    }
+    Ok(())
+}
+
+/// Eight Q5_K rows against `n` tokens (a multiple of 8) through an i8mm
+/// SMMLA tile; `out` is row-major `[8][n]`.
+///
+/// Approximate: the integer main dot is exact but the f32 tail is grouped per
+/// block instead of per eight k-residue lanes. Falls back to the per-row
+/// kernel off aarch64 or without i8mm.
+pub fn dot_q5_k_q8_k_tile8(w: &[u8], q: &[Q8K], n: usize, out: &mut [f32]) -> Result<()> {
+    if n == 0 || n % 8 != 0 || !q.len().is_multiple_of(n) || out.len() < 8 * n {
+        bail!("bad Q5_K tile shape");
+    }
+    let nb = q.len() / n;
+    if w.len() < 8 * nb * Q5_K_SIZE {
+        bail!(
+            "Q5_K tile needs {} bytes, got {}",
+            8 * nb * Q5_K_SIZE,
+            w.len()
+        );
+    }
+    out[..8 * n].fill(0.0);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if neon::i8mm_available() {
+            // SAFETY: i8mm was detected and the shapes were checked above.
+            unsafe { neon::q5_k_tile8(w, q, n, out) };
+            return Ok(());
+        }
+    }
+    let mut scratch = vec![0.0f32; 8 * n];
+    let mut row = vec![0.0f32; n];
+    for r in 0..8 {
+        dot_q5_k_q8_k_row_multi(&w[r * nb * Q5_K_SIZE..], q, n, &mut row, &mut scratch)?;
         for (t, &v) in row.iter().enumerate() {
             out[r * n + t] = v;
         }
@@ -2617,7 +2809,11 @@ mod tests {
             (st >> 33) as u8
         };
         let rows: Vec<Vec<u8>> = (0..8)
-            .map(|_| (0..Q6_K_SIZE).map(|_| next()).collect())
+            .map(|_| {
+                let mut row: Vec<u8> = (0..Q6_K_SIZE).map(|_| next()).collect();
+                row[208..210].copy_from_slice(&f16::from_f32(0.013).to_le_bytes());
+                row
+            })
             .collect();
         let acts: Vec<Q8K> = (0..8)
             .map(|_| {
@@ -2635,6 +2831,45 @@ mod tests {
         let flat: Vec<u8> = rows.concat();
         let mut got = vec![0f32; 64];
         dot_q6_k_q8_k_tile8(&flat, &acts, 8, &mut got).unwrap();
+        for r in 0..8 {
+            for t in 0..8 {
+                let g = got[r * 8 + t];
+                let rel = (g - want[r][t]).abs() / want[r][t].abs().max(1e-3);
+                assert!(rel < 1e-3, "r{r} t{t}: {g} vs {} ({rel})", want[r][t]);
+            }
+        }
+    }
+    #[test]
+    fn q5k_tile8_is_close_to_row_multi() {
+        let mut st = 17u64;
+        let mut next = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (st >> 33) as u8
+        };
+        let rows: Vec<Vec<u8>> = (0..8)
+            .map(|_| {
+                let mut row: Vec<u8> = (0..Q5_K_SIZE).map(|_| next()).collect();
+                row[0..2].copy_from_slice(&f16::from_f32(0.013).to_le_bytes());
+                row[2..4].copy_from_slice(&f16::from_f32(0.007).to_le_bytes());
+                row
+            })
+            .collect();
+        let acts: Vec<Q8K> = (0..8)
+            .map(|_| {
+                let x: Vec<f32> = (0..QK_K).map(|_| next() as f32 / 255.0 - 0.5).collect();
+                quantize_q8_k_blocks(&x).unwrap()[0]
+            })
+            .collect();
+        let mut want = [[0f32; 8]; 8];
+        for r in 0..8 {
+            let mut out = [0f32; 8];
+            let mut scratch = [0f32; 64];
+            dot_q5_k_q8_k_row_multi(&rows[r], &acts, 8, &mut out, &mut scratch).unwrap();
+            want[r] = out;
+        }
+        let flat: Vec<u8> = rows.concat();
+        let mut got = vec![0f32; 64];
+        dot_q5_k_q8_k_tile8(&flat, &acts, 8, &mut got).unwrap();
         for r in 0..8 {
             for t in 0..8 {
                 let g = got[r * 8 + t];
