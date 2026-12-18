@@ -690,27 +690,9 @@ impl Proj {
         g: usize,
         xs: &[&[f32]; T],
         qxs: &[crate::cpu_moe::QuantX],
-        qk: Option<&[crate::q8k::Q8K]>,
     ) -> [[f32; 4]; T] {
         match self {
             Proj::F32(w) => rows4_dot_tokens::<T>(w.group(g), xs),
-            Proj::Packed(p) if packed_q8k() && has_q8k_kernel(p.ty) => {
-                let q = qk.expect("Q8_K mode quantizes the activation");
-                let mut o = [[0.0f32; 4]; T];
-                with_scratch(9 * T, |s| {
-                    let (lanes, obuf) = s.split_at_mut(8 * T);
-                    for r in 0..4 {
-                        let row = g * 4 + r;
-                        if row < p.rows {
-                            kquant_row_multi(p.ty, p.row(row), q, T, &mut obuf[..T], lanes);
-                            for t in 0..T {
-                                o[t][r] = obuf[t];
-                            }
-                        }
-                    }
-                });
-                o
-            }
             Proj::Packed(p) => match p.mode {
                 PackedMode::Q8 => std::array::from_fn(|t| {
                     let mut o = [0.0f32; 4];
@@ -746,18 +728,14 @@ pub(crate) fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R 
     })
 }
 
-/// Runs the SMMLA tile over packed Q6_K rows when the stage is on, filling
-/// `out` `[rows][T]`. Returns whether it ran.
-pub(crate) fn q6k_tile_tokens<const T: usize>(
-    p: &PackedW,
-    q: &[crate::q8k::Q8K],
-    out: &mut [[f32; T]],
-) -> bool {
+/// Runs the 8x8 SMMLA tile over packed Q6_K rows when the stage applies,
+/// filling `out` `[rows][T]` row-major. Returns whether it ran.
+fn q6k_tile_into<const T: usize>(p: &PackedW, q: &[crate::q8k::Q8K], out: &mut [[f32; T]]) -> bool {
     if !crate::q8k::smmla_enabled()
-        || p.ty() != crate::quant::GgmlType::Q6K
+        || p.ty != crate::quant::GgmlType::Q6K
         || T == 0
         || T % 8 != 0
-        || p.rows() % 8 != 0
+        || p.rows % 8 != 0
     {
         return false;
     }
@@ -771,6 +749,42 @@ pub(crate) fn q6k_tile_tokens<const T: usize>(
         });
     });
     true
+}
+
+/// `T` activations through every row of a packed projection in token-major
+/// order, or `None` when the type has no Q8_K kernel.
+///
+/// This is the packed Q8_K entry point: the 8x8 SMMLA tile is tried first and
+/// the per-row kernel covers what the tile cannot (a type without a tile, `T`
+/// or the row count not a multiple of 8). Both fill the same row-major
+/// `[rows][T]` buffer, transposed to token-major once here.
+pub(crate) fn packed_tokens<const T: usize>(
+    p: &PackedW,
+    xs: &[&[f32]; T],
+) -> Option<[Vec<f32>; T]> {
+    if !packed_q8k() || !has_q8k_kernel(p.ty) || T == 0 {
+        return None;
+    }
+    packed_tokens_q(p, &q8k_blocks(xs)?)
+}
+
+/// [`packed_tokens`] with the activations already quantized, so a group of
+/// matrices over the same tokens quantizes once.
+fn packed_tokens_q<const T: usize>(p: &PackedW, q: &[crate::q8k::Q8K]) -> Option<[Vec<f32>; T]> {
+    if !has_q8k_kernel(p.ty) {
+        return None;
+    }
+    let mut out = vec![[0.0f32; T]; p.rows];
+    if !q6k_tile_into(p, q, &mut out) {
+        out.par_iter_mut().enumerate().for_each(|(r, o)| {
+            with_scratch(9 * T, |s| {
+                let (lanes, obuf) = s.split_at_mut(8 * T);
+                kquant_row_multi(p.ty, p.row(r), q, T, &mut obuf[..T], lanes);
+                o.copy_from_slice(&obuf[..T]);
+            });
+        });
+    }
+    Some(std::array::from_fn(|t| out.iter().map(|a| a[t]).collect()))
 }
 
 impl Proj {
@@ -788,6 +802,11 @@ impl Proj {
 
     /// `T` activations through every row, one region.
     pub fn matvec_tokens<const T: usize>(&self, xs: &[&[f32]; T]) -> [Vec<f32>; T] {
+        if let Proj::Packed(p) = self {
+            if let Some(ys) = packed_tokens(p, xs) {
+                return ys;
+            }
+        }
         let qxs: Vec<crate::cpu_moe::QuantX> = if self.needs_scratch() {
             Vec::new()
         } else {
@@ -797,9 +816,8 @@ impl Proj {
         };
         let groups = self.rows().div_ceil(4);
         let mut out = vec![[0.0f32; 4]; groups * T];
-        let qk = q8k_blocks(xs);
         out.par_chunks_mut(T).enumerate().for_each(|(g, chunk)| {
-            chunk.copy_from_slice(&self.group_dot_tokens::<T>(g, xs, &qxs, qk.as_deref()));
+            chunk.copy_from_slice(&self.group_dot_tokens::<T>(g, xs, &qxs));
         });
         std::array::from_fn(|t| {
             let mut v = vec![0.0f32; self.rows()];
@@ -836,6 +854,14 @@ impl Proj {
         ms: [&Proj; N],
         xs: &[&[f32]; T],
     ) -> [[Vec<f32>; T]; N] {
+        // A packed matrix with a Q8_K kernel leaves the group path whole, so
+        // the region below only carries the f32, Q8 and exact modes. The
+        // activations are quantized once for all of them.
+        let qk = q8k_blocks(xs);
+        let mut done: [Option<[Vec<f32>; T]>; N] = std::array::from_fn(|m| match ms[m] {
+            Proj::Packed(p) => qk.as_deref().and_then(|q| packed_tokens_q(p, q)),
+            Proj::F32(_) => None,
+        });
         let qxs: Vec<crate::cpu_moe::QuantX> = if ms[0].needs_scratch() {
             Vec::new()
         } else {
@@ -843,23 +869,29 @@ impl Proj {
                 .map(|x| crate::cpu_moe::QuantX::from_f32(x))
                 .collect()
         };
-        let groups: [usize; N] = std::array::from_fn(|m| ms[m].rows().div_ceil(4));
+        let groups: [usize; N] = std::array::from_fn(|m| {
+            if done[m].is_some() {
+                0
+            } else {
+                ms[m].rows().div_ceil(4)
+            }
+        });
         let offsets: [usize; N] = std::array::from_fn(|m| groups[..m].iter().sum());
         let total: usize = groups.iter().sum();
         let mut out = vec![[[0.0f32; 4]; T]; total];
-        let qk = q8k_blocks(xs);
         out.par_iter_mut().enumerate().for_each(|(idx, o)| {
             let m = offsets.iter().rposition(|&off| off <= idx).unwrap_or(0);
-            *o = ms[m].group_dot_tokens::<T>(idx - offsets[m], xs, &qxs, qk.as_deref());
+            *o = ms[m].group_dot_tokens::<T>(idx - offsets[m], xs, &qxs);
         });
-        std::array::from_fn(|m| {
-            std::array::from_fn(|t| {
+        std::array::from_fn(|m| match done[m].take() {
+            Some(v) => v,
+            None => std::array::from_fn(|t| {
                 let mut v = vec![0.0f32; ms[m].rows()];
                 for (r, slot) in v.iter_mut().enumerate() {
                     *slot = out[offsets[m] + r / 4][t][r % 4];
                 }
                 v
-            })
+            }),
         })
     }
 }
