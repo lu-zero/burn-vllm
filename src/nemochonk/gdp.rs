@@ -221,30 +221,74 @@ fn forward_state(
         .collect();
 
     // Every `(head, value index)` row is independent: decay, the three factors
-    // in ascending order, then the query read-out.
-    let mut o: Vec<f32> = st
-        .ssm
-        .par_chunks_mut(dk)
+    // in ascending order, then the query read-out. Four rows run interleaved so
+    // one row's fma latency is hidden by the other three; each row keeps its
+    // exact operation order, so the result is bit-identical.
+    let mut o: Vec<f32> = vec![0.0; st.ssm.len() / dk];
+    st.ssm
+        .par_chunks_mut(4 * dk)
         .enumerate()
-        .map(|(row, s)| {
-            let h = row / dv;
-            let e = row % dv;
-            let kh = h % nk;
-            for sv in s.iter_mut() {
-                *sv *= decay[h];
+        .map(|(g, s4)| {
+            let (s0, rest) = s4.split_at_mut(dk);
+            let (s1, rest) = rest.split_at_mut(dk);
+            let (s2, s3) = rest.split_at_mut(dk);
+            let mut rows = [s0, s1, s2, s3];
+            let mut hs = [0usize; 4];
+            let mut khs = [0usize; 4];
+            let mut es = [0usize; 4];
+            for r in 0..4 {
+                let row = g * 4 + r;
+                let h = row / dv;
+                hs[r] = h;
+                khs[r] = h % nk;
+                es[r] = row % dv;
+            }
+            for r in 0..4 {
+                let dcy = decay[hs[r]];
+                for sv in rows[r].iter_mut() {
+                    *sv *= dcy;
+                }
             }
             for i in 0..hh {
-                let f = kh * hh + i;
-                delta_update_row(
-                    s,
-                    &khat[f * dk..(f + 1) * dk],
-                    beta[h * hh + i],
-                    v[(h * hh + i) * dv + e],
-                );
+                let k: [&[f32]; 4] = std::array::from_fn(|r| {
+                    let f = khs[r] * hh + i;
+                    &khat[f * dk..(f + 1) * dk]
+                });
+                let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for j in 0..dk {
+                    a0 = rows[0][j].mul_add(k[0][j], a0);
+                    a1 = rows[1][j].mul_add(k[1][j], a1);
+                    a2 = rows[2][j].mul_add(k[2][j], a2);
+                    a3 = rows[3][j].mul_add(k[3][j], a3);
+                }
+                let coeff = [
+                    beta[hs[0] * hh + i] * (v[(hs[0] * hh + i) * dv + es[0]] - a0),
+                    beta[hs[1] * hh + i] * (v[(hs[1] * hh + i) * dv + es[1]] - a1),
+                    beta[hs[2] * hh + i] * (v[(hs[2] * hh + i) * dv + es[2]] - a2),
+                    beta[hs[3] * hh + i] * (v[(hs[3] * hh + i) * dv + es[3]] - a3),
+                ];
+                for j in 0..dk {
+                    rows[0][j] = k[0][j].mul_add(coeff[0], rows[0][j]);
+                    rows[1][j] = k[1][j].mul_add(coeff[1], rows[1][j]);
+                    rows[2][j] = k[2][j].mul_add(coeff[2], rows[2][j]);
+                    rows[3][j] = k[3][j].mul_add(coeff[3], rows[3][j]);
+                }
             }
-            dot(s, &qhat[kh * dk..(kh + 1) * dk])
+            let q: [&[f32]; 4] = std::array::from_fn(|r| &qhat[khs[r] * dk..(khs[r] + 1) * dk]);
+            let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for j in 0..dk {
+                a0 = rows[0][j].mul_add(q[0][j], a0);
+                a1 = rows[1][j].mul_add(q[1][j], a1);
+                a2 = rows[2][j].mul_add(q[2][j], a2);
+                a3 = rows[3][j].mul_add(q[3][j], a3);
+            }
+            [a0, a1, a2, a3]
         })
-        .collect();
+        .collect::<Vec<[f32; 4]>>()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .for_each(|(i, x)| o[i] = x);
     Ok(o)
 }
 
