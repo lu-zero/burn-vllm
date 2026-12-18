@@ -402,6 +402,50 @@ pub struct PackedScope {
     pub ffn: bool,
 }
 
+/// Whether packed rows use the Q8_K activation kernels
+/// (`NEMO_PACKED_Q8K=1`): one weight row decoded once for every token of a
+/// group instead of one quantized dot per token.
+pub fn packed_q8k() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NEMO_PACKED_Q8K").as_deref() == Ok("1"))
+}
+
+/// Whether a GGML type has a Q8_K multi-token row kernel here.
+pub(crate) fn has_q8k_kernel(ty: crate::quant::GgmlType) -> bool {
+    matches!(
+        ty,
+        crate::quant::GgmlType::Q4K | crate::quant::GgmlType::Q5K | crate::quant::GgmlType::Q6K
+    )
+}
+
+/// One K-quant weight row against `n` token-major Q8_K activation runs.
+pub(crate) fn kquant_row_multi(
+    ty: crate::quant::GgmlType,
+    row: &[u8],
+    q: &[crate::q8k::Q8K],
+    n: usize,
+    out: &mut [f32],
+    scratch: &mut [f32],
+) {
+    let r = match ty {
+        crate::quant::GgmlType::Q4K => crate::q8k::dot_q4_k_q8_k_row_multi(row, q, n, out, scratch),
+        crate::quant::GgmlType::Q5K => crate::q8k::dot_q5_k_q8_k_row_multi(row, q, n, out, scratch),
+        crate::quant::GgmlType::Q6K => crate::q8k::dot_q6_k_q8_k_row_multi(row, q, n, out, scratch),
+        _ => unreachable!("no Q8_K row kernel for this type"),
+    };
+    r.expect("K-quant multi row");
+}
+
+/// Token-major Q8_K blocks of a group of activations, or `None` when the Q8_K
+/// kernels are off.
+pub(crate) fn q8k_blocks<const T: usize>(xs: &[&[f32]; T]) -> Option<Vec<crate::q8k::Q8K>> {
+    if !packed_q8k() {
+        return None;
+    }
+    let flat: Vec<f32> = xs.iter().flat_map(|x| x.iter().copied()).collect();
+    Some(crate::q8k::quantize_q8_k_blocks(&flat).expect("K-quant row width"))
+}
+
 pub fn packed_scope() -> PackedScope {
     static SCOPE: std::sync::OnceLock<PackedScope> = std::sync::OnceLock::new();
     *SCOPE.get_or_init(|| {
@@ -501,11 +545,15 @@ impl PackedW {
         self.mode
     }
 
+    pub(crate) fn ty(&self) -> crate::quant::GgmlType {
+        self.ty
+    }
+
     fn row_bytes(&self) -> usize {
         self.data.len() / self.rows
     }
 
-    fn row(&self, r: usize) -> &[u8] {
+    pub(crate) fn row(&self, r: usize) -> &[u8] {
         &self.data[r * self.row_bytes()..][..self.row_bytes()]
     }
 
@@ -588,9 +636,30 @@ impl Proj {
         matches!(self, Proj::Packed(p) if p.mode == PackedMode::Exact)
     }
 
-    fn group_dot(&self, g: usize, x: &[f32], qx: Option<&crate::cpu_moe::QuantX>) -> [f32; 4] {
+    fn group_dot(
+        &self,
+        g: usize,
+        x: &[f32],
+        qx: Option<&crate::cpu_moe::QuantX>,
+        qk: Option<&[crate::q8k::Q8K]>,
+    ) -> [f32; 4] {
         match self {
             Proj::F32(w) => rows4_dot(w.group(g), x),
+            Proj::Packed(p) if packed_q8k() && has_q8k_kernel(p.ty) => {
+                let q = qk.expect("Q8_K mode quantizes the activation");
+                let mut o = [0.0f32; 4];
+                with_scratch(9, |s| {
+                    let (lanes, obuf) = s.split_at_mut(8);
+                    for (r, slot) in o.iter_mut().enumerate() {
+                        let row = g * 4 + r;
+                        if row < p.rows {
+                            kquant_row_multi(p.ty, p.row(row), q, 1, &mut obuf[..1], lanes);
+                            *slot = obuf[0];
+                        }
+                    }
+                });
+                o
+            }
             Proj::Packed(p) => match p.mode {
                 PackedMode::Q8 => {
                     let qx = qx.expect("Q8 mode quantizes the activation");
@@ -616,9 +685,27 @@ impl Proj {
         g: usize,
         xs: &[&[f32]; T],
         qxs: &[crate::cpu_moe::QuantX],
+        qk: Option<&[crate::q8k::Q8K]>,
     ) -> [[f32; 4]; T] {
         match self {
             Proj::F32(w) => rows4_dot_tokens::<T>(w.group(g), xs),
+            Proj::Packed(p) if packed_q8k() && has_q8k_kernel(p.ty) => {
+                let q = qk.expect("Q8_K mode quantizes the activation");
+                let mut o = [[0.0f32; 4]; T];
+                with_scratch(9 * T, |s| {
+                    let (lanes, obuf) = s.split_at_mut(8 * T);
+                    for r in 0..4 {
+                        let row = g * 4 + r;
+                        if row < p.rows {
+                            kquant_row_multi(p.ty, p.row(row), q, T, &mut obuf[..T], lanes);
+                            for t in 0..T {
+                                o[t][r] = obuf[t];
+                            }
+                        }
+                    }
+                });
+                o
+            }
             Proj::Packed(p) => match p.mode {
                 PackedMode::Q8 => std::array::from_fn(|t| {
                     let mut o = [0.0f32; 4];
@@ -659,8 +746,9 @@ impl Proj {
     pub fn matvec(&self, x: &[f32]) -> Vec<f32> {
         let qx = self.qx(x);
         let mut out = vec![0.0f32; self.rows()];
+        let qk = q8k_blocks::<1>(&[x]);
         out.par_chunks_mut(4).enumerate().for_each(|(g, o)| {
-            let got = self.group_dot(g, x, qx.as_ref());
+            let got = self.group_dot(g, x, qx.as_ref(), qk.as_deref());
             o.copy_from_slice(&got[..o.len()]);
         });
         out
@@ -677,8 +765,9 @@ impl Proj {
         };
         let groups = self.rows().div_ceil(4);
         let mut out = vec![[0.0f32; 4]; groups * T];
+        let qk = q8k_blocks(xs);
         out.par_chunks_mut(T).enumerate().for_each(|(g, chunk)| {
-            chunk.copy_from_slice(&self.group_dot_tokens::<T>(g, xs, &qxs));
+            chunk.copy_from_slice(&self.group_dot_tokens::<T>(g, xs, &qxs, qk.as_deref()));
         });
         std::array::from_fn(|t| {
             let mut v = vec![0.0f32; self.rows()];
@@ -696,9 +785,10 @@ impl Proj {
         let offsets: [usize; N] = std::array::from_fn(|m| groups[..m].iter().sum());
         let total: usize = groups.iter().sum();
         let mut out = vec![[0.0f32; 4]; total];
+        let qk = q8k_blocks::<1>(&[x]);
         out.par_iter_mut().enumerate().for_each(|(idx, o)| {
             let m = offsets.iter().rposition(|&off| off <= idx).unwrap_or(0);
-            *o = ms[m].group_dot(idx - offsets[m], x, qx.as_ref());
+            *o = ms[m].group_dot(idx - offsets[m], x, qx.as_ref(), qk.as_deref());
         });
         std::array::from_fn(|m| {
             let mut v = vec![0.0f32; ms[m].rows()];
@@ -725,9 +815,10 @@ impl Proj {
         let offsets: [usize; N] = std::array::from_fn(|m| groups[..m].iter().sum());
         let total: usize = groups.iter().sum();
         let mut out = vec![[[0.0f32; 4]; T]; total];
+        let qk = q8k_blocks(xs);
         out.par_iter_mut().enumerate().for_each(|(idx, o)| {
             let m = offsets.iter().rposition(|&off| off <= idx).unwrap_or(0);
-            *o = ms[m].group_dot_tokens::<T>(idx - offsets[m], xs, &qxs);
+            *o = ms[m].group_dot_tokens::<T>(idx - offsets[m], xs, &qxs, qk.as_deref());
         });
         std::array::from_fn(|m| {
             std::array::from_fn(|t| {

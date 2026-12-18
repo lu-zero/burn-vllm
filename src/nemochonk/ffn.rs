@@ -9,7 +9,7 @@ use rayon::prelude::*;
 
 use super::NemoConfig;
 use super::fp8;
-use super::gdp::{PackedMode, PackedW};
+use super::gdp::{self, PackedMode, PackedW};
 
 /// Clamp scale `s` of the squared-ReLU activation
 /// (`squared_relu_tanh_clamp_scale`, 16).
@@ -84,6 +84,17 @@ impl Fp8Proj {
         match self {
             Fp8Proj::F32 { w, qs } => fp8::block_matvec(w, qs, rows, cols, x, out),
             Fp8Proj::Packed(p) => {
+                if gdp::packed_q8k() && gdp::has_q8k_kernel(p.ty()) {
+                    let q = crate::q8k::quantize_q8_k_blocks(x).expect("K-quant row width");
+                    op_rows(out, |r, o| {
+                        gdp::with_scratch(9, |s| {
+                            let (lanes, obuf) = s.split_at_mut(8);
+                            gdp::kquant_row_multi(p.ty(), p.row(r), &q, 1, &mut obuf[..1], lanes);
+                            *o = obuf[0];
+                        });
+                    });
+                    return Ok(());
+                }
                 ensure!(
                     p.mode() == PackedMode::Q8,
                     "nemochonk: exact packing is not supported for FP8-blocked rows"
@@ -105,6 +116,18 @@ impl Fp8Proj {
         match self {
             Fp8Proj::F32 { w, qs } => fp8::block_matmul_tokens(w, qs, rows, cols, xs),
             Fp8Proj::Packed(p) => {
+                if gdp::packed_q8k() && gdp::has_q8k_kernel(p.ty()) {
+                    let q = gdp::q8k_blocks(xs).expect("Q8_K blocks");
+                    let mut out = vec![[0.0f32; T]; rows];
+                    out.par_iter_mut().enumerate().for_each(|(r, o)| {
+                        gdp::with_scratch(9 * T, |s| {
+                            let (lanes, obuf) = s.split_at_mut(8 * T);
+                            gdp::kquant_row_multi(p.ty(), p.row(r), &q, T, &mut obuf[..T], lanes);
+                            o.copy_from_slice(&obuf[..T]);
+                        });
+                    });
+                    return Ok(std::array::from_fn(|t| out.iter().map(|a| a[t]).collect()));
+                }
                 ensure!(
                     p.mode() == PackedMode::Q8,
                     "nemochonk: exact packing is not supported for FP8-blocked rows"
