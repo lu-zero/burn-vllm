@@ -24,6 +24,7 @@ use anyhow::{Result, ensure};
 use lm_loader::gguf::TensorSession;
 use lm_loader::{Gguf, LayerSlot, NemoChonkGguf, SlotKind};
 
+use crate::nemochonk::gdp::Rows4;
 use crate::nemochonk::moe::ExpertW;
 use crate::nemochonk::{AttnW, FfnW, GdpW, IndexerW, MoeW, NemoConfig, fp8, moe, mxfp4};
 
@@ -245,20 +246,32 @@ fn load_gdp(s: &mut TensorSession<'_>, p: &str, cfg: &NemoConfig) -> Result<GdpW
     let vw = hh * nh * dv;
     let ow = nh * dv;
 
-    let wq = f32_tensor(s, &format!("{p}attn_q.weight"), qw * dim)?;
-    let wk = head_major(
-        f32_tensor(s, &format!("{p}attn_k.weight"), kw * dim)?,
-        dk,
-        nk,
-        hh,
+    let wq = Rows4::from_rows(
+        qw,
         dim,
+        f32_tensor(s, &format!("{p}attn_q.weight"), qw * dim)?,
     );
-    let wv = head_major(
-        f32_tensor(s, &format!("{p}attn_v.weight"), vw * dim)?,
-        dv,
-        nh,
-        hh,
+    let wk = Rows4::from_rows(
+        kw,
         dim,
+        head_major(
+            f32_tensor(s, &format!("{p}attn_k.weight"), kw * dim)?,
+            dk,
+            nk,
+            hh,
+            dim,
+        ),
+    );
+    let wv = Rows4::from_rows(
+        vw,
+        dim,
+        head_major(
+            f32_tensor(s, &format!("{p}attn_v.weight"), vw * dim)?,
+            dv,
+            nh,
+            hh,
+            dim,
+        ),
     );
 
     let conv = f32_tensor(s, &format!("{p}ssm_conv1d.weight"), (qw + kw + vw) * k)?;
@@ -295,8 +308,16 @@ fn load_gdp(s: &mut TensorSession<'_>, p: &str, cfg: &NemoConfig) -> Result<GdpW
             dim,
         ),
         o_norm: f32_tensor(s, &format!("{p}ssm_norm.weight"), ow)?,
-        wo_gate: f32_tensor(s, &format!("{p}attn_gate.weight"), ow * dim)?,
-        wo: f32_tensor(s, &format!("{p}attn_output.weight"), dim * ow)?,
+        wo_gate: Rows4::from_rows(
+            ow,
+            dim,
+            f32_tensor(s, &format!("{p}attn_gate.weight"), ow * dim)?,
+        ),
+        wo: Rows4::from_rows(
+            dim,
+            ow,
+            f32_tensor(s, &format!("{p}attn_output.weight"), dim * ow)?,
+        ),
     })
 }
 

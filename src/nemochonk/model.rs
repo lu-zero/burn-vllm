@@ -43,6 +43,7 @@ use lm_loader::{
 };
 use rayon::prelude::*;
 
+use super::gdp::Rows4;
 use super::moe::ExpertW;
 use super::mtp::{MtpState, SpecTarget, Verify};
 use super::{
@@ -1029,9 +1030,21 @@ fn load_gdp(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Result<Gd
     let vw = hh * nh * dv;
     let ow = nh * dv;
     Ok(GdpW {
-        wq: f32_tensor(reader, &format!("{p}attention.wq.weight"), qw * d)?,
-        wk: f32_tensor(reader, &format!("{p}attention.wk.weight"), kw * d)?,
-        wv: f32_tensor(reader, &format!("{p}attention.wv.weight"), vw * d)?,
+        wq: Rows4::from_rows(
+            qw,
+            d,
+            f32_tensor(reader, &format!("{p}attention.wq.weight"), qw * d)?,
+        ),
+        wk: Rows4::from_rows(
+            kw,
+            d,
+            f32_tensor(reader, &format!("{p}attention.wk.weight"), kw * d)?,
+        ),
+        wv: Rows4::from_rows(
+            vw,
+            d,
+            f32_tensor(reader, &format!("{p}attention.wv.weight"), vw * d)?,
+        ),
         conv_q: f32_tensor(reader, &format!("{p}attention.q_conv1d.weight"), qw * k)?,
         conv_k: f32_tensor(reader, &format!("{p}attention.k_conv1d.weight"), kw * k)?,
         conv_v: f32_tensor(reader, &format!("{p}attention.v_conv1d.weight"), vw * k)?,
@@ -1040,8 +1053,16 @@ fn load_gdp(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Result<Gd
         dt_bias: f32_tensor(reader, &format!("{p}attention.decay.dt_bias"), nh)?,
         w_beta: f32_tensor(reader, &format!("{p}attention.w_beta.weight"), hh * nh * d)?,
         o_norm: f32_tensor(reader, &format!("{p}attention.o_norm.weight"), ow)?,
-        wo_gate: f32_tensor(reader, &format!("{p}attention.wo_gate.weight"), ow * d)?,
-        wo: f32_tensor(reader, &format!("{p}attention.wo.weight"), d * ow)?,
+        wo_gate: Rows4::from_rows(
+            ow,
+            d,
+            f32_tensor(reader, &format!("{p}attention.wo_gate.weight"), ow * d)?,
+        ),
+        wo: Rows4::from_rows(
+            d,
+            ow,
+            f32_tensor(reader, &format!("{p}attention.wo.weight"), d * ow)?,
+        ),
     })
 }
 
