@@ -299,10 +299,10 @@ fn proj(
     cols: usize,
     permute: Option<(usize, usize, usize)>,
 ) -> Result<Proj> {
-    if gdp::packed_enabled() {
+    if let Some(mode) = gdp::packed_mode() {
         let info = s.take(name)?;
         let data = s.gguf().read_tensor_all(info)?.into_owned();
-        let mut w = PackedW::new(info.ty, data, rows, cols);
+        let mut w = PackedW::new(info.ty, data, rows, cols, mode);
         if let Some((rows_per_head, heads, hh)) = permute {
             w = w.permute_blocks(rows_per_head, heads, hh);
         }

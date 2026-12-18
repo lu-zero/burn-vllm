@@ -367,12 +367,29 @@ impl Rows4 {
     }
 }
 
-/// Whether dense GDP projections stay in their GGUF block encoding
-/// (`NEMO_PACKED=1`). Prototype switch: the packed dot uses the quantized
-/// activation kernels, so its logits differ from the exact path.
+/// How a packed projection is dotted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackedMode {
+    /// Quantized-activation kernels (`NEMO_PACKED=1`): fast, approximate.
+    Q8,
+    /// Dequantize each row on the fly, then the exact ascending dot
+    /// (`NEMO_PACKED=exact`): bit-identical to the f32 path.
+    Exact,
+}
+
+/// Whether dense GDP projections stay in their GGUF block encoding, and how
+/// they are dotted. Unset/`0` keeps the f32 path.
+pub fn packed_mode() -> Option<PackedMode> {
+    static MODE: std::sync::OnceLock<Option<PackedMode>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("NEMO_PACKED").as_deref() {
+        Ok("1") => Some(PackedMode::Q8),
+        Ok("exact") => Some(PackedMode::Exact),
+        _ => None,
+    })
+}
+
 pub fn packed_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NEMO_PACKED").as_deref() == Ok("1"))
+    packed_mode().is_some()
 }
 
 /// One large GDP projection: exact f32 rows, or the checkpoint's packed GGML
@@ -397,15 +414,42 @@ pub struct PackedW {
     data: Vec<u8>,
     rows: usize,
     cols: usize,
+    mode: PackedMode,
 }
 
 impl PackedW {
-    pub fn new(ty: crate::quant::GgmlType, data: Vec<u8>, rows: usize, cols: usize) -> Self {
+    pub fn new(
+        ty: crate::quant::GgmlType,
+        data: Vec<u8>,
+        rows: usize,
+        cols: usize,
+        mode: PackedMode,
+    ) -> Self {
         Self {
             ty,
             data,
             rows,
             cols,
+            mode,
+        }
+    }
+
+    /// Dequantizes rows `4g..4g + 4` into `scratch`, interleaved four rows at a
+    /// time (`scratch[j * 4 + r]`), the layout the f32 kernels read. The tail
+    /// of `scratch` is the row-major dequant buffer.
+    fn dequant_group(&self, g: usize, scratch: &mut [f32]) {
+        let inter = 4 * self.cols;
+        let (dst, tmp) = scratch.split_at_mut(inter);
+        for r in 0..4 {
+            let row = g * 4 + r;
+            if row >= self.rows {
+                break;
+            }
+            let out = &mut tmp[..self.cols];
+            lm_loader::ggml::dequant(self.ty, self.row(row), out).expect("packed row dequantizes");
+            for (j, &v) in out.iter().enumerate() {
+                dst[j * 4 + r] = v;
+            }
         }
     }
 
@@ -472,19 +516,39 @@ impl Proj {
         }
     }
 
-    fn group_dot(&self, g: usize, x: &[f32], qx: &crate::cpu_moe::QuantX) -> [f32; 4] {
+    fn qx(&self, x: &[f32]) -> Option<crate::cpu_moe::QuantX> {
+        match self {
+            Proj::Packed(p) if p.mode == PackedMode::Q8 => {
+                Some(crate::cpu_moe::QuantX::from_f32(x))
+            }
+            _ => None,
+        }
+    }
+
+    fn needs_scratch(&self) -> bool {
+        matches!(self, Proj::Packed(p) if p.mode == PackedMode::Exact)
+    }
+
+    fn group_dot(&self, g: usize, x: &[f32], qx: Option<&crate::cpu_moe::QuantX>) -> [f32; 4] {
         match self {
             Proj::F32(w) => rows4_dot(w.group(g), x),
-            Proj::Packed(p) => {
-                let mut o = [0.0f32; 4];
-                for (r, slot) in o.iter_mut().enumerate() {
-                    let row = g * 4 + r;
-                    if row < p.rows {
-                        *slot = crate::cpu_moe::dot_q8(p.ty, p.row(row), qx, x);
+            Proj::Packed(p) => match p.mode {
+                PackedMode::Q8 => {
+                    let qx = qx.expect("Q8 mode quantizes the activation");
+                    let mut o = [0.0f32; 4];
+                    for (r, slot) in o.iter_mut().enumerate() {
+                        let row = g * 4 + r;
+                        if row < p.rows {
+                            *slot = crate::cpu_moe::dot_q8(p.ty, p.row(row), qx, x);
+                        }
                     }
+                    o
                 }
-                o
-            }
+                PackedMode::Exact => with_scratch(5 * p.cols, |scratch| {
+                    p.dequant_group(g, scratch);
+                    rows4_dot(&scratch[..4 * p.cols], x)
+                }),
+            },
         }
     }
 
@@ -496,27 +560,48 @@ impl Proj {
     ) -> [[f32; 4]; T] {
         match self {
             Proj::F32(w) => rows4_dot_tokens::<T>(w.group(g), xs),
-            Proj::Packed(p) => std::array::from_fn(|t| {
-                let mut o = [0.0f32; 4];
-                for (r, slot) in o.iter_mut().enumerate() {
-                    let row = g * 4 + r;
-                    if row < p.rows {
-                        *slot = crate::cpu_moe::dot_q8(p.ty, p.row(row), &qxs[t], xs[t]);
+            Proj::Packed(p) => match p.mode {
+                PackedMode::Q8 => std::array::from_fn(|t| {
+                    let mut o = [0.0f32; 4];
+                    for (r, slot) in o.iter_mut().enumerate() {
+                        let row = g * 4 + r;
+                        if row < p.rows {
+                            *slot = crate::cpu_moe::dot_q8(p.ty, p.row(row), &qxs[t], xs[t]);
+                        }
                     }
-                }
-                o
-            }),
+                    o
+                }),
+                PackedMode::Exact => with_scratch(5 * p.cols, |scratch| {
+                    p.dequant_group(g, scratch);
+                    rows4_dot_tokens::<T>(&scratch[..4 * p.cols], xs)
+                }),
+            },
         }
     }
+}
+
+thread_local! {
+    /// Per-thread dequant scratch for the exact packed dots.
+    static ROW_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R {
+    ROW_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < len {
+            buf.resize(len, 0.0);
+        }
+        f(&mut buf[..len])
+    })
 }
 
 impl Proj {
     /// One activation through every row.
     pub fn matvec(&self, x: &[f32]) -> Vec<f32> {
-        let qx = crate::cpu_moe::QuantX::from_f32(x);
+        let qx = self.qx(x);
         let mut out = vec![0.0f32; self.rows()];
         out.par_chunks_mut(4).enumerate().for_each(|(g, o)| {
-            let got = self.group_dot(g, x, &qx);
+            let got = self.group_dot(g, x, qx.as_ref());
             o.copy_from_slice(&got[..o.len()]);
         });
         out
@@ -524,10 +609,13 @@ impl Proj {
 
     /// `T` activations through every row, one region.
     pub fn matvec_tokens<const T: usize>(&self, xs: &[&[f32]; T]) -> [Vec<f32>; T] {
-        let qxs: Vec<crate::cpu_moe::QuantX> = xs
-            .iter()
-            .map(|x| crate::cpu_moe::QuantX::from_f32(x))
-            .collect();
+        let qxs: Vec<crate::cpu_moe::QuantX> = if self.needs_scratch() {
+            Vec::new()
+        } else {
+            xs.iter()
+                .map(|x| crate::cpu_moe::QuantX::from_f32(x))
+                .collect()
+        };
         let groups = self.rows().div_ceil(4);
         let mut out = vec![[0.0f32; 4]; groups * T];
         out.par_chunks_mut(T).enumerate().for_each(|(g, chunk)| {
@@ -544,14 +632,14 @@ impl Proj {
 
     /// Several matrices against one activation in one region.
     pub fn matvec_multi<const N: usize>(ms: [&Proj; N], x: &[f32]) -> [Vec<f32>; N] {
-        let qx = crate::cpu_moe::QuantX::from_f32(x);
+        let qx = ms[0].qx(x);
         let groups: [usize; N] = std::array::from_fn(|m| ms[m].rows().div_ceil(4));
         let offsets: [usize; N] = std::array::from_fn(|m| groups[..m].iter().sum());
         let total: usize = groups.iter().sum();
         let mut out = vec![[0.0f32; 4]; total];
         out.par_iter_mut().enumerate().for_each(|(idx, o)| {
             let m = offsets.iter().rposition(|&off| off <= idx).unwrap_or(0);
-            *o = ms[m].group_dot(idx - offsets[m], x, &qx);
+            *o = ms[m].group_dot(idx - offsets[m], x, qx.as_ref());
         });
         std::array::from_fn(|m| {
             let mut v = vec![0.0f32; ms[m].rows()];
@@ -567,10 +655,13 @@ impl Proj {
         ms: [&Proj; N],
         xs: &[&[f32]; T],
     ) -> [[Vec<f32>; T]; N] {
-        let qxs: Vec<crate::cpu_moe::QuantX> = xs
-            .iter()
-            .map(|x| crate::cpu_moe::QuantX::from_f32(x))
-            .collect();
+        let qxs: Vec<crate::cpu_moe::QuantX> = if ms[0].needs_scratch() {
+            Vec::new()
+        } else {
+            xs.iter()
+                .map(|x| crate::cpu_moe::QuantX::from_f32(x))
+                .collect()
+        };
         let groups: [usize; N] = std::array::from_fn(|m| ms[m].rows().div_ceil(4));
         let offsets: [usize; N] = std::array::from_fn(|m| groups[..m].iter().sum());
         let total: usize = groups.iter().sum();
