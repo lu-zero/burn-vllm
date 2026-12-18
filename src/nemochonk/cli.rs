@@ -179,9 +179,22 @@ fn run_model(args: &Cli, mut model: NemoModel, tok: Option<tokenizer::Tokenizer>
             ));
         } else {
             let st = st.as_mut().expect("state is not taken yet");
+            let all = std::env::var_os("NEMO_LOGITS_ALL").is_some();
             for chunk in prompt.chunks(args.chunk.max(1)) {
-                logits = model.forward(st, chunk)?;
+                if all {
+                    // Every prompt position, for a teacher-forced logits dump.
+                    let rows = model.forward_hidden_all(st, chunk)?;
+                    for row in rows.chunks(cfg.dim) {
+                        dump_logits(&model.logits(row)?);
+                    }
+                    logits = model.logits(&rows[rows.len() - cfg.dim..])?;
+                } else {
+                    logits = model.forward(st, chunk)?;
+                }
             }
+        }
+        if std::env::var_os("NEMO_LOGITS_ALL").is_none() {
+            dump_logits(&logits);
         }
         let prefill = started.elapsed();
 
@@ -248,6 +261,7 @@ fn run_model(args: &Cli, mut model: NemoModel, tok: Option<tokenizer::Tokenizer>
                     print_token(tok.as_ref(), &mut printer, next)?;
                     generated += 1;
                     logits = model.forward(st, &[next])?;
+                    dump_logits(&logits);
                 }
             }
         }
@@ -264,6 +278,23 @@ fn run_model(args: &Cli, mut model: NemoModel, tok: Option<tokenizer::Tokenizer>
         );
     }
     Ok(())
+}
+
+/// Appends next-token logits to `$NEMO_LOGITS` as raw little-endian f32 (the
+/// format the L2 harness reads); a no-op when the variable is unset.
+fn dump_logits(logits: &[f32]) {
+    let Some(path) = std::env::var_os("NEMO_LOGITS") else {
+        return;
+    };
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let _ = f.write_all(&bytes);
 }
 
 /// Prints one generated token: its bytes through the tokenizer, or the id.
