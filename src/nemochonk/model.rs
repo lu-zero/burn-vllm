@@ -33,6 +33,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
+mod gguf_load;
+
 use anyhow::{Context, Result, bail, ensure};
 use lm_loader::models::nemochonk::INDEX_FILE;
 use lm_loader::safetensors::{Dtype, ShardedSafeTensors, TensorView};

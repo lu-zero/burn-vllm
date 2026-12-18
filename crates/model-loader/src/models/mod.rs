@@ -14,8 +14,8 @@ pub use contrastive::{ContrastiveConfig, validate_contrastive};
 pub use inkling2::{Inkling2Config, validate_inkling2};
 pub use llama::{LlamaConfig, validate_llama};
 pub use nemochonk::{
-    LayerPlan, LayerSlot, NemoChonkConfig, SlotKind, TensorIndex, ValidationMode,
-    validate_nemochonk,
+    GGUF_ARCH, GgufBlockSlot, LayerPlan, LayerSlot, NemoChonkConfig, NemoChonkGguf,
+    NemoChonkGgufConfig, SlotKind, TensorIndex, ValidationMode, validate_nemochonk,
 };
 pub use olmicro::{OlmicroConfig, OlmicroLayer, olmicro_tensor_inventory, validate_olmicro};
 pub use qwen4::{Qwen4Config, validate_qwen4, validate_qwen4_with_ple};

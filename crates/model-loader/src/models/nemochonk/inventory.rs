@@ -115,6 +115,19 @@ impl LayerSlot {
         }
     }
 
+    /// Builds a slot from its sub-blocks in execution order (mixer first).
+    ///
+    /// For checkpoints that describe the schedule in metadata instead of
+    /// Megatron tensor names (a llama.cpp GGUF), where [`LayerPlan::from_index`]
+    /// has no index to read.
+    pub fn from_kinds(kinds: &[SlotKind]) -> Self {
+        let mut slot = Self::default();
+        for &kind in kinds {
+            slot.push(kind);
+        }
+        slot
+    }
+
     /// Sub-blocks of this slot, in discovery order (mixer first).
     pub fn kinds(&self) -> &[SlotKind] {
         &self.kinds
@@ -146,6 +159,11 @@ pub struct LayerPlan {
 }
 
 impl LayerPlan {
+    /// Wraps an explicit slot list, e.g. one derived from GGUF metadata.
+    pub fn from_slots(slots: Vec<LayerSlot>) -> Self {
+        Self { slots }
+    }
+
     /// Derive the plan from the tensor names of an index.
     ///
     /// A slot's mixer is attention when it has `attention.indexer.*`, GDP when it has

@@ -33,6 +33,11 @@ pub fn is_checkpoint(path: &Path) -> bool {
     path.is_dir() && path.join("params.json").is_file() && path.join(INDEX_FILE).is_file()
 }
 
+/// Whether an open GGUF is a NemoChonk checkpoint.
+pub fn is_gguf_checkpoint(gguf: &lm_loader::Gguf) -> Result<bool> {
+    Ok(gguf.architecture()? == lm_loader::GGUF_ARCH)
+}
+
 /// The checkpoint tokenizer, when this build can read one.
 fn load_tokenizer(dir: &Path, args: &Cli) -> Result<Option<tokenizer::Tokenizer>> {
     if let Some(path) = &args.tokenizer {
@@ -80,13 +85,25 @@ pub fn run(args: &Cli) -> Result<()> {
         .model
         .as_deref()
         .context("nemochonk: --model <checkpoint dir> is required")?;
-    let mut model = NemoModel::load(dir)?;
+    let model = NemoModel::load(dir)?;
+    let tok = load_tokenizer(dir, args)?;
+    run_model(args, model, tok)
+}
+
+/// Runs a NemoChonk GGUF. The file carries the tokenizer, so `--tokenizer` and
+/// `NEMO_PROMPT_IDS` are not needed.
+pub fn run_gguf(args: &Cli, gguf: &lm_loader::Gguf) -> Result<()> {
+    let model = NemoModel::load_gguf(gguf)?;
+    let tok = Some(tokenizer::Tokenizer::from_gguf(gguf)?);
+    run_model(args, model, tok)
+}
+
+fn run_model(args: &Cli, mut model: NemoModel, tok: Option<tokenizer::Tokenizer>) -> Result<()> {
     let cfg = model.cfg.clone();
     eprintln!(
         "nemochonk CPU: {} slots, dim {}, {} heads x {}, vocab {}",
         cfg.n_layers, cfg.dim, cfg.n_heads, cfg.head_dim, cfg.vocab
     );
-    let tok = load_tokenizer(dir, args)?;
 
     if let Some(addr) = args.serve {
         if args.mtp > 0 {

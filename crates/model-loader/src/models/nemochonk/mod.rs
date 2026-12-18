@@ -2,12 +2,14 @@
 //! the 72-slot layer plan and strict consolidated-index inventory validation.
 
 mod config;
+mod gguf;
 mod inventory;
 
 pub use config::{
     ConvertedConfig, DsaConfig, GdpConfig, GdpDecayConfig, MoeConfig, MtpConfig, NemoChonkConfig,
     QuantizationConfig, ResidualConfig, RetentionConfig, VisionEncoderConfig, WideResidualConfig,
 };
+pub use gguf::{GGUF_ARCH, GgufBlockSlot, NemoChonkGguf, NemoChonkGgufConfig};
 pub use inventory::{
     INDEX_FILE, IndexMetadata, LayerPlan, LayerSlot, SlotKind, TensorIndex, ValidationMode,
     validate_nemochonk,

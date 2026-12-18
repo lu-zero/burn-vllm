@@ -43,7 +43,7 @@ pub mod state;
 pub mod vision;
 
 pub use attention::{AttnState, AttnW};
-pub use cli::{is_checkpoint, run};
+pub use cli::{is_checkpoint, is_gguf_checkpoint, run, run_gguf};
 pub use ffn::FfnW;
 pub use gdp::{GdpState, GdpW};
 pub use indexer::IndexerW;

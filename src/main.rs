@@ -544,6 +544,9 @@ fn main() -> Result<()> {
     // Publish all CPU thread shares before any pool (Rayon, MOE_POOL, Tokio) initializes.
     threads::CpuBudget::resolve(args.cpu_threads, None, None, None).init();
     check_run_mode(&gguf.architecture()?, &args.run_mode())?;
+    if nemochonk::is_gguf_checkpoint(&gguf)? {
+        return nemochonk::run_gguf(&args, &gguf);
+    }
     // Olala CPU forward: greedy decode with explicit prompt IDs. Like Hy4, this runs
     // before a GPU device is created (the whole architecture is CPU-only).
     if gguf.architecture()? == "olala" {

@@ -120,6 +120,42 @@ pub fn pack_mxfp4_hf_to_gpu(w: &[u8], s: &[u8], rows: usize, cols: usize) -> Pac
     Packed { w0, w1 }
 }
 
+/// Converts GGML `block_mxfp4` rows into the HF layout used by [`Mxfp4Tensor`].
+///
+/// A GGML block is `[E8M0 scale, 16 nibble bytes]` with byte `i` holding
+/// element `i` in the low nibble and element `i + 16` in the high one; the HF
+/// layout packs even elements low and odd elements high, with the scales in a
+/// separate array. `src` is `rows` rows of `cols` values, `cols` a multiple of
+/// 32, in GGML block order.
+pub fn unpack_ggml_mxfp4(src: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
+    assert!(
+        cols.is_multiple_of(32),
+        "nemochonk: MXFP4 columns {cols} are not a multiple of 32"
+    );
+    let blocks_per_row = cols / 32;
+    assert_eq!(
+        src.len(),
+        rows * blocks_per_row * 17,
+        "nemochonk: MXFP4 GGML bytes {} != {rows}x{cols}/32 blocks",
+        src.len()
+    );
+    let mut w = vec![0u8; rows * cols / 2];
+    let mut s = vec![0u8; rows * blocks_per_row];
+    for r in 0..rows {
+        for b in 0..blocks_per_row {
+            let block = &src[(r * blocks_per_row + b) * 17..][..17];
+            s[r * blocks_per_row + b] = block[0];
+            let q = &block[1..];
+            let dst = &mut w[r * cols / 2 + b * 16..][..16];
+            for t in 0..8 {
+                dst[t] = (q[2 * t] & 0xF) | ((q[2 * t + 1] & 0xF) << 4);
+                dst[t + 8] = (q[2 * t] >> 4) | (q[2 * t + 1] & 0xF0);
+            }
+        }
+    }
+    (w, s)
+}
+
 /// An MXFP4-quantized weight matrix `[rows, cols]` in HF layout, usable as a
 /// [`Mxfp4Op`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -342,6 +378,20 @@ mod tests {
         // The group boundary flips the scale exactly at j = 32.
         assert_eq!((out[0], out[31]), (0.5, 1.0));
         assert_eq!((out[32], out[33]), (1.0, 2.0));
+    }
+
+    #[test]
+    fn ggml_blocks_unpack_back_to_hf() {
+        let (rows, cols) = (4, 128);
+        let (w, s) = random_weights(rows, cols, 17);
+        let ggml = ggml_bytes(&w, &s, rows, cols);
+        let (w2, s2) = unpack_ggml_mxfp4(&ggml, rows, cols);
+        assert_eq!(w2, w);
+        assert_eq!(s2, s);
+        // Same logical values as the GGML reference dequant.
+        let mut ggml_out = vec![0f32; rows * cols];
+        quant::dequant(GgmlType::Mxfp4, &ggml, &mut ggml_out).unwrap();
+        assert_eq!(ggml_out, dequant_mxfp4_hf(&w2, &s2, rows, cols));
     }
 
     #[test]
