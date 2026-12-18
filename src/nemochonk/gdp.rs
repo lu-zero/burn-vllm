@@ -76,11 +76,9 @@ pub fn forward(cfg: &NemoConfig, w: &GdpW, x: &[f32], st: &mut GdpState) -> Resu
         x.len(),
         cfg.dim
     );
-    let q = matvec(&w.wq, cfg.dim, x);
-    let k = matvec(&w.wk, cfg.dim, x);
-    let v = matvec(&w.wv, cfg.dim, x);
+    // q, k, v and the gate all read the same activation: one dispatch.
+    let [q, k, v, gate] = matvec_multi([&w.wq, &w.wk, &w.wv, &w.wo_gate], cfg.dim, x);
     let mut o = forward_state(cfg, w, x, q, k, v, st)?;
-    let gate = matvec(&w.wo_gate, cfg.dim, x);
     gate_and_norm(cfg, w, &mut o, &gate);
     Ok(matvec(&w.wo, cfg.gdp_v_heads * cfg.gdp_v_dim, &o))
 }
@@ -103,10 +101,8 @@ pub fn forward_batch<const T: usize>(
             cfg.dim
         );
     }
-    let q = matvec_batch(&w.wq, cfg.dim, xs);
-    let k = matvec_batch(&w.wk, cfg.dim, xs);
-    let v = matvec_batch(&w.wv, cfg.dim, xs);
-    let gates = matvec_batch(&w.wo_gate, cfg.dim, xs);
+    // q, k, v and the gate all read the same activations: one dispatch.
+    let [q, k, v, gates] = matvec_batch_multi([&w.wq, &w.wk, &w.wv, &w.wo_gate], cfg.dim, xs);
     let mut os: [Vec<f32>; T] = std::array::from_fn(|_| Vec::new());
     for (t, ((q, k), v)) in q.into_iter().zip(k).zip(v).enumerate() {
         let mut o = forward_state(cfg, w, xs[t], q, k, v, st)?;
@@ -328,23 +324,58 @@ fn matvec_batch<const T: usize>(w: &[f32], cols: usize, xs: &[&[f32]; T]) -> [Ve
         .flat_map(|j| (0..T).map(move |t| xs[t][j]))
         .collect();
     out.par_iter_mut().enumerate().for_each(|(r, o)| {
-        let row = &w[r * cols..(r + 1) * cols];
-        #[cfg(target_arch = "aarch64")]
-        {
-            if T == 16 {
-                dot_t16_neon(row, &xt, o);
-                return;
-            }
-        }
-        let mut a = [0.0f32; T];
-        for (j, &wj) in row.iter().enumerate() {
-            for (t, x) in xs.iter().enumerate() {
-                a[t] = wj.mul_add(x[j], a[t]);
-            }
-        }
-        *o = a;
+        dot_t(&w[r * cols..(r + 1) * cols], &xt, xs, o);
     });
     std::array::from_fn(|t| out.iter().map(|a| a[t]).collect())
+}
+
+/// One weight row against `T` activations into `o`, `xt` the token-major
+/// transpose of the activations.
+#[inline]
+fn dot_t<const T: usize>(row: &[f32], xt: &[f32], xs: &[&[f32]; T], o: &mut [f32; T]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if T == 16 {
+            dot_t16_neon(row, xt, o);
+            return;
+        }
+    }
+    let mut a = [0.0f32; T];
+    for (j, &wj) in row.iter().enumerate() {
+        for (t, x) in xs.iter().enumerate() {
+            a[t] = wj.mul_add(x[j], a[t]);
+        }
+    }
+    *o = a;
+}
+
+/// Several row-major matrices against the same activations in one parallel
+/// region: every row still runs its own [`dot_t`].
+fn matvec_batch_multi<const T: usize, const N: usize>(
+    ws: [&[f32]; N],
+    cols: usize,
+    xs: &[&[f32]; T],
+) -> [[Vec<f32>; T]; N] {
+    let rows: [usize; N] = std::array::from_fn(|m| ws[m].len() / cols);
+    let offsets: [usize; N] = std::array::from_fn(|m| rows[..m].iter().sum());
+    let total: usize = rows.iter().sum();
+    let xt: Vec<f32> = (0..cols)
+        .flat_map(|j| (0..T).map(move |t| xs[t][j]))
+        .collect();
+    let mut out = vec![[0.0f32; T]; total];
+    out.par_iter_mut().enumerate().for_each(|(idx, o)| {
+        let m = offsets.iter().rposition(|&off| off <= idx).unwrap_or(0);
+        let r = idx - offsets[m];
+        dot_t(&ws[m][r * cols..(r + 1) * cols], &xt, xs, o);
+    });
+    std::array::from_fn(|m| {
+        std::array::from_fn(|t| {
+            out[offsets[m]..offsets[m] + rows[m]]
+                .iter()
+                .map(|a| a[t])
+                .collect()
+        })
+    })
 }
 
 /// Sixteen token chains as four NEON vectors: each lane is one token's
@@ -378,6 +409,38 @@ fn dot_t16_neon(row: &[f32], xt: &[f32], out: &mut [f32]) {
         vst1q_f32(p.add(8), a2);
         vst1q_f32(p.add(12), a3);
     }
+}
+
+/// Several row-major matrices against the same activation in one parallel
+/// region, four rows per task; every row is the same ascending [`dot`].
+fn matvec_multi<const N: usize>(ws: [&[f32]; N], cols: usize, x: &[f32]) -> [Vec<f32>; N] {
+    let rows: [usize; N] = std::array::from_fn(|m| ws[m].len() / cols);
+    let chunks: [usize; N] = rows.map(|r| r.div_ceil(4));
+    let offsets: [usize; N] = std::array::from_fn(|m| chunks[..m].iter().sum());
+    let total: usize = chunks.iter().sum();
+    let mut out = vec![[0.0f32; 4]; total];
+    out.par_iter_mut().enumerate().for_each(|(idx, o)| {
+        let m = offsets.iter().rposition(|&off| off <= idx).unwrap_or(0);
+        let r0 = (idx - offsets[m]) * 4;
+        let n = (rows[m] - r0).min(4);
+        let w = &ws[m][r0 * cols..];
+        if n == 4 {
+            *o = dot4(w, cols, x);
+        } else {
+            for r in 0..n {
+                o[r] = dot(&w[r * cols..(r + 1) * cols], x);
+            }
+        }
+    });
+    std::array::from_fn(|m| {
+        let mut y = vec![0.0f32; rows[m]];
+        for (c, a) in out[offsets[m]..offsets[m] + chunks[m]].iter().enumerate() {
+            for r in 0..(rows[m] - c * 4).min(4) {
+                y[c * 4 + r] = a[r];
+            }
+        }
+        y
+    })
 }
 
 /// Four independent accumulator chains against one activation, interleaved so
