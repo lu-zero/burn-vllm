@@ -117,14 +117,62 @@ fn matvec_into(
     debug_assert_eq!(qscale.len(), rows * nb);
     debug_assert_eq!(x.len(), cols);
     debug_assert_eq!(out.len(), rows);
+    if rows == 0 {
+        return;
+    }
+    if cols == 0 {
+        out.fill(0.0);
+        return;
+    }
     // Rows are independent and each keeps its own accumulation order.
-    out.par_iter_mut().enumerate().for_each(|(r, o)| {
-        *o = block_dot(
-            &w_bf16[r * cols..(r + 1) * cols],
-            &qscale[r * nb..(r + 1) * nb],
-            x,
-        );
-    });
+    out.par_chunks_mut(4)
+        .zip(w_bf16.par_chunks(4 * cols))
+        .zip(qscale.par_chunks(4 * nb))
+        .for_each(|((o, w), qs)| {
+            if o.len() == 4 {
+                o.copy_from_slice(&block_dot4(w, qs, x));
+            } else {
+                for (r, v) in o.iter_mut().enumerate() {
+                    *v = block_dot(&w[r * cols..][..cols], &qs[r * nb..][..nb], x);
+                }
+            }
+        });
+}
+
+/// Four independent [`block_dot`] chains interleaved: same per-row block order,
+/// four accumulators so the f32 dependency chain of one row does not stall.
+#[inline]
+fn block_dot4(w: &[u16], qs: &[f32], x: &[f32]) -> [f32; 4] {
+    let cols = x.len();
+    let nb = cols / BLOCK;
+    let (w0, w1, w2, w3) = (
+        &w[..cols],
+        &w[cols..2 * cols],
+        &w[2 * cols..3 * cols],
+        &w[3 * cols..4 * cols],
+    );
+    let (s0, s1, s2, s3) = (
+        &qs[..nb],
+        &qs[nb..2 * nb],
+        &qs[2 * nb..3 * nb],
+        &qs[3 * nb..4 * nb],
+    );
+    let mut y = [0.0f32; 4];
+    for b in 0..nb {
+        let (mut p0, mut p1, mut p2, mut p3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for j in b * BLOCK..(b + 1) * BLOCK {
+            let xj = x[j];
+            p0 += bf16_to_f32(w0[j]) * xj;
+            p1 += bf16_to_f32(w1[j]) * xj;
+            p2 += bf16_to_f32(w2[j]) * xj;
+            p3 += bf16_to_f32(w3[j]) * xj;
+        }
+        y[0] += p0 * s0[b];
+        y[1] += p1 * s1[b];
+        y[2] += p2 * s2[b];
+        y[3] += p3 * s3[b];
+    }
+    y
 }
 
 /// Rejects an infinity produced by overflow from finite inputs. Non-finite

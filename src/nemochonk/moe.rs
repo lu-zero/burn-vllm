@@ -305,27 +305,59 @@ pub fn forward_split(
 
 /// One MXFP4 expert's up projection: `h = w1 @ xl`.
 fn expert_up(cfg: &NemoConfig, e: &ExpertW, xl: &[f32], h: &mut [f32]) {
-    let hidden = cfg.expert_hidden;
-    let latent = cfg.expert_latent;
-    for (r, hr) in h.iter_mut().enumerate() {
-        *hr = mxfp4::mxfp4_hf_dot(
-            &e.w1[r * latent / 2..][..latent / 2],
-            &e.s1[r * latent / 32..][..latent / 32],
-            xl,
-        );
+    let wb = cfg.expert_latent / 2;
+    let sb = cfg.expert_latent / 32;
+    for (g, out) in h.chunks_mut(4).enumerate() {
+        if out.len() == 4 {
+            let r = g * 4;
+            let w = [
+                &e.w1[r * wb..][..wb],
+                &e.w1[(r + 1) * wb..][..wb],
+                &e.w1[(r + 2) * wb..][..wb],
+                &e.w1[(r + 3) * wb..][..wb],
+            ];
+            let s = [
+                &e.s1[r * sb..][..sb],
+                &e.s1[(r + 1) * sb..][..sb],
+                &e.s1[(r + 2) * sb..][..sb],
+                &e.s1[(r + 3) * sb..][..sb],
+            ];
+            out.copy_from_slice(&mxfp4::mxfp4_hf_dot4(w, s, xl));
+        } else {
+            for (i, o) in out.iter_mut().enumerate() {
+                let r = g * 4 + i;
+                *o = mxfp4::mxfp4_hf_dot(&e.w1[r * wb..][..wb], &e.s1[r * sb..][..sb], xl);
+            }
+        }
     }
 }
 
 /// One MXFP4 expert's down projection: `y = w2 @ h`.
 fn expert_down(cfg: &NemoConfig, e: &ExpertW, h: &[f32], y: &mut [f32]) {
-    let hidden = cfg.expert_hidden;
-    let latent = cfg.expert_latent;
-    for (r, yr) in y.iter_mut().enumerate() {
-        *yr = mxfp4::mxfp4_hf_dot(
-            &e.w2[r * hidden / 2..][..hidden / 2],
-            &e.s2[r * hidden / 32..][..hidden / 32],
-            h,
-        );
+    let wb = cfg.expert_hidden / 2;
+    let sb = cfg.expert_hidden / 32;
+    for (g, out) in y.chunks_mut(4).enumerate() {
+        if out.len() == 4 {
+            let r = g * 4;
+            let w = [
+                &e.w2[r * wb..][..wb],
+                &e.w2[(r + 1) * wb..][..wb],
+                &e.w2[(r + 2) * wb..][..wb],
+                &e.w2[(r + 3) * wb..][..wb],
+            ];
+            let s = [
+                &e.s2[r * sb..][..sb],
+                &e.s2[(r + 1) * sb..][..sb],
+                &e.s2[(r + 2) * sb..][..sb],
+                &e.s2[(r + 3) * sb..][..sb],
+            ];
+            out.copy_from_slice(&mxfp4::mxfp4_hf_dot4(w, s, h));
+        } else {
+            for (i, o) in out.iter_mut().enumerate() {
+                let r = g * 4 + i;
+                *o = mxfp4::mxfp4_hf_dot(&e.w2[r * wb..][..wb], &e.s2[r * sb..][..sb], h);
+            }
+        }
     }
 }
 
@@ -446,9 +478,37 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 fn matvec(w: &[f32], cols: usize, x: &[f32], out: &mut [f32]) {
     debug_assert_eq!(w.len(), out.len() * cols);
     debug_assert_eq!(x.len(), cols);
-    out.par_iter_mut().enumerate().for_each(|(row, o)| {
-        *o = dot(&w[row * cols..(row + 1) * cols], x);
-    });
+    out.par_chunks_mut(4)
+        .zip(w.par_chunks(4 * cols))
+        .for_each(|(o, ws)| {
+            if o.len() == 4 {
+                o.copy_from_slice(&dot4(ws, cols, x));
+            } else {
+                for (row, v) in o.iter_mut().enumerate() {
+                    *v = dot(&ws[row * cols..(row + 1) * cols], x);
+                }
+            }
+        });
+}
+
+/// Four independent [`dot`] chains interleaved; each row keeps its own
+/// ascending accumulator.
+#[inline]
+fn dot4(w: &[f32], cols: usize, x: &[f32]) -> [f32; 4] {
+    let (w0, w1, w2, w3) = (
+        &w[..cols],
+        &w[cols..2 * cols],
+        &w[2 * cols..3 * cols],
+        &w[3 * cols..4 * cols],
+    );
+    let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (j, &xj) in x.iter().enumerate() {
+        a0 += w0[j] * xj;
+        a1 += w1[j] * xj;
+        a2 += w2[j] * xj;
+        a3 += w3[j] * xj;
+    }
+    [a0, a1, a2, a3]
 }
 
 fn expect_len(name: &str, got: usize, want: usize) -> Result<()> {

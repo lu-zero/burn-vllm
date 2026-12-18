@@ -241,7 +241,41 @@ fn conv_stream(hist: &mut [f32], w: &[f32], x: &[f32], kernel: usize) -> Vec<f32
 }
 
 fn matvec(w: &[f32], cols: usize, x: &[f32]) -> Vec<f32> {
-    w.par_chunks(cols).map(|row| dot(row, x)).collect()
+    let rows = w.len() / cols;
+    let mut out = vec![0.0f32; rows];
+    out.par_chunks_mut(4)
+        .zip(w.par_chunks(4 * cols))
+        .for_each(|(o, ws)| {
+            if o.len() == 4 {
+                o.copy_from_slice(&dot4(ws, cols, x));
+            } else {
+                for (r, v) in o.iter_mut().enumerate() {
+                    *v = dot(&ws[r * cols..(r + 1) * cols], x);
+                }
+            }
+        });
+    out
+}
+
+/// Four independent accumulator chains against one activation, interleaved so
+/// the FMA latency of one row is hidden by the other three. Each row is the
+/// same ascending-`j` [`dot`].
+#[inline]
+fn dot4(w: &[f32], cols: usize, x: &[f32]) -> [f32; 4] {
+    let (w0, w1, w2, w3) = (
+        &w[..cols],
+        &w[cols..2 * cols],
+        &w[2 * cols..3 * cols],
+        &w[3 * cols..4 * cols],
+    );
+    let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (j, &xj) in x.iter().enumerate() {
+        a0 = w0[j].mul_add(xj, a0);
+        a1 = w1[j].mul_add(xj, a1);
+        a2 = w2[j].mul_add(xj, a2);
+        a3 = w3[j].mul_add(xj, a3);
+    }
+    [a0, a1, a2, a3]
 }
 
 #[inline]

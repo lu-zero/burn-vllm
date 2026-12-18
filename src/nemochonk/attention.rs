@@ -162,10 +162,31 @@ pub fn forward(
         let qh = &q[h * hd..(h + 1) * hd];
         let mut scores = vec![0.0f32; positions.len()];
         let mut m = f32::NEG_INFINITY;
-        for (i, &p) in positions.iter().enumerate() {
-            let key = &st.kv[p * 2 * kv_dim + kvh * hd..p * 2 * kv_dim + (kvh + 1) * hd];
-            scores[i] = dot(key, qh) * scale;
-            m = m.max(scores[i]);
+        let key_at = |p: usize| &st.kv[p * 2 * kv_dim + kvh * hd..p * 2 * kv_dim + (kvh + 1) * hd];
+        let mut i = 0;
+        while i + 4 <= positions.len() {
+            let (k0, k1, k2, k3) = (
+                key_at(positions[i]),
+                key_at(positions[i + 1]),
+                key_at(positions[i + 2]),
+                key_at(positions[i + 3]),
+            );
+            let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for (j, &q) in qh.iter().enumerate() {
+                a0 += k0[j] * q;
+                a1 += k1[j] * q;
+                a2 += k2[j] * q;
+                a3 += k3[j] * q;
+            }
+            for (s, a) in scores[i..i + 4].iter_mut().zip([a0, a1, a2, a3]) {
+                *s = a * scale;
+                m = m.max(*s);
+            }
+            i += 4;
+        }
+        for (j, &p) in positions[i..].iter().enumerate() {
+            scores[i + j] = dot(key_at(p), qh) * scale;
+            m = m.max(scores[i + j]);
         }
         let mut acc = vec![0.0f32; hd];
         let mut sum = 0.0f32;
@@ -190,9 +211,36 @@ pub fn forward(
 
 /// `out[r] = dot(w[r, :], x)` for a row-major `[rows, cols]` matrix.
 fn matvec(w: &[f32], cols: usize, x: &[f32], out: &mut [f32]) {
-    out.par_iter_mut().enumerate().for_each(|(r, o)| {
-        *o = dot(&w[r * cols..(r + 1) * cols], x);
-    });
+    out.par_chunks_mut(4)
+        .zip(w.par_chunks(4 * cols))
+        .for_each(|(o, ws)| {
+            if o.len() == 4 {
+                o.copy_from_slice(&dot4(ws, cols, x));
+            } else {
+                for (r, v) in o.iter_mut().enumerate() {
+                    *v = dot(&ws[r * cols..(r + 1) * cols], x);
+                }
+            }
+        });
+}
+
+/// Four independent [`dot`] chains interleaved against one activation.
+#[inline]
+fn dot4(w: &[f32], cols: usize, x: &[f32]) -> [f32; 4] {
+    let (w0, w1, w2, w3) = (
+        &w[..cols],
+        &w[cols..2 * cols],
+        &w[2 * cols..3 * cols],
+        &w[3 * cols..4 * cols],
+    );
+    let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (j, &xj) in x.iter().enumerate() {
+        a0 += w0[j] * xj;
+        a1 += w1[j] * xj;
+        a2 += w2[j] * xj;
+        a3 += w3[j] * xj;
+    }
+    [a0, a1, a2, a3]
 }
 
 /// Ascending-order f32 dot product.

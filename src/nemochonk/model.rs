@@ -196,9 +196,18 @@ impl NemoModel {
         );
         let h = rms_norm(hidden, &self.final_norm, cfg.norm_eps)?;
         let mut logits = vec![0.0f32; cfg.vocab];
-        logits.par_iter_mut().enumerate().for_each(|(row, out)| {
-            *out = dot(&self.head[row * cfg.dim..(row + 1) * cfg.dim], &h);
-        });
+        logits
+            .par_chunks_mut(4)
+            .zip(self.head.par_chunks(4 * cfg.dim))
+            .for_each(|(o, w)| {
+                if o.len() == 4 {
+                    o.copy_from_slice(&dot4(w, cfg.dim, &h));
+                } else {
+                    for (row, v) in o.iter_mut().enumerate() {
+                        *v = dot(&w[row * cfg.dim..(row + 1) * cfg.dim], &h);
+                    }
+                }
+            });
         Ok(logits)
     }
 
@@ -596,6 +605,25 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
         sum += x * y;
     }
     sum
+}
+
+/// Four independent [`dot`] chains interleaved against one activation.
+#[inline]
+fn dot4(w: &[f32], cols: usize, x: &[f32]) -> [f32; 4] {
+    let (w0, w1, w2, w3) = (
+        &w[..cols],
+        &w[cols..2 * cols],
+        &w[2 * cols..3 * cols],
+        &w[3 * cols..4 * cols],
+    );
+    let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (j, &xj) in x.iter().enumerate() {
+        a0 += w0[j] * xj;
+        a1 += w1[j] * xj;
+        a2 += w2[j] * xj;
+        a3 += w3[j] * xj;
+    }
+    [a0, a1, a2, a3]
 }
 
 /// The runtime hyperparameters of a checkpoint.

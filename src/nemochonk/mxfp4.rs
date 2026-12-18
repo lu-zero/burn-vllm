@@ -75,8 +75,52 @@ pub fn dequant_mxfp4_hf(w: &[u8], s: &[u8], rows: usize, cols: usize) -> Vec<f32
 pub fn mxfp4_hf_dot(w: &[u8], s: &[u8], x: &[f32]) -> f32 {
     check_shape(w, s, 1, x.len());
     let mut acc = 0.0f32;
-    for (j, &xj) in x.iter().enumerate() {
-        acc += E2M1[nibble(w, j) as usize] * e8m0_to_f32(s[j >> 5]) * xj;
+    for (block, &scale_byte) in s.iter().enumerate() {
+        let scale = e8m0_to_f32(scale_byte);
+        let bytes = &w[block * 16..][..16];
+        let xs = &x[block * 32..][..32];
+        for (i, &byte) in bytes.iter().enumerate() {
+            // Ascending j: low nibble (j = 2i) then high nibble (j = 2i + 1).
+            acc += E2M1[(byte & 0xF) as usize] * scale * xs[2 * i];
+            acc += E2M1[(byte >> 4) as usize] * scale * xs[2 * i + 1];
+        }
+    }
+    acc
+}
+
+/// Four independent MXFP4 row dots interleaved, one accumulator chain per row.
+/// Each row is exactly [`mxfp4_hf_dot`]; only the scheduling changes.
+pub fn mxfp4_hf_dot4(w: [&[u8]; 4], s: [&[u8]; 4], x: &[f32]) -> [f32; 4] {
+    let cols = x.len();
+    for r in 0..4 {
+        check_shape(w[r], s[r], 1, cols);
+    }
+    let mut acc = [0.0f32; 4];
+    for block in 0..cols / 32 {
+        let sc = [
+            e8m0_to_f32(s[0][block]),
+            e8m0_to_f32(s[1][block]),
+            e8m0_to_f32(s[2][block]),
+            e8m0_to_f32(s[3][block]),
+        ];
+        let xs = &x[block * 32..][..32];
+        for i in 0..16 {
+            let (b0, b1, b2, b3) = (
+                w[0][block * 16 + i],
+                w[1][block * 16 + i],
+                w[2][block * 16 + i],
+                w[3][block * 16 + i],
+            );
+            let (x0, x1) = (xs[2 * i], xs[2 * i + 1]);
+            acc[0] += E2M1[(b0 & 0xF) as usize] * sc[0] * x0;
+            acc[1] += E2M1[(b1 & 0xF) as usize] * sc[1] * x0;
+            acc[2] += E2M1[(b2 & 0xF) as usize] * sc[2] * x0;
+            acc[3] += E2M1[(b3 & 0xF) as usize] * sc[3] * x0;
+            acc[0] += E2M1[(b0 >> 4) as usize] * sc[0] * x1;
+            acc[1] += E2M1[(b1 >> 4) as usize] * sc[1] * x1;
+            acc[2] += E2M1[(b2 >> 4) as usize] * sc[2] * x1;
+            acc[3] += E2M1[(b3 >> 4) as usize] * sc[3] * x1;
+        }
     }
     acc
 }
