@@ -69,6 +69,66 @@ pub struct GdpState {
 
 /// One GDP mixer applied to `x` (`[dim]`), advancing `st`.
 pub fn forward(cfg: &NemoConfig, w: &GdpW, x: &[f32], st: &mut GdpState) -> Result<Vec<f32>> {
+    ensure!(cfg.dim > 0, "nemochonk: GDP needs a non-zero dim");
+    ensure!(
+        x.len() == cfg.dim,
+        "nemochonk: GDP input has {} values, expected {}",
+        x.len(),
+        cfg.dim
+    );
+    let q = matvec(&w.wq, cfg.dim, x);
+    let k = matvec(&w.wk, cfg.dim, x);
+    let v = matvec(&w.wv, cfg.dim, x);
+    let mut o = forward_state(cfg, w, x, q, k, v, st)?;
+    let gate = matvec(&w.wo_gate, cfg.dim, x);
+    gate_and_norm(cfg, w, &mut o, &gate);
+    Ok(matvec(&w.wo, cfg.gdp_v_heads * cfg.gdp_v_dim, &o))
+}
+
+/// `T` independent GDP mixers over one shared state, in token order: the
+/// projections read each weight row once for all `T` activations, the
+/// recurrence stays sequential because each token advances the same state.
+pub fn forward_batch<const T: usize>(
+    cfg: &NemoConfig,
+    w: &GdpW,
+    xs: &[&[f32]; T],
+    st: &mut GdpState,
+) -> Result<[Vec<f32>; T]> {
+    ensure!(cfg.dim > 0, "nemochonk: GDP needs a non-zero dim");
+    for x in xs {
+        ensure!(
+            x.len() == cfg.dim,
+            "nemochonk: GDP input has {} values, expected {}",
+            x.len(),
+            cfg.dim
+        );
+    }
+    let q = matvec_batch(&w.wq, cfg.dim, xs);
+    let k = matvec_batch(&w.wk, cfg.dim, xs);
+    let v = matvec_batch(&w.wv, cfg.dim, xs);
+    let gates = matvec_batch(&w.wo_gate, cfg.dim, xs);
+    let mut os: [Vec<f32>; T] = std::array::from_fn(|_| Vec::new());
+    for (t, ((q, k), v)) in q.into_iter().zip(k).zip(v).enumerate() {
+        let mut o = forward_state(cfg, w, xs[t], q, k, v, st)?;
+        gate_and_norm(cfg, w, &mut o, &gates[t]);
+        os[t] = o;
+    }
+    let refs: [&[f32]; T] = std::array::from_fn(|t| os[t].as_slice());
+    Ok(matvec_batch(&w.wo, cfg.gdp_v_heads * cfg.gdp_v_dim, &refs))
+}
+
+/// The stateful half of a GDP mixer: convolution history, decay/beta and the
+/// delta-product recurrence, from the projected q/k/v. Returns the value-mix
+/// vector before the output gate.
+fn forward_state(
+    cfg: &NemoConfig,
+    w: &GdpW,
+    x: &[f32],
+    q_raw: Vec<f32>,
+    k_raw: Vec<f32>,
+    v_raw: Vec<f32>,
+    st: &mut GdpState,
+) -> Result<Vec<f32>> {
     let dim = cfg.dim;
     let nk = cfg.gdp_qk_heads;
     let nh = cfg.gdp_v_heads;
@@ -129,9 +189,6 @@ pub fn forward(cfg: &NemoConfig, w: &GdpW, x: &[f32], st: &mut GdpState) -> Resu
         st.conv.len()
     );
 
-    let q_raw = matvec(&w.wq, dim, x);
-    let k_raw = matvec(&w.wk, dim, x);
-    let v_raw = matvec(&w.wv, dim, x);
     let (q_hist, rest) = st.conv.split_at_mut(hist * qw);
     let (k_hist, v_hist) = rest.split_at_mut(hist * kw);
     let q = conv_stream(q_hist, &w.conv_q, &q_raw, kernel);
@@ -191,11 +248,14 @@ pub fn forward(cfg: &NemoConfig, w: &GdpW, x: &[f32], st: &mut GdpState) -> Resu
             dot(s, &qhat[kh * dk..(kh + 1) * dk])
         })
         .collect();
+    Ok(o)
+}
 
-    // `o_norm` is `RMSNormGated(norm_before_gate=False)`: the SiLU gate is
-    // applied first, then the per-head RMS norm and the head's weight slice.
-    let gate = matvec(&w.wo_gate, dim, x);
-    for (v, g) in o.iter_mut().zip(&gate) {
+/// The output half of a GDP mixer: SiLU gate, per-head RMS norm, head weight.
+fn gate_and_norm(cfg: &NemoConfig, w: &GdpW, o: &mut [f32], gate: &[f32]) {
+    let nh = cfg.gdp_v_heads;
+    let dv = cfg.gdp_v_dim;
+    for (v, g) in o.iter_mut().zip(gate) {
         *v *= silu(*g);
     }
     let eps = cfg.norm_eps;
@@ -206,7 +266,6 @@ pub fn forward(cfg: &NemoConfig, w: &GdpW, x: &[f32], st: &mut GdpState) -> Resu
             *v = *v * scale * n;
         }
     }
-    Ok(matvec(&w.wo, ow, &o))
 }
 
 /// One generalized Householder factor on a state row:
@@ -255,6 +314,25 @@ fn matvec(w: &[f32], cols: usize, x: &[f32]) -> Vec<f32> {
             }
         });
     out
+}
+
+/// `T` independent matvecs over the same matrix: each weight row is read once
+/// and drives `T` accumulator chains, one per activation. Every chain is the
+/// same ascending-`j` [`dot`] as [`matvec`].
+fn matvec_batch<const T: usize>(w: &[f32], cols: usize, xs: &[&[f32]; T]) -> [Vec<f32>; T] {
+    let rows = w.len() / cols;
+    let mut out = vec![[0.0f32; T]; rows];
+    out.par_iter_mut().enumerate().for_each(|(r, o)| {
+        let row = &w[r * cols..(r + 1) * cols];
+        let mut a = [0.0f32; T];
+        for (j, &wj) in row.iter().enumerate() {
+            for (t, x) in xs.iter().enumerate() {
+                a[t] = wj.mul_add(x[j], a[t]);
+            }
+        }
+        *o = a;
+    });
+    std::array::from_fn(|t| out.iter().map(|a| a[t]).collect())
 }
 
 /// Four independent accumulator chains against one activation, interleaved so

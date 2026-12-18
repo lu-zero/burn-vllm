@@ -255,6 +255,47 @@ pub fn block_matmul(
     check_overflow(w_bf16, x, out)
 }
 
+/// `T` independent [`block_matvec`]s over the same weights: each weight row is
+/// read once and drives one accumulator chain per token. Every token's chain
+/// is the same block-then-`j` order as [`block_dot`].
+pub fn block_matmul_tokens<const T: usize>(
+    w_bf16: &[u16],
+    qscale: &[f32],
+    rows: usize,
+    cols: usize,
+    xs: &[&[f32]; T],
+) -> Result<[Vec<f32>; T]> {
+    check_matrix(w_bf16, qscale, rows, cols)?;
+    for x in xs {
+        ensure!(
+            x.len() == cols,
+            "nemochonk fp8: input has {} values, expected {cols}",
+            x.len()
+        );
+    }
+    let nb = cols / BLOCK;
+    let mut out = vec![[0.0f32; T]; rows];
+    out.par_iter_mut().enumerate().for_each(|(r, o)| {
+        let w_row = &w_bf16[r * cols..(r + 1) * cols];
+        let qs_row = &qscale[r * nb..(r + 1) * nb];
+        let mut y = [0.0f32; T];
+        for (b, &scale) in qs_row.iter().enumerate() {
+            let mut p = [0.0f32; T];
+            for j in b * BLOCK..(b + 1) * BLOCK {
+                let wj = bf16_to_f32(w_row[j]);
+                for (t, x) in xs.iter().enumerate() {
+                    p[t] += wj * x[j];
+                }
+            }
+            for (t, a) in y.iter_mut().enumerate() {
+                *a += p[t] * scale;
+            }
+        }
+        *o = y;
+    });
+    Ok(std::array::from_fn(|t| out.iter().map(|a| a[t]).collect()))
+}
+
 /// `n = x.len() / cols` independent matvecs, assumes the lengths were checked.
 fn batch_into(
     w_bf16: &[u16],

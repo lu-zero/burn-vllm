@@ -253,10 +253,80 @@ pub fn forward_split(
     )?;
 
     let (ids, weights) = w.route(cfg, routed)?;
-
-    // Latent down projection, then the selected experts in selection order.
     let mut xl = vec![0.0f32; latent];
     matvec(&w.down, dim, routed, &mut xl);
+    let mut y = expert_mix(cfg, w, &ids, &weights, &xl)?;
+    let sy = shared_expert(cfg, w, shared)?;
+    for (o, v) in y.iter_mut().zip(&sy) {
+        *o += v;
+    }
+    Ok(y)
+}
+
+/// `T` tokens through one MoE block: the latent down projection and the shared
+/// expert read each weight row once for all tokens, the routing and the routed
+/// experts stay per token.
+pub fn forward_split_batch<const T: usize>(
+    cfg: &NemoConfig,
+    w: &MoeW,
+    routeds: &[&[f32]; T],
+    shareds: &[&[f32]; T],
+) -> Result<[Vec<f32>; T]> {
+    let dim = cfg.dim;
+    let hidden = cfg.expert_hidden;
+    for (i, x) in routeds.iter().enumerate() {
+        ensure!(
+            x.len() == dim,
+            "nemochonk MoE: routed[{i}] input has {} values, expected {dim}",
+            x.len()
+        );
+    }
+    for (i, x) in shareds.iter().enumerate() {
+        ensure!(
+            x.len() == dim,
+            "nemochonk MoE: shared[{i}] input has {} values, expected {dim}",
+            x.len()
+        );
+    }
+    let routes: Vec<([u32; TOPK], [f32; TOPK])> = routeds
+        .iter()
+        .map(|x| w.route(cfg, x))
+        .collect::<Result<_>>()?;
+    let xls = matvec_tokens(&w.down, dim, routeds);
+    let mut ys: [Vec<f32>; T] = std::array::from_fn(|_| Vec::new());
+    for (t, (ids, weights)) in routes.iter().enumerate() {
+        ys[t] = expert_mix(cfg, w, ids, weights, &xls[t])?;
+    }
+
+    let mut shs = fp8::block_matmul_tokens(&w.shared_w1, &w.shared_qs1, hidden, dim, shareds)?;
+    for sh in &mut shs {
+        for v in sh.iter_mut() {
+            *v = srelu(*v);
+        }
+    }
+    let refs: [&[f32]; T] = std::array::from_fn(|t| shs[t].as_slice());
+    let sys = fp8::block_matmul_tokens(&w.shared_w2, &w.shared_qs2, dim, hidden, &refs)?;
+    for (y, sy) in ys.iter_mut().zip(&sys) {
+        for (o, v) in y.iter_mut().zip(sy) {
+            *o += v;
+        }
+    }
+    Ok(ys)
+}
+
+/// The routed half of a MoE block from the latent input `xl`: every selected
+/// expert, the weighted sum in selection order, the routed norm and the up
+/// projection.
+fn expert_mix(
+    cfg: &NemoConfig,
+    w: &MoeW,
+    ids: &[u32; TOPK],
+    weights: &[f32; TOPK],
+    xl: &[f32],
+) -> Result<Vec<f32>> {
+    let dim = cfg.dim;
+    let hidden = cfg.expert_hidden;
+    let latent = cfg.expert_latent;
     // One flat task per (expert, row) so all threads share the work: the
     // weighted sum below stays in selection order, which keeps it bit-identical
     // to running the experts one after another.
@@ -270,7 +340,7 @@ pub fn forward_split(
     hiddens.par_chunks_mut(4).enumerate().for_each(|(g, out)| {
         let idx = g * 4;
         let e = &w.experts[selected[idx / hidden].0];
-        expert_up(cfg, e, &xl, idx % hidden, out);
+        expert_up(cfg, e, xl, idx % hidden, out);
     });
     for v in &mut hiddens {
         *v = srelu(*v);
@@ -292,8 +362,13 @@ pub fn forward_split(
     let yr = rms_norm(&routed, &w.routed_norm, cfg.norm_eps)?;
     let mut y = vec![0.0f32; dim];
     matvec(&w.up, latent, &yr, &mut y);
+    Ok(y)
+}
 
-    // Shared expert: FP8 block-scaled up/down, added ungated.
+/// The shared expert: one FP8 block-scaled up/down pair, ungated.
+fn shared_expert(cfg: &NemoConfig, w: &MoeW, shared: &[f32]) -> Result<Vec<f32>> {
+    let dim = cfg.dim;
+    let hidden = cfg.expert_hidden;
     let mut sh = vec![0.0f32; hidden];
     fp8::block_matvec(&w.shared_w1, &w.shared_qs1, hidden, dim, shared, &mut sh)?;
     for v in &mut sh {
@@ -301,10 +376,25 @@ pub fn forward_split(
     }
     let mut sy = vec![0.0f32; dim];
     fp8::block_matvec(&w.shared_w2, &w.shared_qs2, dim, hidden, &sh, &mut sy)?;
-    for (o, v) in y.iter_mut().zip(&sy) {
-        *o += v;
-    }
-    Ok(y)
+    Ok(sy)
+}
+
+/// `T` independent matvecs over one matrix, one ascending accumulator per
+/// token, sharing each weight load.
+fn matvec_tokens<const T: usize>(w: &[f32], cols: usize, xs: &[&[f32]; T]) -> [Vec<f32>; T] {
+    let rows = w.len() / cols;
+    let mut out = vec![[0.0f32; T]; rows];
+    out.par_iter_mut().enumerate().for_each(|(r, o)| {
+        let row = &w[r * cols..(r + 1) * cols];
+        let mut a = [0.0f32; T];
+        for (j, &wj) in row.iter().enumerate() {
+            for (t, x) in xs.iter().enumerate() {
+                a[t] += wj * x[j];
+            }
+        }
+        *o = a;
+    });
+    std::array::from_fn(|t| out.iter().map(|a| a[t]).collect())
 }
 
 /// Four rows of one MXFP4 expert's up projection, starting at row `r0`:

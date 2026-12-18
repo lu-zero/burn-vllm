@@ -66,6 +66,36 @@ pub fn forward(cfg: &NemoConfig, w: &FfnW, x: &[f32]) -> Result<Vec<f32>> {
     Ok(y)
 }
 
+/// `T` tokens through one squared-ReLU FFN: the projections read each weight
+/// row once for all tokens; each token's chain is [`forward`]'s.
+pub fn forward_batch<const T: usize>(
+    cfg: &NemoConfig,
+    w: &FfnW,
+    xs: &[&[f32]; T],
+) -> Result<[Vec<f32>; T]> {
+    let dim = cfg.dim;
+    let hidden = cfg.ffn_hidden;
+    ensure!(
+        dim > 0 && hidden > 0,
+        "nemochonk: dense FFN needs non-zero dim and ffn_hidden"
+    );
+    for x in xs {
+        ensure!(
+            x.len() == dim,
+            "nemochonk: dense FFN input has {} values, expected {dim}",
+            x.len()
+        );
+    }
+    let mut hs = fp8::block_matmul_tokens(&w.w1, &w.qs1, hidden, dim, xs)?;
+    for h in &mut hs {
+        for v in h.iter_mut() {
+            *v = srelu(*v);
+        }
+    }
+    let refs: [&[f32]; T] = std::array::from_fn(|t| hs[t].as_slice());
+    fp8::block_matmul_tokens(&w.w2, &w.qs2, dim, hidden, &refs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -114,22 +114,7 @@ pub fn forward(
         st.kv.len()
     );
     if let Some(sel) = sel {
-        ensure!(!sel.is_empty(), "nemochonk: empty DSA selection");
-        let mut prev = None;
-        for &s in sel {
-            let s = s as usize;
-            ensure!(
-                s <= pos,
-                "nemochonk: selected key {s} is outside the causal prefix [0, {pos}]"
-            );
-            if let Some(p) = prev {
-                ensure!(
-                    s > p,
-                    "nemochonk: selection must be strictly ascending, got {p} then {s}"
-                );
-            }
-            prev = Some(s);
-        }
+        check_selection(sel, pos)?;
     }
 
     let mut q = vec![0.0f32; q_dim];
@@ -158,55 +143,208 @@ pub fn forward(
     // Heads are independent (each reads the shared cache, writes its own
     // slice), so the parallel map is deterministic.
     ctx.par_chunks_mut(hd).enumerate().for_each(|(h, c)| {
-        let kvh = h / group;
-        let qh = &q[h * hd..(h + 1) * hd];
-        let mut scores = vec![0.0f32; positions.len()];
-        let mut m = f32::NEG_INFINITY;
-        let key_at = |p: usize| &st.kv[p * 2 * kv_dim + kvh * hd..p * 2 * kv_dim + (kvh + 1) * hd];
-        let mut i = 0;
-        while i + 4 <= positions.len() {
-            let (k0, k1, k2, k3) = (
-                key_at(positions[i]),
-                key_at(positions[i + 1]),
-                key_at(positions[i + 2]),
-                key_at(positions[i + 3]),
-            );
-            let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            for (j, &q) in qh.iter().enumerate() {
-                a0 += k0[j] * q;
-                a1 += k1[j] * q;
-                a2 += k2[j] * q;
-                a3 += k3[j] * q;
-            }
-            for (s, a) in scores[i..i + 4].iter_mut().zip([a0, a1, a2, a3]) {
-                *s = a * scale;
-                m = m.max(*s);
-            }
-            i += 4;
-        }
-        for (j, &p) in positions[i..].iter().enumerate() {
-            scores[i + j] = dot(key_at(p), qh) * scale;
-            m = m.max(scores[i + j]);
-        }
-        let mut acc = vec![0.0f32; hd];
-        let mut sum = 0.0f32;
-        for (i, &p) in positions.iter().enumerate() {
-            let e = (scores[i] - m).exp();
-            sum += e;
-            let base = p * 2 * kv_dim + kv_dim + kvh * hd;
-            for (a, &vv) in acc.iter_mut().zip(&st.kv[base..base + hd]) {
-                *a += e * vv;
-            }
-        }
-        let inv = 1.0 / sum;
-        for (out, a) in c.iter_mut().zip(&acc) {
-            *out = a * inv;
-        }
+        let head = head_ctx(
+            &st.kv,
+            kv_dim,
+            h / group,
+            hd,
+            &positions,
+            &q[h * hd..(h + 1) * hd],
+            scale,
+        );
+        c.copy_from_slice(&head);
     });
 
     let mut out = vec![0.0f32; cfg.dim];
     matvec(&w.wo, q_dim, &ctx, &mut out);
     Ok(out)
+}
+
+/// `T` tokens through one attention block, in token order: the projections
+/// read each weight row once for all tokens, the keys and values are appended
+/// in order, and every `(token, head)` softmax runs as one task. Each token's
+/// arithmetic is exactly [`forward`]'s.
+pub fn forward_batch<const T: usize>(
+    cfg: &NemoConfig,
+    w: &AttnW,
+    xs: &[&[f32]; T],
+    st: &mut AttnState,
+    pos0: usize,
+    sels: &[Option<&[u32]>; T],
+) -> Result<[Vec<f32>; T]> {
+    let hd = cfg.head_dim;
+    let nh = cfg.n_heads;
+    let nkv = cfg.n_kv_heads;
+    ensure!(hd > 0, "nemochonk: attention head_dim must be non-zero");
+    ensure!(
+        nh > 0 && nkv > 0 && nh % nkv == 0,
+        "nemochonk: attention needs n_heads ({nh}) divisible by n_kv_heads ({nkv})"
+    );
+    ensure!(cfg.dim > 0, "nemochonk: attention needs a non-zero dim");
+    let q_dim = nh * hd;
+    let kv_dim = nkv * hd;
+    ensure!(
+        w.wq.len() == q_dim * cfg.dim
+            && w.wk.len() == kv_dim * cfg.dim
+            && w.wv.len() == kv_dim * cfg.dim
+            && w.wo.len() == cfg.dim * q_dim,
+        "nemochonk: attention weights do not match the config"
+    );
+    ensure!(
+        pos0 == st.pos,
+        "nemochonk: attention position {pos0} does not match the cache position {}",
+        st.pos
+    );
+    ensure!(
+        st.kv.len() % (2 * kv_dim) == 0 && st.kv.len() >= pos0 * 2 * kv_dim,
+        "nemochonk: attention cache holds {} values, not a prefix of {pos0} positions of {kv_dim} keys and values",
+        st.kv.len()
+    );
+    for (t, x) in xs.iter().enumerate() {
+        ensure!(
+            x.len() == cfg.dim,
+            "nemochonk: attention input has {} values, expected {}",
+            x.len(),
+            cfg.dim
+        );
+        if let Some(sel) = sels[t] {
+            check_selection(sel, pos0 + t)?;
+        }
+    }
+
+    let qs = matvec_batch(&w.wq, cfg.dim, xs);
+    let ks = matvec_batch(&w.wk, cfg.dim, xs);
+    let vs = matvec_batch(&w.wv, cfg.dim, xs);
+    for t in 0..T {
+        let pos = pos0 + t;
+        let start = pos * 2 * kv_dim;
+        let end = start + 2 * kv_dim;
+        if st.kv.len() < end {
+            st.kv.resize(end, 0.0);
+        }
+        st.kv[start..start + kv_dim].copy_from_slice(&ks[t]);
+        st.kv[start + kv_dim..end].copy_from_slice(&vs[t]);
+        st.pos = pos + 1;
+    }
+
+    let positions: Vec<Vec<usize>> = (0..T)
+        .map(|t| match sels[t] {
+            Some(sel) => sel.iter().map(|&p| p as usize).collect(),
+            None => (0..=pos0 + t).collect(),
+        })
+        .collect();
+    let scale = 1.0 / (hd as f32).sqrt();
+    let group = nh / nkv;
+    let mut ctx = vec![0.0f32; T * q_dim];
+    ctx.par_chunks_mut(hd).enumerate().for_each(|(task, c)| {
+        let (t, h) = (task / nh, task % nh);
+        let head = head_ctx(
+            &st.kv,
+            kv_dim,
+            h / group,
+            hd,
+            &positions[t],
+            &qs[t][h * hd..(h + 1) * hd],
+            scale,
+        );
+        c.copy_from_slice(&head);
+    });
+    let ctx_refs: [&[f32]; T] = std::array::from_fn(|t| &ctx[t * q_dim..(t + 1) * q_dim]);
+    Ok(matvec_batch(&w.wo, q_dim, &ctx_refs))
+}
+
+/// Causal-prefix check of a DSA selection at `pos`.
+fn check_selection(sel: &[u32], pos: usize) -> Result<()> {
+    ensure!(!sel.is_empty(), "nemochonk: empty DSA selection");
+    let mut prev = None;
+    for &s in sel {
+        let s = s as usize;
+        ensure!(
+            s <= pos,
+            "nemochonk: selected key {s} is outside the causal prefix [0, {pos}]"
+        );
+        if let Some(p) = prev {
+            ensure!(
+                s > p,
+                "nemochonk: selection must be strictly ascending, got {p} then {s}"
+            );
+        }
+        prev = Some(s);
+    }
+    Ok(())
+}
+
+/// One head's softmax read: `scores = k[qh] * scale` over `positions`, then the
+/// value mix in ascending position order.
+fn head_ctx(
+    kv: &[f32],
+    kv_dim: usize,
+    kvh: usize,
+    hd: usize,
+    positions: &[usize],
+    qh: &[f32],
+    scale: f32,
+) -> Vec<f32> {
+    let mut scores = vec![0.0f32; positions.len()];
+    let mut m = f32::NEG_INFINITY;
+    let key_at = |p: usize| &kv[p * 2 * kv_dim + kvh * hd..p * 2 * kv_dim + (kvh + 1) * hd];
+    let mut i = 0;
+    while i + 4 <= positions.len() {
+        let (k0, k1, k2, k3) = (
+            key_at(positions[i]),
+            key_at(positions[i + 1]),
+            key_at(positions[i + 2]),
+            key_at(positions[i + 3]),
+        );
+        let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for (j, &q) in qh.iter().enumerate() {
+            a0 += k0[j] * q;
+            a1 += k1[j] * q;
+            a2 += k2[j] * q;
+            a3 += k3[j] * q;
+        }
+        for (s, a) in scores[i..i + 4].iter_mut().zip([a0, a1, a2, a3]) {
+            *s = a * scale;
+            m = m.max(*s);
+        }
+        i += 4;
+    }
+    for (j, &p) in positions[i..].iter().enumerate() {
+        scores[i + j] = dot(key_at(p), qh) * scale;
+        m = m.max(scores[i + j]);
+    }
+    let mut acc = vec![0.0f32; hd];
+    let mut sum = 0.0f32;
+    for (i, &p) in positions.iter().enumerate() {
+        let e = (scores[i] - m).exp();
+        sum += e;
+        let base = p * 2 * kv_dim + kv_dim + kvh * hd;
+        for (a, &vv) in acc.iter_mut().zip(&kv[base..base + hd]) {
+            *a += e * vv;
+        }
+    }
+    let inv = 1.0 / sum;
+    for a in &mut acc {
+        *a *= inv;
+    }
+    acc
+}
+
+/// `T` independent matvecs over one matrix, sharing each weight load.
+fn matvec_batch<const T: usize>(w: &[f32], cols: usize, xs: &[&[f32]; T]) -> [Vec<f32>; T] {
+    let rows = w.len() / cols;
+    let mut out = vec![[0.0f32; T]; rows];
+    out.par_iter_mut().enumerate().for_each(|(r, o)| {
+        let row = &w[r * cols..(r + 1) * cols];
+        let mut a = [0.0f32; T];
+        for (j, &wj) in row.iter().enumerate() {
+            for (t, x) in xs.iter().enumerate() {
+                a[t] += wj * x[j];
+            }
+        }
+        *o = a;
+    });
+    std::array::from_fn(|t| out.iter().map(|a| a[t]).collect())
 }
 
 /// `out[r] = dot(w[r, :], x)` for a row-major `[rows, cols]` matrix.

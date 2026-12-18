@@ -47,8 +47,13 @@ use super::moe::ExpertW;
 use super::mtp::{MtpState, SpecTarget, Verify};
 use super::{
     AttnW, FfnW, GdpW, IndexerW, MoeW, MtpW, NemoConfig, NemoState, WideResidual, attention, dump,
-    dump_end_step, ffn, fp8, gdp, indexer, moe, mxfp4,
+    dump_enabled, dump_end_step, ffn, fp8, gdp, indexer, moe, mxfp4,
 };
+
+/// Tokens processed together by the grouped prefill walk. Each token keeps its
+/// own accumulator chains; grouping only lets a weight row serve several
+/// tokens per read.
+const GROUP_TOKENS: usize = 16;
 
 /// The assembled NemoChonk decoder.
 #[derive(Debug, Default)]
@@ -287,6 +292,14 @@ impl NemoModel {
             cfg.wide_streams
         );
 
+        if tokens.len() > 1 && !dump_enabled() {
+            let mut last = vec![0.0f32; cfg.dim];
+            for group in tokens.chunks(GROUP_TOKENS) {
+                last = self.run_group(st, group, &mut all_hidden)?;
+            }
+            return Ok(last);
+        }
+
         let mut last = vec![0.0f32; cfg.dim];
         for &tok in tokens {
             let pos = st.pos;
@@ -320,6 +333,83 @@ impl NemoModel {
                 all.extend_from_slice(&last);
             }
         }
+        Ok(last)
+    }
+
+    /// Runs a group of tokens slot-major: slot `l` for every token of the group
+    /// before slot `l + 1`. Each token has its own wide-residual streams; the
+    /// mixer caches in `st` are shared and updated in token order, which is
+    /// exactly the order a per-token walk would use them in.
+    fn run_group(
+        &self,
+        st: &mut NemoState,
+        tokens: &[u32],
+        all_hidden: &mut Option<&mut Vec<f32>>,
+    ) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let base = st.pos;
+        let mut wides = Vec::with_capacity(tokens.len());
+        for (i, &tok) in tokens.iter().enumerate() {
+            ensure!(
+                (tok as usize) < cfg.vocab,
+                "nemochonk: token {tok} is outside the vocabulary of {}",
+                cfg.vocab
+            );
+            ensure!(
+                base + i < cfg.max_pos,
+                "nemochonk: position {} is beyond max_position_embeddings {}",
+                base + i,
+                cfg.max_pos
+            );
+            let emb = &self.embed[tok as usize * cfg.dim..(tok as usize + 1) * cfg.dim];
+            let mut wide = WideResidual::new(cfg)?;
+            init_streams(&mut wide, emb)?;
+            wide.readout_logit.clone_from(&self.wide_readout);
+            wides.push(wide);
+        }
+
+        for (slot, block) in self.blocks.iter().enumerate() {
+            let bs = &mut st.blocks[slot];
+            match (&block.mixer, wides.len()) {
+                (Some(Mixer::Gdp(w)), 4) => run_gdp_group::<4>(cfg, block, w, bs, &mut wides)?,
+                (Some(Mixer::Gdp(w)), 8) => run_gdp_group::<8>(cfg, block, w, bs, &mut wides)?,
+                (Some(Mixer::Gdp(w)), 16) => run_gdp_group::<16>(cfg, block, w, bs, &mut wides)?,
+                (Some(Mixer::Attn { w, indexer }), 4) => {
+                    run_attn_group::<4>(cfg, block, w, indexer.as_ref(), bs, &mut wides, base)?
+                }
+                (Some(Mixer::Attn { w, indexer }), 8) => {
+                    run_attn_group::<8>(cfg, block, w, indexer.as_ref(), bs, &mut wides, base)?
+                }
+                (Some(Mixer::Attn { w, indexer }), 16) => {
+                    run_attn_group::<16>(cfg, block, w, indexer.as_ref(), bs, &mut wides, base)?
+                }
+                _ => {
+                    for (i, wide) in wides.iter_mut().enumerate() {
+                        run_mixer(cfg, block, bs, wide, base + i, slot)?;
+                    }
+                }
+            }
+            match (block.ffn.is_some(), wides.len()) {
+                (true, 4) => run_ffn_group::<4>(cfg, block, &mut wides)?,
+                (true, 8) => run_ffn_group::<8>(cfg, block, &mut wides)?,
+                (true, 16) => run_ffn_group::<16>(cfg, block, &mut wides)?,
+                _ => {
+                    for wide in wides.iter_mut() {
+                        run_ffn(cfg, block, bs, wide, slot)?;
+                    }
+                }
+            }
+        }
+
+        let mut last = vec![0.0f32; cfg.dim];
+        for wide in &wides {
+            last = wide.readout()?;
+            if let Some(all) = all_hidden.as_deref_mut() {
+                all.extend_from_slice(&last);
+            }
+        }
+        st.pos = base + tokens.len();
+        st.wide = wides.pop().expect("a group has at least one token");
         Ok(last)
     }
 
@@ -513,6 +603,19 @@ fn run_block(
     pos: usize,
     slot: usize,
 ) -> Result<()> {
+    run_mixer(cfg, block, bs, wide, pos, slot)?;
+    run_ffn(cfg, block, bs, wide, slot)
+}
+
+/// The mixer half of [`run_block`].
+fn run_mixer(
+    cfg: &NemoConfig,
+    block: &Block,
+    bs: &mut super::state::BlockState,
+    wide: &mut WideResidual,
+    pos: usize,
+    slot: usize,
+) -> Result<()> {
     if let Some(mixer) = &block.mixer {
         wide.read_logit.clone_from(&block.mixer_conn.read);
         let h = wide.read()?;
@@ -541,7 +644,17 @@ fn run_block(
         wide.write(&y)?;
         dump(&format!("l{slot}_mixer"), &y);
     }
+    Ok(())
+}
 
+/// The FFN half of [`run_block`].
+fn run_ffn(
+    cfg: &NemoConfig,
+    block: &Block,
+    _bs: &mut super::state::BlockState,
+    wide: &mut WideResidual,
+    slot: usize,
+) -> Result<()> {
     if let Some(kind) = &block.ffn {
         wide.read_logit.clone_from(&block.ffn_conn.read);
         let h = wide.read()?;
@@ -561,6 +674,132 @@ fn run_block(
         wide.retention_logit.clone_from(&block.ffn_conn.retention);
         wide.write(&y)?;
         dump(&format!("l{slot}_ffn"), &y);
+    }
+    Ok(())
+}
+
+/// The mixer half of [`run_group`] for `T` tokens of one GDP slot: the
+/// projections are shared across tokens, the recurrence runs in token order.
+fn run_gdp_group<const T: usize>(
+    cfg: &NemoConfig,
+    block: &Block,
+    w: &GdpW,
+    bs: &mut super::state::BlockState,
+    wides: &mut [WideResidual],
+) -> Result<()> {
+    debug_assert_eq!(wides.len(), T);
+    let mut xs: Vec<Vec<f32>> = Vec::with_capacity(T);
+    for wide in wides.iter_mut() {
+        wide.read_logit.clone_from(&block.mixer_conn.read);
+        let h = wide.read()?;
+        xs.push(rms_norm(&h, &block.mixer_norm, cfg.norm_eps)?);
+    }
+    let refs: [&[f32]; T] = std::array::from_fn(|t| xs[t].as_slice());
+    let ys = gdp::forward_batch::<T>(cfg, w, &refs, &mut bs.gdp)?;
+    for (wide, y) in wides.iter_mut().zip(ys) {
+        wide.write_logit.clone_from(&block.mixer_conn.write);
+        wide.retention_logit.clone_from(&block.mixer_conn.retention);
+        wide.write(&y)?;
+    }
+    Ok(())
+}
+
+/// The mixer half of [`run_group`] for `T` tokens of one attention slot: the
+/// indexer keys are appended in token order, the projections are shared.
+#[allow(clippy::too_many_arguments)]
+fn run_attn_group<const T: usize>(
+    cfg: &NemoConfig,
+    block: &Block,
+    w: &AttnW,
+    indexer: Option<&IndexerW>,
+    bs: &mut super::state::BlockState,
+    wides: &mut [WideResidual],
+    base: usize,
+) -> Result<()> {
+    debug_assert_eq!(wides.len(), T);
+    let mut xs: Vec<Vec<f32>> = Vec::with_capacity(T);
+    for wide in wides.iter_mut() {
+        wide.read_logit.clone_from(&block.mixer_conn.read);
+        let h = wide.read()?;
+        xs.push(rms_norm(&h, &block.mixer_norm, cfg.norm_eps)?);
+    }
+    let mut sels: Vec<Option<Vec<u32>>> = Vec::with_capacity(T);
+    for (t, x) in xs.iter().enumerate() {
+        match indexer {
+            Some(iw) => {
+                let pos = base + t;
+                let n = cfg.dsa_head_dim;
+                let key = iw.key(cfg, x)?;
+                bs.indexer_keys.truncate(pos * n);
+                bs.indexer_keys.extend_from_slice(&key);
+                let mut sel = vec![0u32; cfg.dsa_topk];
+                let count = indexer::select(cfg, iw, x, &bs.indexer_keys, pos, &mut sel)?;
+                sel.truncate(count);
+                sels.push(Some(sel));
+            }
+            None => sels.push(None),
+        }
+    }
+    let sel_refs: [Option<&[u32]>; T] = std::array::from_fn(|t| sels[t].as_deref());
+    let refs: [&[f32]; T] = std::array::from_fn(|t| xs[t].as_slice());
+    let ys = attention::forward_batch::<T>(cfg, w, &refs, &mut bs.attn, base, &sel_refs)?;
+    for (wide, y) in wides.iter_mut().zip(ys) {
+        wide.write_logit.clone_from(&block.mixer_conn.write);
+        wide.retention_logit.clone_from(&block.mixer_conn.retention);
+        wide.write(&y)?;
+    }
+    Ok(())
+}
+
+/// The FFN half of [`run_group`] for `T` tokens: the projections read each
+/// weight row once for all tokens, each token's chain is unchanged.
+fn run_ffn_group<const T: usize>(
+    cfg: &NemoConfig,
+    block: &Block,
+    wides: &mut [WideResidual],
+) -> Result<()> {
+    debug_assert_eq!(wides.len(), T);
+    match &block.ffn {
+        Some(Ffn::Dense(w)) => {
+            let mut xs: Vec<Vec<f32>> = Vec::with_capacity(T);
+            for wide in wides.iter_mut() {
+                wide.read_logit.clone_from(&block.ffn_conn.read);
+                let h = wide.read()?;
+                xs.push(rms_norm(&h, &block.ffn_norm, cfg.norm_eps)?);
+            }
+            let refs: [&[f32]; T] = std::array::from_fn(|t| xs[t].as_slice());
+            let ys = ffn::forward_batch::<T>(cfg, w, &refs)?;
+            write_group(block, wides, ys)
+        }
+        Some(Ffn::Moe(w)) => {
+            let mut routeds: Vec<Vec<f32>> = Vec::with_capacity(T);
+            let mut shareds: Vec<Vec<f32>> = Vec::with_capacity(T);
+            for wide in wides.iter_mut() {
+                wide.read_logit.clone_from(&block.ffn_conn.read);
+                let h = wide.read()?;
+                let streams: Vec<f32> = wide.streams.concat();
+                routeds.push(w.shortcut_input(cfg, &streams)?);
+                shareds.push(rms_norm(&h, &block.ffn_norm, cfg.norm_eps)?);
+            }
+            let rrefs: [&[f32]; T] = std::array::from_fn(|t| routeds[t].as_slice());
+            let srefs: [&[f32]; T] = std::array::from_fn(|t| shareds[t].as_slice());
+            let ys = moe::forward_split_batch::<T>(cfg, w, &rrefs, &srefs)?;
+            write_group(block, wides, ys)
+        }
+        None => Ok(()),
+    }
+}
+
+/// Writes grouped mixer outputs back through the FFN connection.
+fn write_group<const T: usize>(
+    block: &Block,
+    wides: &mut [WideResidual],
+    ys: [Vec<f32>; T],
+) -> Result<()> {
+    for (wide, y) in wides.iter_mut().zip(ys) {
+        wide.write_logit.clone_from(&block.ffn_conn.write);
+        wide.retention_logit.clone_from(&block.ffn_conn.retention);
+        wide.write(&y)?;
     }
     Ok(())
 }
