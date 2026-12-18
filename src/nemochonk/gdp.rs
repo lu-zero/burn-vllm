@@ -28,11 +28,11 @@ const DELTA_EPS: f32 = 1e-6;
 #[derive(Debug, Default, Clone)]
 pub struct GdpW {
     /// `wq`: `[nk * dk, dim]`.
-    pub wq: Rows4,
+    pub wq: Proj,
     /// `wk`: `[hh * nk * dk, dim]`, factor `(h, i)` at rows `(h * hh + i) * dk`.
-    pub wk: Rows4,
+    pub wk: Proj,
     /// `wv`: `[hh * nh * dv, dim]`, factor `(h, i)` at rows `(h * hh + i) * dv`.
-    pub wv: Rows4,
+    pub wv: Proj,
     /// `q_conv1d`: `[nk * dk, kernel]`, channel `c` taps at `c * kernel`.
     pub conv_q: Vec<f32>,
     /// `k_conv1d`: `[hh * nk * dk, kernel]`.
@@ -50,9 +50,9 @@ pub struct GdpW {
     /// `o_norm`: `[nh * dv]`.
     pub o_norm: Vec<f32>,
     /// `wo_gate`: `[nh * dv, dim]`.
-    pub wo_gate: Rows4,
+    pub wo_gate: Proj,
     /// `wo`: `[dim, nh * dv]`.
-    pub wo: Rows4,
+    pub wo: Proj,
 }
 
 /// GDP recurrent state.
@@ -78,7 +78,7 @@ pub fn forward(cfg: &NemoConfig, w: &GdpW, x: &[f32], st: &mut GdpState) -> Resu
         cfg.dim
     );
     // q, k, v and the gate all read the same activation: one dispatch.
-    let [q, k, v, gate] = Rows4::matvec_multi([&w.wq, &w.wk, &w.wv, &w.wo_gate], x);
+    let [q, k, v, gate] = Proj::matvec_multi([&w.wq, &w.wk, &w.wv, &w.wo_gate], x);
     let mut o = forward_state(cfg, w, x, q, k, v, st)?;
     gate_and_norm(cfg, w, &mut o, &gate);
     Ok(w.wo.matvec(&o))
@@ -103,7 +103,7 @@ pub fn forward_batch<const T: usize>(
         );
     }
     // q, k, v and the gate all read the same activations: one dispatch.
-    let [q, k, v, gates] = Rows4::matvec_tokens_multi([&w.wq, &w.wk, &w.wv, &w.wo_gate], xs);
+    let [q, k, v, gates] = Proj::matvec_tokens_multi([&w.wq, &w.wk, &w.wv, &w.wo_gate], xs);
     let mut os: [Vec<f32>; T] = std::array::from_fn(|_| Vec::new());
     for (t, ((q, k), v)) in q.into_iter().zip(k).zip(v).enumerate() {
         let mut o = forward_state(cfg, w, xs[t], q, k, v, st)?;
@@ -365,27 +365,176 @@ impl Rows4 {
     fn group(&self, g: usize) -> &[f32] {
         &self.data[g * self.cols * 4..][..self.cols * 4]
     }
+}
 
+/// Whether dense GDP projections stay in their GGUF block encoding
+/// (`NEMO_PACKED=1`). Prototype switch: the packed dot uses the quantized
+/// activation kernels, so its logits differ from the exact path.
+pub fn packed_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NEMO_PACKED").as_deref() == Ok("1"))
+}
+
+/// One large GDP projection: exact f32 rows, or the checkpoint's packed GGML
+/// blocks.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Proj {
+    F32(Rows4),
+    Packed(PackedW),
+}
+
+impl Default for Proj {
+    fn default() -> Self {
+        Self::F32(Rows4::default())
+    }
+}
+
+/// A dense projection kept in its GGML block encoding, with the activation
+/// quantized per call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackedW {
+    ty: crate::quant::GgmlType,
+    data: Vec<u8>,
+    rows: usize,
+    cols: usize,
+}
+
+impl PackedW {
+    pub fn new(ty: crate::quant::GgmlType, data: Vec<u8>, rows: usize, cols: usize) -> Self {
+        Self {
+            ty,
+            data,
+            rows,
+            cols,
+        }
+    }
+
+    fn row_bytes(&self) -> usize {
+        self.data.len() / self.rows
+    }
+
+    fn row(&self, r: usize) -> &[u8] {
+        &self.data[r * self.row_bytes()..][..self.row_bytes()]
+    }
+
+    /// Reorders row blocks `[i][h]` into `[h][i]`, the inverse of the
+    /// converter's head-major layout.
+    pub fn permute_blocks(&self, rows_per_head: usize, heads: usize, hh: usize) -> Self {
+        let block = rows_per_head * self.row_bytes();
+        let mut data = vec![0u8; self.data.len()];
+        for i in 0..hh {
+            for h in 0..heads {
+                let src = (i * heads + h) * block;
+                let dst = (h * hh + i) * block;
+                data[dst..dst + block].copy_from_slice(&self.data[src..src + block]);
+            }
+        }
+        Self {
+            data,
+            ..self.clone()
+        }
+    }
+}
+
+impl Proj {
+    pub fn rows(&self) -> usize {
+        match self {
+            Proj::F32(w) => w.rows(),
+            Proj::Packed(w) => w.rows,
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        match self {
+            Proj::F32(w) => w.cols(),
+            Proj::Packed(w) => w.cols,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows() * self.cols()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows() == 0 || self.cols() == 0
+    }
+
+    /// Row-major copy (reference and tests).
+    pub fn to_rows(&self) -> Vec<f32> {
+        match self {
+            Proj::F32(w) => w.to_rows(),
+            Proj::Packed(p) => (0..p.rows)
+                .flat_map(|r| {
+                    lm_loader::ggml::dequant_to_vec(p.ty, p.row(r), p.cols)
+                        .expect("packed row dequantizes")
+                })
+                .collect(),
+        }
+    }
+
+    fn group_dot(&self, g: usize, x: &[f32], qx: &crate::cpu_moe::QuantX) -> [f32; 4] {
+        match self {
+            Proj::F32(w) => rows4_dot(w.group(g), x),
+            Proj::Packed(p) => {
+                let mut o = [0.0f32; 4];
+                for (r, slot) in o.iter_mut().enumerate() {
+                    let row = g * 4 + r;
+                    if row < p.rows {
+                        *slot = crate::cpu_moe::dot_q8(p.ty, p.row(row), qx, x);
+                    }
+                }
+                o
+            }
+        }
+    }
+
+    fn group_dot_tokens<const T: usize>(
+        &self,
+        g: usize,
+        xs: &[&[f32]; T],
+        qxs: &[crate::cpu_moe::QuantX],
+    ) -> [[f32; 4]; T] {
+        match self {
+            Proj::F32(w) => rows4_dot_tokens::<T>(w.group(g), xs),
+            Proj::Packed(p) => std::array::from_fn(|t| {
+                let mut o = [0.0f32; 4];
+                for (r, slot) in o.iter_mut().enumerate() {
+                    let row = g * 4 + r;
+                    if row < p.rows {
+                        *slot = crate::cpu_moe::dot_q8(p.ty, p.row(row), &qxs[t], xs[t]);
+                    }
+                }
+                o
+            }),
+        }
+    }
+}
+
+impl Proj {
     /// One activation through every row.
-    fn matvec(&self, x: &[f32]) -> Vec<f32> {
-        assert_eq!(x.len(), self.cols);
-        let mut out = vec![0.0f32; self.rows];
+    pub fn matvec(&self, x: &[f32]) -> Vec<f32> {
+        let qx = crate::cpu_moe::QuantX::from_f32(x);
+        let mut out = vec![0.0f32; self.rows()];
         out.par_chunks_mut(4).enumerate().for_each(|(g, o)| {
-            let got = rows4_dot(self.group(g), x);
+            let got = self.group_dot(g, x, &qx);
             o.copy_from_slice(&got[..o.len()]);
         });
         out
     }
 
     /// `T` activations through every row, one region.
-    fn matvec_tokens<const T: usize>(&self, xs: &[&[f32]; T]) -> [Vec<f32>; T] {
-        let groups = self.rows.div_ceil(4);
+    pub fn matvec_tokens<const T: usize>(&self, xs: &[&[f32]; T]) -> [Vec<f32>; T] {
+        let qxs: Vec<crate::cpu_moe::QuantX> = xs
+            .iter()
+            .map(|x| crate::cpu_moe::QuantX::from_f32(x))
+            .collect();
+        let groups = self.rows().div_ceil(4);
         let mut out = vec![[0.0f32; 4]; groups * T];
         out.par_chunks_mut(T).enumerate().for_each(|(g, chunk)| {
-            chunk.copy_from_slice(&rows4_dot_tokens::<T>(self.group(g), xs));
+            chunk.copy_from_slice(&self.group_dot_tokens::<T>(g, xs, &qxs));
         });
         std::array::from_fn(|t| {
-            let mut v = vec![0.0f32; self.rows];
+            let mut v = vec![0.0f32; self.rows()];
             for (r, slot) in v.iter_mut().enumerate() {
                 *slot = out[(r / 4) * T + t][r % 4];
             }
@@ -394,17 +543,18 @@ impl Rows4 {
     }
 
     /// Several matrices against one activation in one region.
-    fn matvec_multi<const N: usize>(ms: [&Rows4; N], x: &[f32]) -> [Vec<f32>; N] {
-        let groups: [usize; N] = std::array::from_fn(|m| ms[m].rows.div_ceil(4));
+    pub fn matvec_multi<const N: usize>(ms: [&Proj; N], x: &[f32]) -> [Vec<f32>; N] {
+        let qx = crate::cpu_moe::QuantX::from_f32(x);
+        let groups: [usize; N] = std::array::from_fn(|m| ms[m].rows().div_ceil(4));
         let offsets: [usize; N] = std::array::from_fn(|m| groups[..m].iter().sum());
         let total: usize = groups.iter().sum();
         let mut out = vec![[0.0f32; 4]; total];
         out.par_iter_mut().enumerate().for_each(|(idx, o)| {
             let m = offsets.iter().rposition(|&off| off <= idx).unwrap_or(0);
-            *o = rows4_dot(ms[m].group(idx - offsets[m]), x);
+            *o = ms[m].group_dot(idx - offsets[m], x, &qx);
         });
         std::array::from_fn(|m| {
-            let mut v = vec![0.0f32; ms[m].rows];
+            let mut v = vec![0.0f32; ms[m].rows()];
             for (r, slot) in v.iter_mut().enumerate() {
                 *slot = out[offsets[m] + r / 4][r % 4];
             }
@@ -413,21 +563,25 @@ impl Rows4 {
     }
 
     /// Several matrices against `T` activations in one region.
-    fn matvec_tokens_multi<const T: usize, const N: usize>(
-        ms: [&Rows4; N],
+    pub fn matvec_tokens_multi<const T: usize, const N: usize>(
+        ms: [&Proj; N],
         xs: &[&[f32]; T],
     ) -> [[Vec<f32>; T]; N] {
-        let groups: [usize; N] = std::array::from_fn(|m| ms[m].rows.div_ceil(4));
+        let qxs: Vec<crate::cpu_moe::QuantX> = xs
+            .iter()
+            .map(|x| crate::cpu_moe::QuantX::from_f32(x))
+            .collect();
+        let groups: [usize; N] = std::array::from_fn(|m| ms[m].rows().div_ceil(4));
         let offsets: [usize; N] = std::array::from_fn(|m| groups[..m].iter().sum());
         let total: usize = groups.iter().sum();
         let mut out = vec![[[0.0f32; 4]; T]; total];
         out.par_iter_mut().enumerate().for_each(|(idx, o)| {
             let m = offsets.iter().rposition(|&off| off <= idx).unwrap_or(0);
-            *o = rows4_dot_tokens::<T>(ms[m].group(idx - offsets[m]), xs);
+            *o = ms[m].group_dot_tokens::<T>(idx - offsets[m], xs, &qxs);
         });
         std::array::from_fn(|m| {
             std::array::from_fn(|t| {
-                let mut v = vec![0.0f32; ms[m].rows];
+                let mut v = vec![0.0f32; ms[m].rows()];
                 for (r, slot) in v.iter_mut().enumerate() {
                     *slot = out[offsets[m] + r / 4][t][r % 4];
                 }
@@ -601,9 +755,9 @@ mod tests {
         let ow = c.gdp_v_heads * c.gdp_v_dim;
         let kern = c.gdp_conv_kernel;
         GdpW {
-            wq: Rows4::from_rows(qw, dim, rng.vec(qw * dim, 0.5)),
-            wk: Rows4::from_rows(kw, dim, rng.vec(kw * dim, 0.5)),
-            wv: Rows4::from_rows(vw, dim, rng.vec(vw * dim, 0.5)),
+            wq: Proj::F32(Rows4::from_rows(qw, dim, rng.vec(qw * dim, 0.5))),
+            wk: Proj::F32(Rows4::from_rows(kw, dim, rng.vec(kw * dim, 0.5))),
+            wv: Proj::F32(Rows4::from_rows(vw, dim, rng.vec(vw * dim, 0.5))),
             conv_q: rng.vec(qw * kern, 0.5),
             conv_k: rng.vec(kw * kern, 0.5),
             conv_v: rng.vec(vw * kern, 0.5),
@@ -612,8 +766,8 @@ mod tests {
             dt_bias: rng.vec(c.gdp_v_heads, 0.5),
             w_beta: rng.vec(c.gdp_householder * c.gdp_v_heads * dim, 0.5),
             o_norm: (0..ow).map(|i| 0.5 + 0.1 * i as f32).collect(),
-            wo_gate: Rows4::from_rows(ow, dim, rng.vec(ow * dim, 0.5)),
-            wo: Rows4::from_rows(dim, ow, rng.vec(dim * ow, 0.5)),
+            wo_gate: Proj::F32(Rows4::from_rows(ow, dim, rng.vec(ow * dim, 0.5))),
+            wo: Proj::F32(Rows4::from_rows(dim, ow, rng.vec(dim * ow, 0.5))),
         }
     }
 
@@ -965,7 +1119,8 @@ mod tests {
         let c = cfg();
         let mut rng = Lcg::new(11);
         let mut w = weights(&c, &mut rng);
-        w.wv.fill(0.0);
+        let vw = c.gdp_householder * c.gdp_v_heads * c.gdp_v_dim;
+        w.wv = Proj::F32(Rows4::from_rows(vw, c.dim, vec![0.0; vw * c.dim]));
         let mut st = GdpState::default();
         let mut prev = f64::INFINITY;
         for _ in 0..6 {
@@ -987,7 +1142,8 @@ mod tests {
         let c = cfg();
         let mut rng = Lcg::new(5);
         let mut w = weights(&c, &mut rng);
-        w.wk.fill(0.0);
+        let kw = c.gdp_householder * c.gdp_qk_heads * c.gdp_qk_dim;
+        w.wk = Proj::F32(Rows4::from_rows(kw, c.dim, vec![0.0; kw * c.dim]));
         w.conv_k.fill(0.0);
         let mut st = GdpState::default();
         for _ in 0..3 {
@@ -1007,7 +1163,7 @@ mod tests {
         assert!(forward(&c, &w, &[0.0; 2], &mut st).is_err());
         let mut bad = weights(&c, &mut rng);
         let ow = c.gdp_v_heads * c.gdp_v_dim;
-        bad.wo = Rows4::from_rows(c.dim, ow + 4, vec![0.0; c.dim * (ow + 4)]);
+        bad.wo = Proj::F32(Rows4::from_rows(c.dim, ow + 4, vec![0.0; c.dim * (ow + 4)]));
         assert!(forward(&c, &bad, &vec![0.0; c.dim], &mut st).is_err());
         let mut bad_state = GdpState {
             ssm: vec![0.0; 1],

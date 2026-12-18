@@ -24,7 +24,7 @@ use anyhow::{Result, ensure};
 use lm_loader::gguf::TensorSession;
 use lm_loader::{Gguf, LayerSlot, NemoChonkGguf, SlotKind};
 
-use crate::nemochonk::gdp::Rows4;
+use crate::nemochonk::gdp::{self, PackedW, Proj, Rows4};
 use crate::nemochonk::moe::ExpertW;
 use crate::nemochonk::{AttnW, FfnW, GdpW, IndexerW, MoeW, NemoConfig, fp8, moe, mxfp4};
 
@@ -246,33 +246,9 @@ fn load_gdp(s: &mut TensorSession<'_>, p: &str, cfg: &NemoConfig) -> Result<GdpW
     let vw = hh * nh * dv;
     let ow = nh * dv;
 
-    let wq = Rows4::from_rows(
-        qw,
-        dim,
-        f32_tensor(s, &format!("{p}attn_q.weight"), qw * dim)?,
-    );
-    let wk = Rows4::from_rows(
-        kw,
-        dim,
-        head_major(
-            f32_tensor(s, &format!("{p}attn_k.weight"), kw * dim)?,
-            dk,
-            nk,
-            hh,
-            dim,
-        ),
-    );
-    let wv = Rows4::from_rows(
-        vw,
-        dim,
-        head_major(
-            f32_tensor(s, &format!("{p}attn_v.weight"), vw * dim)?,
-            dv,
-            nh,
-            hh,
-            dim,
-        ),
-    );
+    let wq = proj(s, &format!("{p}attn_q.weight"), qw, dim, None)?;
+    let wk = proj(s, &format!("{p}attn_k.weight"), kw, dim, Some((dk, nk, hh)))?;
+    let wv = proj(s, &format!("{p}attn_v.weight"), vw, dim, Some((dv, nh, hh)))?;
 
     let conv = f32_tensor(s, &format!("{p}ssm_conv1d.weight"), (qw + kw + vw) * k)?;
     let conv_q = conv[..qw * k].to_vec();
@@ -308,17 +284,36 @@ fn load_gdp(s: &mut TensorSession<'_>, p: &str, cfg: &NemoConfig) -> Result<GdpW
             dim,
         ),
         o_norm: f32_tensor(s, &format!("{p}ssm_norm.weight"), ow)?,
-        wo_gate: Rows4::from_rows(
-            ow,
-            dim,
-            f32_tensor(s, &format!("{p}attn_gate.weight"), ow * dim)?,
-        ),
-        wo: Rows4::from_rows(
-            dim,
-            ow,
-            f32_tensor(s, &format!("{p}attn_output.weight"), dim * ow)?,
-        ),
+        wo_gate: proj(s, &format!("{p}attn_gate.weight"), ow, dim, None)?,
+        wo: proj(s, &format!("{p}attn_output.weight"), dim, ow, None)?,
     })
+}
+
+/// One large GDP projection: packed GGUF blocks under `NEMO_PACKED=1`, exact
+/// f32 rows otherwise. `permute` is the converter's head-major block order
+/// `(rows_per_head, heads, householder)`.
+fn proj(
+    s: &mut TensorSession<'_>,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    permute: Option<(usize, usize, usize)>,
+) -> Result<Proj> {
+    if gdp::packed_enabled() {
+        let info = s.take(name)?;
+        let data = s.gguf().read_tensor_all(info)?.into_owned();
+        let mut w = PackedW::new(info.ty, data, rows, cols);
+        if let Some((rows_per_head, heads, hh)) = permute {
+            w = w.permute_blocks(rows_per_head, heads, hh);
+        }
+        Ok(Proj::Packed(w))
+    } else {
+        let mut data = f32_tensor(s, name, rows * cols)?;
+        if let Some((rows_per_head, heads, hh)) = permute {
+            data = head_major(data, rows_per_head, heads, hh, cols);
+        }
+        Ok(Proj::F32(Rows4::from_rows(rows, cols, data)))
+    }
 }
 
 fn load_moe(s: &mut TensorSession<'_>, p: &str, cfg: &NemoConfig) -> Result<MoeW> {
