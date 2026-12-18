@@ -531,3 +531,53 @@ entries of `dsa.sharing`, and every `E` maps to a layer that carries `experts.*`
   `NEMO_DUMP` output.
 - `[invariant]` Experts are streamed from mmap; the loader never materializes all
   expert parameters as f32.
+
+### 7.10 Packed Q8_K multi-token dot and the 8x8 SMMLA tile (`packed_tokens`)
+
+The packed dense projections (`Proj::Packed`, `AttnProj::Packed`, `Fp8Proj::Packed`)
+keep their GGML K-quant blocks and quantize the activations per call. `packed_tokens`
+is their one multi-token entry point: it returns token-major `[T][R]` f32, or `None`
+when the type has no Q8_K kernel (callers then keep the per-32-block `Q8` or the
+dequantize-then-dot `Exact` mode).
+
+#### Inputs & Outputs
+- `W: [R, K]` GGML Q4_K/Q5_K/Q6_K blocks, `X: [T, K]` f32, `Y: [T, R]` f32 token-major.
+  `K % 256 == 0`; one `Q8_K` block per token and per 256-value block.
+
+#### Math & Reduction Order
+- Activation: the `Q8_K` reference of §1, `iscale = -127/max`, `d = 1/iscale`,
+  `q_j = clamp(nearest_int(iscale * x_j), -127, 127)`; an all-zero block is `d = 0`,
+  `q_j = 0`. Blocks are token-major.
+- The 8x8 SMMLA tile (Q6_K only, `NEMO_SMMLA=1`, `T % 8 == 0`, `R % 8 == 0`) is the
+  primary formulation; the per-row Q8_K kernel covers the remaining shapes and types.
+  Both fill the same row-major `[R][T]` buffer, which is transposed to `[T][R]` once at
+  the projection boundary.
+- Per 8-row x 8-token tile and K-block `b`, with Q6_K row `r` unpacked to 256 int8
+  values `w_r[j]` in 16 sub-blocks of 16 (int8 sub-block scale `s_{r,g}`, f16 block
+  scale `d_r`) and Q8_K token `t` (`q_t[j]`, `d_{t,b}`):
+  1. SMMLA group totals, exact int32: `G_{r,t,g} = sum_{j=16g}^{16g+15} w_r[j] * q_t[j]`.
+  2. Exact int32 scale multiply per group: `A_{r,t} = sum_{g=0}^{15} s_{r,g} * G_{r,t,g}`
+     (int32; `|A| <= 16 * 16 * 32 * 127 * 128 < 2^31`, no overflow).
+  3. One f32 multiply per block and output, in ascending block order:
+     `Y[t,r] += (d_r * d_{t,b}) * (A_{r,t} as f32)`.
+- The per-row kernel instead keeps eight f32 lane accumulators across blocks, each
+  lane carrying two scaled groups: `Y[t,r] = sum_{l=0}^{7} sum_b (d_r * d_{t,b}) *
+  A_{l,b}` where `A_{l,b}` is lane `l`'s int32 sum of its two scaled groups, reduced
+  over lanes at the end. The integer group products and scale multiplies are the same
+  and exact in both; only the grouping of the f32 tail differs.
+
+#### Numeric Contract
+- Against the per-row kernel: identical integer group products and scale multiplies;
+  the f32 tail is grouped per block instead of per two groups, so the two differ only
+  by f32 rounding of the same exact integer totals.
+- Against exact (dequantize-then-dot): both the tile and the per-row kernel are
+  approximations; neither is bit-identical in general.
+- `[invariant]` `Y` does not depend on the tile's SMMLA lane layout: permuting rows or
+  tokens permutes `Y` correspondingly.
+
+#### Negative-Control Cases
+- `T == 0`, `R == 0`, `K % 256 != 0`: `None`/rejected, never an out-of-bounds read.
+- A type without a Q8_K kernel returns `None` (the caller's `Q8`/`Exact` mode owns it).
+- `T % 8 != 0` or `R % 8 != 0` with Q6_K: the per-row kernel covers the whole call and
+  must stay within the tail-grouping band above.
+- The tile is used only when `R % 8 == 0`, so it never reads rows past `R`.
