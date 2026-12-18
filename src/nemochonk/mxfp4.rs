@@ -88,6 +88,91 @@ pub fn mxfp4_hf_dot(w: &[u8], s: &[u8], x: &[f32]) -> f32 {
     acc
 }
 
+/// E2M1 code -> integer value; the true value is half of it
+/// (`{0, 1, 2, 3, 4, 6, 8, 12}` magnitudes, bit 3 the sign).
+pub const E2M1_INT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Whether the routed experts dot against a Q8-quantized activation
+/// (`NEMO_EXPERT_Q8=1`): the MXFP4 weight codes become int8 and the 32-value
+/// block dot is an integer product, with the block scale applied in f32.
+pub fn expert_q8_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NEMO_EXPERT_Q8").as_deref() == Ok("1"))
+}
+
+/// Four MXFP4 row dots against one Q8-quantized activation: per 32-value
+/// block an exact integer dot of the weight codes with the Q8 codes, then
+/// `acc += idot as f32 * (0.5 * w_scale * x_scale)` in ascending block order.
+pub fn mxfp4_q8_dot4(w: &[u8], s: &[u8], qs: &[i8], ds: &[f32], cols: usize) -> [f32; 4] {
+    assert!(
+        cols.is_multiple_of(32),
+        "nemochonk: MXFP4 columns {cols} are not a multiple of 32"
+    );
+    assert!(w.len() >= 2 * cols, "nemochonk: MXFP4 rows too short");
+    assert!(s.len() >= cols / 8, "nemochonk: MXFP4 scales too short");
+    assert!(qs.len() >= cols && ds.len() >= cols / 32);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::q8k::dotprod_available() {
+            // SAFETY: dotprod was detected and the bounds were checked above.
+            return unsafe { mxfp4_q8_dot4_vdot(w, s, qs, ds, cols) };
+        }
+    }
+    mxfp4_q8_dot4_scalar(w, s, qs, ds, cols)
+}
+
+fn mxfp4_q8_dot4_scalar(w: &[u8], s: &[u8], qs: &[i8], ds: &[f32], cols: usize) -> [f32; 4] {
+    let wb = cols / 2;
+    let sb = cols / 32;
+    let mut acc = [0.0f32; 4];
+    for b in 0..sb {
+        let mut idot = [0i32; 4];
+        for j in 0..32 {
+            let q = qs[b * 32 + j] as i32;
+            let byte_i = b * 16 + j / 2;
+            for (r, id) in idot.iter_mut().enumerate() {
+                let byte = w[r * wb + byte_i];
+                let code = if j % 2 == 0 { byte & 0xF } else { byte >> 4 };
+                *id += E2M1_INT[code as usize] as i32 * q;
+            }
+        }
+        for (r, id) in idot.iter().enumerate() {
+            let scale = 0.5 * e8m0_to_f32(s[r * sb + b]) * ds[b];
+            acc[r] += *id as f32 * scale;
+        }
+    }
+    acc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn mxfp4_q8_dot4_vdot(w: &[u8], s: &[u8], qs: &[i8], ds: &[f32], cols: usize) -> [f32; 4] {
+    use std::arch::aarch64::*;
+    let wb = cols / 2;
+    let sb = cols / 32;
+    let table = vld1q_u8(E2M1_INT.as_ptr() as *const u8);
+    let mask = vdupq_n_u8(0xF);
+    let zero = vdupq_n_s32(0);
+    let mut acc = [0.0f32; 4];
+    for b in 0..sb {
+        let q0 = vld1q_s8(qs[b * 32..].as_ptr());
+        let q1 = vld1q_s8(qs[b * 32 + 16..].as_ptr());
+        let d = ds[b];
+        for (r, a) in acc.iter_mut().enumerate() {
+            let bytes = vld1q_u8(w[r * wb + b * 16..].as_ptr());
+            let lo = vreinterpretq_s8_u8(vqtbl1q_u8(table, vandq_u8(bytes, mask)));
+            let hi = vreinterpretq_s8_u8(vqtbl1q_u8(table, vshrq_n_u8::<4>(bytes)));
+            let idot = vaddvq_s32(vaddq_s32(
+                vdotq_s32(zero, vzip1q_s8(lo, hi), q0),
+                vdotq_s32(zero, vzip2q_s8(lo, hi), q1),
+            ));
+            let scale = 0.5 * e8m0_to_f32(s[r * sb + b]) * d;
+            *a += idot as f32 * scale;
+        }
+    }
+    acc
+}
+
 /// Four independent MXFP4 row dots interleaved, one accumulator chain per row.
 /// Each row is exactly [`mxfp4_hf_dot`]; only the scheduling changes.
 pub fn mxfp4_hf_dot4(w: [&[u8]; 4], s: [&[u8]; 4], x: &[f32]) -> [f32; 4] {

@@ -321,6 +321,14 @@ pub fn forward_split_batch<const T: usize>(
 
     // Routed experts: one flat (token, expert, row) space for the up stage.
     let up_off = offsets(selected.iter().map(|s| s.len() * hidden));
+    let q8 = mxfp4::expert_q8_enabled();
+    let qx_up: Vec<crate::cpu_moe::QuantX> = if q8 {
+        xls.iter()
+            .map(|x| crate::cpu_moe::QuantX::from_f32(x))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut hiddens = vec![0.0f32; up_off[T]];
     hiddens.par_chunks_mut(4).enumerate().for_each(|(g, out)| {
         let idx = g * 4;
@@ -332,24 +340,30 @@ pub fn forward_split_batch<const T: usize>(
             &xls[t],
             local % hidden,
             out,
+            qx_up.get(t).map(|q| (q.qs_q8.as_slice(), q.d.as_slice())),
         );
     });
     for v in &mut hiddens {
         *v = srelu(*v);
     }
     let down_off = offsets(selected.iter().map(|s| s.len() * latent));
+    let qx_down = q8.then(|| crate::cpu_moe::QuantX::from_f32(&hiddens));
     let mut outs = vec![0.0f32; down_off[T]];
     outs.par_chunks_mut(4).enumerate().for_each(|(g, out)| {
         let idx = g * 4;
         let t = down_off.partition_point(|&o| o <= idx) - 1;
         let local = idx - down_off[t];
         let k = local / latent;
+        let start = up_off[t] + k * hidden;
         expert_down(
             cfg,
             &w.experts[selected[t][k].0],
-            &hiddens[up_off[t] + k * hidden..][..hidden],
+            &hiddens[start..][..hidden],
             local % latent,
             out,
+            qx_down
+                .as_ref()
+                .map(|q| (&q.qs_q8[start..], &q.d[start / 32..])),
         );
     });
     let yrs: Vec<Vec<f32>> = (0..T)
@@ -441,21 +455,43 @@ fn expert_mix(
         .collect();
     // Flat (expert, row) space: hidden and latent are multiples of the FP8
     // block, so a four-row chunk never crosses an expert.
+    let q8 = mxfp4::expert_q8_enabled();
+    let qx_up = q8.then(|| crate::cpu_moe::QuantX::from_f32(xl));
     let mut hiddens = vec![0.0f32; selected.len() * hidden];
     hiddens.par_chunks_mut(4).enumerate().for_each(|(g, out)| {
         let idx = g * 4;
         let e = &w.experts[selected[idx / hidden].0];
-        expert_up(cfg, e, xl, idx % hidden, out);
+        expert_up(
+            cfg,
+            e,
+            xl,
+            idx % hidden,
+            out,
+            qx_up.as_ref().map(|q| (q.qs_q8.as_slice(), q.d.as_slice())),
+        );
     });
     for v in &mut hiddens {
         *v = srelu(*v);
     }
+    // The Q8 scales are per 32-value block, so one quantization of the whole
+    // flat hidden buffer equals quantizing each expert's slice separately.
+    let qx_down = q8.then(|| crate::cpu_moe::QuantX::from_f32(&hiddens));
     let mut outs = vec![0.0f32; selected.len() * latent];
     outs.par_chunks_mut(4).enumerate().for_each(|(g, out)| {
         let idx = g * 4;
         let (k, r) = (idx / latent, idx % latent);
         let e = &w.experts[selected[k].0];
-        expert_down(cfg, e, &hiddens[k * hidden..(k + 1) * hidden], r, out);
+        let start = k * hidden;
+        expert_down(
+            cfg,
+            e,
+            &hiddens[start..][..hidden],
+            r,
+            out,
+            qx_down
+                .as_ref()
+                .map(|q| (&q.qs_q8[start..], &q.d[start / 32..])),
+        );
     });
     let mut routed = vec![0.0f32; latent];
     for (k, (_, weight)) in selected.iter().enumerate() {
@@ -504,9 +540,26 @@ fn matvec_tokens<const T: usize>(w: &[f32], cols: usize, xs: &[&[f32]; T]) -> [V
 
 /// Four rows of one MXFP4 expert's up projection, starting at row `r0`:
 /// `h[r0..r0 + 4] = w1 @ xl`. `out.len()` may be shorter at the tail.
-fn expert_up(cfg: &NemoConfig, e: &ExpertW, xl: &[f32], r0: usize, out: &mut [f32]) {
+fn expert_up(
+    cfg: &NemoConfig,
+    e: &ExpertW,
+    xl: &[f32],
+    r0: usize,
+    out: &mut [f32],
+    q8: Option<(&[i8], &[f32])>,
+) {
     let wb = cfg.expert_latent / 2;
     let sb = cfg.expert_latent / 32;
+    if let Some((qs, ds)) = q8 {
+        out.copy_from_slice(&mxfp4::mxfp4_q8_dot4(
+            &e.w1[r0 * wb..],
+            &e.s1[r0 * sb..],
+            qs,
+            ds,
+            cfg.expert_latent,
+        ));
+        return;
+    }
     if out.len() == 4 {
         let w = [
             &e.w1[r0 * wb..][..wb],
@@ -531,9 +584,26 @@ fn expert_up(cfg: &NemoConfig, e: &ExpertW, xl: &[f32], r0: usize, out: &mut [f3
 
 /// Four rows of one MXFP4 expert's down projection, starting at row `r0`:
 /// `y[r0..r0 + 4] = w2 @ h`.
-fn expert_down(cfg: &NemoConfig, e: &ExpertW, h: &[f32], r0: usize, out: &mut [f32]) {
+fn expert_down(
+    cfg: &NemoConfig,
+    e: &ExpertW,
+    h: &[f32],
+    r0: usize,
+    out: &mut [f32],
+    q8: Option<(&[i8], &[f32])>,
+) {
     let wb = cfg.expert_hidden / 2;
     let sb = cfg.expert_hidden / 32;
+    if let Some((qs, ds)) = q8 {
+        out.copy_from_slice(&mxfp4::mxfp4_q8_dot4(
+            &e.w2[r0 * wb..],
+            &e.s2[r0 * sb..],
+            qs,
+            ds,
+            cfg.expert_hidden,
+        ));
+        return;
+    }
     if out.len() == 4 {
         let w = [
             &e.w2[r0 * wb..][..wb],
