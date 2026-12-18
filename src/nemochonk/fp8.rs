@@ -9,6 +9,7 @@
 //! `partial * qscale` in ascending block order.
 
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 
 use super::LinearOp;
 
@@ -112,13 +113,18 @@ fn matvec_into(
     out: &mut [f32],
 ) {
     let nb = cols / BLOCK;
-    for r in 0..rows {
-        out[r] = block_dot(
+    debug_assert_eq!(w_bf16.len(), rows * cols);
+    debug_assert_eq!(qscale.len(), rows * nb);
+    debug_assert_eq!(x.len(), cols);
+    debug_assert_eq!(out.len(), rows);
+    // Rows are independent and each keeps its own accumulation order.
+    out.par_iter_mut().enumerate().for_each(|(r, o)| {
+        *o = block_dot(
             &w_bf16[r * cols..(r + 1) * cols],
             &qscale[r * nb..(r + 1) * nb],
             x,
         );
-    }
+    });
 }
 
 /// Rejects an infinity produced by overflow from finite inputs. Non-finite

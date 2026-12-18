@@ -512,6 +512,15 @@ fn cpu_options(args: &Cli, addr: std::net::SocketAddr, name: &str) -> server::Op
     }
 }
 
+/// Gives a CPU-only path the whole `--cpu-threads` budget: it never touches the
+/// MoE or server pools, so splitting the budget only idles threads.
+fn give_cpu_path_all_threads() {
+    if std::env::var_os("BURN_DECODE_ALL_THREADS").is_none() {
+        // SAFETY: single-threaded startup, before Rayon/Tokio initialization.
+        unsafe { std::env::set_var("BURN_DECODE_ALL_THREADS", "1") };
+    }
+}
+
 fn main() -> Result<()> {
     let mut args = Cli::parse();
     if args.cpu_threads == Some(0) {
@@ -528,6 +537,11 @@ fn main() -> Result<()> {
     // GGUF open, which would otherwise reject the path.
     let model_path = args.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into());
     if nemochonk::is_checkpoint(&model_path) {
+        // NemoChonk is CPU-only and never touches the MoE pool, so its Rayon
+        // share gets the whole budget (as Olala does).
+        if args.serve.is_none() {
+            give_cpu_path_all_threads();
+        }
         // Publish all CPU thread shares before the model's Rayon pools initialize.
         threads::CpuBudget::resolve(args.cpu_threads, None, None, None).init();
         check_run_mode("nemochonk", &args.run_mode())?;
@@ -540,6 +554,9 @@ fn main() -> Result<()> {
     if gguf.architecture()? == "olala" && std::env::var_os("BURN_DECODE_ALL_THREADS").is_none() {
         // SAFETY: single-threaded startup, before Rayon/Tokio initialization.
         unsafe { std::env::set_var("BURN_DECODE_ALL_THREADS", "1") };
+    }
+    if args.serve.is_none() && nemochonk::is_gguf_checkpoint(&gguf)? {
+        give_cpu_path_all_threads();
     }
     // Publish all CPU thread shares before any pool (Rayon, MOE_POOL, Tokio) initializes.
     threads::CpuBudget::resolve(args.cpu_threads, None, None, None).init();

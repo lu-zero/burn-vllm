@@ -19,6 +19,7 @@
 //! overwrites the stale tail.
 
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 
 use super::NemoConfig;
 
@@ -154,10 +155,12 @@ pub fn forward(
     let scale = 1.0 / (hd as f32).sqrt();
     let group = nh / nkv;
     let mut ctx = vec![0.0f32; q_dim];
-    let mut scores = vec![0.0f32; positions.len()];
-    for h in 0..nh {
+    // Heads are independent (each reads the shared cache, writes its own
+    // slice), so the parallel map is deterministic.
+    ctx.par_chunks_mut(hd).enumerate().for_each(|(h, c)| {
         let kvh = h / group;
         let qh = &q[h * hd..(h + 1) * hd];
+        let mut scores = vec![0.0f32; positions.len()];
         let mut m = f32::NEG_INFINITY;
         for (i, &p) in positions.iter().enumerate() {
             let key = &st.kv[p * 2 * kv_dim + kvh * hd..p * 2 * kv_dim + (kvh + 1) * hd];
@@ -175,10 +178,10 @@ pub fn forward(
             }
         }
         let inv = 1.0 / sum;
-        for (c, a) in ctx[h * hd..(h + 1) * hd].iter_mut().zip(&acc) {
-            *c = a * inv;
+        for (out, a) in c.iter_mut().zip(&acc) {
+            *out = a * inv;
         }
-    }
+    });
 
     let mut out = vec![0.0f32; cfg.dim];
     matvec(&w.wo, q_dim, &ctx, &mut out);
@@ -187,9 +190,9 @@ pub fn forward(
 
 /// `out[r] = dot(w[r, :], x)` for a row-major `[rows, cols]` matrix.
 fn matvec(w: &[f32], cols: usize, x: &[f32], out: &mut [f32]) {
-    for (r, o) in out.iter_mut().enumerate() {
+    out.par_iter_mut().enumerate().for_each(|(r, o)| {
         *o = dot(&w[r * cols..(r + 1) * cols], x);
-    }
+    });
 }
 
 /// Ascending-order f32 dot product.

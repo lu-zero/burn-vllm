@@ -257,19 +257,30 @@ pub fn forward_split(
     // Latent down projection, then the selected experts in selection order.
     let mut xl = vec![0.0f32; latent];
     matvec(&w.down, dim, routed, &mut xl);
-    let parts: Vec<(f32, Vec<f32>)> = (0..TOPK)
-        .into_par_iter()
+    // One flat task per (expert, row) so all threads share the work: the
+    // weighted sum below stays in selection order, which keeps it bit-identical
+    // to running the experts one after another.
+    let selected: Vec<(usize, f32)> = (0..TOPK)
         .filter(|&k| weights[k] != 0.0)
-        .map(|k| {
-            (
-                weights[k],
-                expert_forward(cfg, &w.experts[ids[k] as usize], &xl),
-            )
-        })
+        .map(|k| (ids[k] as usize, weights[k]))
         .collect();
+    let mut hiddens = vec![vec![0.0f32; hidden]; selected.len()];
+    hiddens
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(k, h)| expert_up(cfg, &w.experts[selected[k].0], &xl, h));
+    for h in &mut hiddens {
+        for v in h.iter_mut() {
+            *v = srelu(*v);
+        }
+    }
+    let mut outs = vec![vec![0.0f32; latent]; selected.len()];
+    outs.par_iter_mut()
+        .enumerate()
+        .for_each(|(k, y)| expert_down(cfg, &w.experts[selected[k].0], &hiddens[k], y));
     let mut routed = vec![0.0f32; latent];
-    for (weight, yk) in parts {
-        for (o, v) in routed.iter_mut().zip(&yk) {
+    for ((_, weight), yk) in selected.iter().zip(&outs) {
+        for (o, v) in routed.iter_mut().zip(yk) {
             *o += weight * v;
         }
     }
@@ -292,11 +303,10 @@ pub fn forward_split(
     Ok(y)
 }
 
-/// One MXFP4 expert: `w2 @ srelu(w1 @ xl)`.
-fn expert_forward(cfg: &NemoConfig, e: &ExpertW, xl: &[f32]) -> Vec<f32> {
+/// One MXFP4 expert's up projection: `h = w1 @ xl`.
+fn expert_up(cfg: &NemoConfig, e: &ExpertW, xl: &[f32], h: &mut [f32]) {
     let hidden = cfg.expert_hidden;
     let latent = cfg.expert_latent;
-    let mut h = vec![0.0f32; hidden];
     for (r, hr) in h.iter_mut().enumerate() {
         *hr = mxfp4::mxfp4_hf_dot(
             &e.w1[r * latent / 2..][..latent / 2],
@@ -304,18 +314,19 @@ fn expert_forward(cfg: &NemoConfig, e: &ExpertW, xl: &[f32]) -> Vec<f32> {
             xl,
         );
     }
-    for v in &mut h {
-        *v = srelu(*v);
-    }
-    let mut y = vec![0.0f32; latent];
+}
+
+/// One MXFP4 expert's down projection: `y = w2 @ h`.
+fn expert_down(cfg: &NemoConfig, e: &ExpertW, h: &[f32], y: &mut [f32]) {
+    let hidden = cfg.expert_hidden;
+    let latent = cfg.expert_latent;
     for (r, yr) in y.iter_mut().enumerate() {
         *yr = mxfp4::mxfp4_hf_dot(
             &e.w2[r * hidden / 2..][..hidden / 2],
             &e.s2[r * hidden / 32..][..hidden / 32],
-            &h,
+            h,
         );
     }
-    y
 }
 
 /// Shared top-k core: select `TOPK` entries of `select_scores` (descending,
