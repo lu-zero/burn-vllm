@@ -392,6 +392,42 @@ pub fn packed_enabled() -> bool {
     packed_mode().is_some()
 }
 
+/// Which dense projection families stay packed when `NEMO_PACKED` is set,
+/// from `NEMO_PACKED_SCOPE`: `gdp` (default), `attn` (GDP + attention) or
+/// `ffn`/`all` (GDP + attention + dense FFN and shared expert).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PackedScope {
+    pub gdp: bool,
+    pub attn: bool,
+    pub ffn: bool,
+}
+
+pub fn packed_scope() -> PackedScope {
+    static SCOPE: std::sync::OnceLock<PackedScope> = std::sync::OnceLock::new();
+    *SCOPE.get_or_init(|| {
+        if packed_mode().is_none() {
+            return PackedScope::default();
+        }
+        match std::env::var("NEMO_PACKED_SCOPE").as_deref() {
+            Ok("attn") => PackedScope {
+                gdp: true,
+                attn: true,
+                ffn: false,
+            },
+            Ok("ffn") | Ok("all") => PackedScope {
+                gdp: true,
+                attn: true,
+                ffn: true,
+            },
+            _ => PackedScope {
+                gdp: true,
+                attn: false,
+                ffn: false,
+            },
+        }
+    })
+}
+
 /// One large GDP projection: exact f32 rows, or the checkpoint's packed GGML
 /// blocks.
 #[derive(Debug, Clone, PartialEq)]
@@ -453,12 +489,35 @@ impl PackedW {
         }
     }
 
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub(crate) fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub(crate) fn mode(&self) -> PackedMode {
+        self.mode
+    }
+
     fn row_bytes(&self) -> usize {
         self.data.len() / self.rows
     }
 
     fn row(&self, r: usize) -> &[u8] {
         &self.data[r * self.row_bytes()..][..self.row_bytes()]
+    }
+
+    /// One row against a pre-quantized activation.
+    pub(crate) fn q8_row(&self, r: usize, qx: &crate::cpu_moe::QuantX, x: &[f32]) -> f32 {
+        crate::cpu_moe::dot_q8(self.ty, self.row(r), qx, x)
+    }
+
+    /// One row dequantized into `out` (the exact path).
+    pub(crate) fn dequant_row(&self, r: usize, out: &mut [f32]) {
+        lm_loader::ggml::dequant(self.ty, self.row(r), &mut out[..self.cols])
+            .expect("packed row dequantizes");
     }
 
     /// Reorders row blocks `[i][h]` into `[h][i]`, the inverse of the
@@ -585,7 +644,7 @@ thread_local! {
     static ROW_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R {
+pub(crate) fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R {
     ROW_SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
         if buf.len() < len {

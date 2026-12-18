@@ -22,6 +22,7 @@ use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
 use super::NemoConfig;
+use super::gdp::{self, PackedMode, PackedW};
 
 /// Attention weights for one block.
 ///
@@ -30,13 +31,120 @@ use super::NemoConfig;
 #[derive(Debug, Default)]
 pub struct AttnW {
     /// Query projection `[n_heads * head_dim, dim]`.
-    pub wq: Vec<f32>,
+    pub wq: AttnProj,
     /// Key projection `[n_kv_heads * head_dim, dim]`.
-    pub wk: Vec<f32>,
+    pub wk: AttnProj,
     /// Value projection `[n_kv_heads * head_dim, dim]`.
-    pub wv: Vec<f32>,
+    pub wv: AttnProj,
     /// Output projection `[dim, n_heads * head_dim]`.
-    pub wo: Vec<f32>,
+    pub wo: AttnProj,
+}
+
+/// One attention projection: exact f32 rows, or the checkpoint's packed GGML
+/// blocks (opt-in through `NEMO_PACKED` + `NEMO_PACKED_SCOPE`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttnProj {
+    F32(Vec<f32>),
+    Packed(PackedW),
+}
+
+impl Default for AttnProj {
+    fn default() -> Self {
+        Self::F32(Vec::new())
+    }
+}
+
+impl AttnProj {
+    pub fn len(&self) -> usize {
+        match self {
+            AttnProj::F32(w) => w.len(),
+            AttnProj::Packed(p) => p.rows() * p.cols(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Row-major view (exact path only; tests and references).
+    pub fn as_rows(&self) -> &[f32] {
+        match self {
+            AttnProj::F32(w) => w,
+            AttnProj::Packed(_) => panic!("packed attention rows are not addressable"),
+        }
+    }
+
+    /// Logical element `(r, j)` of a `[_, cols]` matrix (tests and references).
+    pub fn get(&self, r: usize, j: usize, cols: usize) -> f32 {
+        match self {
+            AttnProj::F32(w) => w[r * cols + j],
+            AttnProj::Packed(_) => panic!("packed attention rows are not addressable"),
+        }
+    }
+
+    pub fn set(&mut self, r: usize, j: usize, cols: usize, v: f32) {
+        match self {
+            AttnProj::F32(w) => w[r * cols + j] = v,
+            AttnProj::Packed(_) => panic!("packed attention rows are not addressable"),
+        }
+    }
+
+    /// One activation through every row.
+    fn matvec(&self, x: &[f32], out: &mut [f32]) {
+        match self {
+            AttnProj::F32(w) => matvec(w, x.len(), x, out),
+            AttnProj::Packed(p) => match p.mode() {
+                PackedMode::Q8 => {
+                    let qx = crate::cpu_moe::QuantX::from_f32(x);
+                    out.par_iter_mut()
+                        .enumerate()
+                        .for_each(|(r, o)| *o = p.q8_row(r, &qx, x));
+                }
+                PackedMode::Exact => {
+                    out.par_iter_mut().enumerate().for_each(|(r, o)| {
+                        *o = gdp::with_scratch(p.cols(), |scratch| {
+                            p.dequant_row(r, scratch);
+                            dot(scratch, x)
+                        });
+                    });
+                }
+            },
+        }
+    }
+
+    /// `T` activations through every row.
+    fn matvec_tokens<const T: usize>(&self, xs: &[&[f32]; T]) -> [Vec<f32>; T] {
+        match self {
+            AttnProj::F32(w) => matvec_batch(w, xs[0].len(), xs),
+            AttnProj::Packed(p) => {
+                let mut out = vec![[0.0f32; T]; p.rows()];
+                match p.mode() {
+                    PackedMode::Q8 => {
+                        let qxs: Vec<crate::cpu_moe::QuantX> = xs
+                            .iter()
+                            .map(|x| crate::cpu_moe::QuantX::from_f32(x))
+                            .collect();
+                        out.par_iter_mut().enumerate().for_each(|(r, o)| {
+                            for (t, x) in xs.iter().enumerate() {
+                                o[t] = p.q8_row(r, &qxs[t], x);
+                            }
+                        });
+                    }
+                    PackedMode::Exact => {
+                        out.par_iter_mut().enumerate().for_each(|(r, o)| {
+                            gdp::with_scratch(p.cols(), |scratch| {
+                                p.dequant_row(r, scratch);
+                                for (t, x) in xs.iter().enumerate() {
+                                    o[t] = dot(scratch, x);
+                                }
+                            });
+                        });
+                    }
+                }
+                std::array::from_fn(|t| out.iter().map(|a| a[t]).collect())
+            }
+        }
+    }
 }
 
 /// Attention decode state: the contiguous KV cache and its position.
@@ -118,11 +226,11 @@ pub fn forward(
     }
 
     let mut q = vec![0.0f32; q_dim];
-    matvec(&w.wq, cfg.dim, x, &mut q);
+    w.wq.matvec(x, &mut q);
     let mut k = vec![0.0f32; kv_dim];
-    matvec(&w.wk, cfg.dim, x, &mut k);
+    w.wk.matvec(x, &mut k);
     let mut v = vec![0.0f32; kv_dim];
-    matvec(&w.wv, cfg.dim, x, &mut v);
+    w.wv.matvec(x, &mut v);
 
     let start = pos * 2 * kv_dim;
     let end = start + 2 * kv_dim;
@@ -156,7 +264,7 @@ pub fn forward(
     });
 
     let mut out = vec![0.0f32; cfg.dim];
-    matvec(&w.wo, q_dim, &ctx, &mut out);
+    w.wo.matvec(&ctx, &mut out);
     Ok(out)
 }
 
@@ -212,9 +320,9 @@ pub fn forward_batch<const T: usize>(
         }
     }
 
-    let qs = matvec_batch(&w.wq, cfg.dim, xs);
-    let ks = matvec_batch(&w.wk, cfg.dim, xs);
-    let vs = matvec_batch(&w.wv, cfg.dim, xs);
+    let qs = w.wq.matvec_tokens(xs);
+    let ks = w.wk.matvec_tokens(xs);
+    let vs = w.wv.matvec_tokens(xs);
     for t in 0..T {
         let pos = pos0 + t;
         let start = pos * 2 * kv_dim;
@@ -250,7 +358,7 @@ pub fn forward_batch<const T: usize>(
         c.copy_from_slice(&head);
     });
     let ctx_refs: [&[f32]; T] = std::array::from_fn(|t| &ctx[t * q_dim..(t + 1) * q_dim]);
-    Ok(matvec_batch(&w.wo, q_dim, &ctx_refs))
+    Ok(w.wo.matvec_tokens(&ctx_refs))
 }
 
 /// Causal-prefix check of a DSA selection at `pos`.
@@ -420,10 +528,10 @@ mod tests {
         let q_dim = c.n_heads * c.head_dim;
         let kv_dim = c.n_kv_heads * c.head_dim;
         AttnW {
-            wq: sample(q_dim * c.dim, 1),
-            wk: sample(kv_dim * c.dim, 2),
-            wv: sample(kv_dim * c.dim, 3),
-            wo: sample(c.dim * q_dim, 4),
+            wq: AttnProj::F32(sample(q_dim * c.dim, 1)),
+            wk: AttnProj::F32(sample(kv_dim * c.dim, 2)),
+            wv: AttnProj::F32(sample(kv_dim * c.dim, 3)),
+            wo: AttnProj::F32(sample(c.dim * q_dim, 4)),
         }
     }
 
@@ -453,7 +561,7 @@ mod tests {
         assert!(forward(&c, &AttnW::default(), &x, &mut st, 0, None).is_err());
 
         let mut bad = weights(&c);
-        bad.wo.pop();
+        bad.wo = AttnProj::F32(vec![0.0; c.dim * (c.n_heads * c.head_dim + 4)]);
         assert!(forward(&c, &bad, &x, &mut st, 0, None).is_err());
         let mut bad_cfg = c.clone();
         bad_cfg.n_kv_heads = 3;
@@ -533,19 +641,19 @@ mod tests {
     fn gqa_heads_read_their_kv_group() {
         let c = cfg(4, 4, 2, 2);
         let mut w = AttnW {
-            wq: vec![0.0; 4 * 2 * 4],
-            wk: vec![0.0; 2 * 2 * 4],
-            wv: vec![0.0; 2 * 2 * 4],
-            wo: vec![0.0; 4 * 4 * 2],
+            wq: AttnProj::F32(vec![0.0; 4 * 2 * 4]),
+            wk: AttnProj::F32(vec![0.0; 2 * 2 * 4]),
+            wv: AttnProj::F32(vec![0.0; 2 * 2 * 4]),
+            wo: AttnProj::F32(vec![0.0; 4 * 4 * 2]),
         };
         // v = [x0, 0, 0, x1]: kv head 0 carries [1, 0], kv head 1 [0, 1] for x = [1, 1, 0, 0].
-        w.wv[0] = 1.0;
-        w.wv[3 * 4 + 1] = 1.0;
+        w.wv.set(0, 0, 4, 1.0);
+        w.wv.set(3, 1, 4, 1.0);
         // Read heads 0 and 2 back out.
-        w.wo[0] = 1.0;
-        w.wo[1 * 8 + 1] = 1.0;
-        w.wo[2 * 8 + 4] = 1.0;
-        w.wo[3 * 8 + 5] = 1.0;
+        w.wo.set(0, 0, 8, 1.0);
+        w.wo.set(1, 1, 8, 1.0);
+        w.wo.set(2, 4, 8, 1.0);
+        w.wo.set(3, 5, 8, 1.0);
         let x = [1.0, 1.0, 0.0, 0.0];
         let mut st = AttnState::default();
         let out = forward(&c, &w, &x, &mut st, 0, None).unwrap();
@@ -603,13 +711,13 @@ mod tests {
         };
         let project = |t: usize| -> (Vec<f64>, Vec<f64>) {
             let xt: Vec<f64> = seq[t].iter().map(|&v| v as f64).collect();
-            let k = matvec64(&w.wk, kv_dim, &xt);
-            let v = matvec64(&w.wv, kv_dim, &xt);
+            let k = matvec64(&w.wk.as_rows(), kv_dim, &xt);
+            let v = matvec64(&w.wv.as_rows(), kv_dim, &xt);
             (k, v)
         };
 
         let x: Vec<f64> = seq[p].iter().map(|&v| v as f64).collect();
-        let q = matvec64(&w.wq, q_dim, &x);
+        let q = matvec64(&w.wq.as_rows(), q_dim, &x);
         let cached: Vec<(Vec<f64>, Vec<f64>)> = (0..=p).map(project).collect();
 
         let scale = 1.0 / (hd as f64).sqrt();
@@ -638,7 +746,7 @@ mod tests {
         (0..c.dim)
             .map(|r| {
                 (0..q_dim)
-                    .map(|j| w.wo[r * q_dim + j] as f64 * ctx[j])
+                    .map(|j| w.wo.get(r, j, q_dim) as f64 * ctx[j])
                     .sum::<f64>()
             })
             .collect()

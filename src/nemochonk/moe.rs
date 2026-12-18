@@ -29,6 +29,7 @@
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
+use super::ffn::Fp8Proj;
 use super::{NemoConfig, fp8, mxfp4};
 
 /// Routed experts per token, fixed by the frozen `[_; 10]` return type.
@@ -76,14 +77,10 @@ pub struct MoeW {
     pub up: Vec<f32>,
     /// One MXFP4 expert per router row.
     pub experts: Vec<ExpertW>,
-    /// `shared_experts.w1.weight`: `[expert_hidden, dim]` BF16 bits.
-    pub shared_w1: Vec<u16>,
-    /// `shared_experts.w1.qscale_weight`: `[expert_hidden, dim / 32]` UE8M0 scales.
-    pub shared_qs1: Vec<f32>,
-    /// `shared_experts.w2.weight`: `[dim, expert_hidden]` BF16 bits.
-    pub shared_w2: Vec<u16>,
-    /// `shared_experts.w2.qscale_weight`: `[dim, expert_hidden / 32]` UE8M0 scales.
-    pub shared_qs2: Vec<f32>,
+    /// `shared_experts.w1`: `[expert_hidden, dim]`.
+    pub shared_w1: Fp8Proj,
+    /// `shared_experts.w2`: `[dim, expert_hidden]`.
+    pub shared_w2: Fp8Proj,
     /// `shortcut_moe_pre_norm.weight`: `[dim]` RMSNorm applied after the shortcut read.
     pub shortcut_pre_norm: Vec<f32>,
     /// `shortcut_moe_reader.read_logit`: `[wide_streams]`.
@@ -256,16 +253,16 @@ fn check_moe(cfg: &NemoConfig, w: &MoeW) -> Result<()> {
             latent * hidden / 32
         );
     }
-    expect_len("shared_experts.w1", w.shared_w1.len(), hidden * dim)?;
+    expect_len("shared_experts.w1", w.shared_w1.weights_len(), hidden * dim)?;
     expect_len(
         "shared_experts.w1.qscale_weight",
-        w.shared_qs1.len(),
+        w.shared_w1.scales_len(),
         hidden * (dim / fp8::BLOCK),
     )?;
-    expect_len("shared_experts.w2", w.shared_w2.len(), dim * hidden)?;
+    expect_len("shared_experts.w2", w.shared_w2.weights_len(), dim * hidden)?;
     expect_len(
         "shared_experts.w2.qscale_weight",
-        w.shared_qs2.len(),
+        w.shared_w2.scales_len(),
         dim * (hidden / fp8::BLOCK),
     )?;
     Ok(())
@@ -372,14 +369,14 @@ pub fn forward_split_batch<const T: usize>(
     let yrefs: [&[f32]; T] = std::array::from_fn(|t| yrs[t].as_slice());
     let mut ys = matvec_tokens(&w.up, latent, &yrefs);
 
-    let mut shs = fp8::block_matmul_tokens(&w.shared_w1, &w.shared_qs1, hidden, dim, shareds)?;
+    let mut shs = w.shared_w1.matvec_tokens(hidden, dim, shareds)?;
     for sh in &mut shs {
         for v in sh.iter_mut() {
             *v = srelu(*v);
         }
     }
     let refs: [&[f32]; T] = std::array::from_fn(|t| shs[t].as_slice());
-    let sys = fp8::block_matmul_tokens(&w.shared_w2, &w.shared_qs2, dim, hidden, &refs)?;
+    let sys = w.shared_w2.matvec_tokens(dim, hidden, &refs)?;
     for (y, sy) in ys.iter_mut().zip(&sys) {
         for (o, v) in y.iter_mut().zip(sy) {
             *o += v;
@@ -478,12 +475,12 @@ fn shared_expert(cfg: &NemoConfig, w: &MoeW, shared: &[f32]) -> Result<Vec<f32>>
     let dim = cfg.dim;
     let hidden = cfg.expert_hidden;
     let mut sh = vec![0.0f32; hidden];
-    fp8::block_matvec(&w.shared_w1, &w.shared_qs1, hidden, dim, shared, &mut sh)?;
+    w.shared_w1.matvec(hidden, dim, shared, &mut sh)?;
     for v in &mut sh {
         *v = srelu(*v);
     }
     let mut sy = vec![0.0f32; dim];
-    fp8::block_matvec(&w.shared_w2, &w.shared_qs2, dim, hidden, &sh, &mut sy)?;
+    w.shared_w2.matvec(dim, hidden, &sh, &mut sy)?;
     Ok(sy)
 }
 
@@ -802,14 +799,18 @@ mod tests {
             routed_norm: (0..latent).map(|_| 1.0 + 0.1 * rng.f32()).collect(),
             up: f32s(&mut rng, dim * latent),
             experts,
-            shared_w1: (0..hidden * dim).map(|_| to_bf16(rng.f32())).collect(),
-            shared_qs1: (0..hidden * (dim / 32))
-                .map(|i| 2f32.powi(-((i % 5) as i32)))
-                .collect(),
-            shared_w2: (0..dim * hidden).map(|_| to_bf16(rng.f32())).collect(),
-            shared_qs2: (0..dim * (hidden / 32))
-                .map(|i| 2f32.powi(-((i % 5) as i32)))
-                .collect(),
+            shared_w1: Fp8Proj::f32(
+                (0..hidden * dim).map(|_| to_bf16(rng.f32())).collect(),
+                (0..hidden * (dim / 32))
+                    .map(|i| 2f32.powi(-((i % 5) as i32)))
+                    .collect(),
+            ),
+            shared_w2: Fp8Proj::f32(
+                (0..dim * hidden).map(|_| to_bf16(rng.f32())).collect(),
+                (0..dim * (hidden / 32))
+                    .map(|i| 2f32.powi(-((i % 5) as i32)))
+                    .collect(),
+            ),
             shortcut_pre_norm: (0..dim).map(|_| 1.0 + 0.1 * rng.f32()).collect(),
             shortcut_reader: f32s(&mut rng, cfg.wide_streams),
         }
@@ -890,8 +891,8 @@ mod tests {
                 (0..dim)
                     .map(|j| {
                         let b = r * (dim / 32) + j / 32;
-                        f(fp8::bf16_to_f32(w.shared_w1[r * dim + j]))
-                            * f(w.shared_qs1[b])
+                        f(fp8::bf16_to_f32(w.shared_w1.as_f32().0[r * dim + j]))
+                            * f(w.shared_w1.as_f32().1[b])
                             * f(shared[j])
                     })
                     .sum::<f64>()
@@ -902,7 +903,9 @@ mod tests {
             let sy: f64 = (0..hidden)
                 .map(|j| {
                     let b = r * (hidden / 32) + j / 32;
-                    f(fp8::bf16_to_f32(w.shared_w2[r * hidden + j])) * f(w.shared_qs2[b]) * sh[j]
+                    f(fp8::bf16_to_f32(w.shared_w2.as_f32().0[r * hidden + j]))
+                        * f(w.shared_w2.as_f32().1[b])
+                        * sh[j]
                 })
                 .sum();
             *o += sy;
@@ -1042,34 +1045,26 @@ mod tests {
         let both = forward_split(&cfg, &w, &routed_x, &shared_x).unwrap();
 
         let mut h = vec![0.0f32; cfg.expert_hidden];
-        fp8::block_matvec(
-            &w.shared_w1,
-            &w.shared_qs1,
-            cfg.expert_hidden,
-            cfg.dim,
-            &shared_x,
-            &mut h,
-        )
-        .unwrap();
+        w.shared_w1
+            .matvec(cfg.expert_hidden, cfg.dim, &shared_x, &mut h)
+            .unwrap();
         for v in &mut h {
             *v = srelu(*v);
         }
         let mut shared_only = vec![0.0f32; cfg.dim];
-        fp8::block_matvec(
-            &w.shared_w2,
-            &w.shared_qs2,
-            cfg.dim,
-            cfg.expert_hidden,
-            &h,
-            &mut shared_only,
-        )
-        .unwrap();
+        w.shared_w2
+            .matvec(cfg.dim, cfg.expert_hidden, &h, &mut shared_only)
+            .unwrap();
 
         let mut routed_w = random_moe(&cfg, 21);
-        routed_w.shared_w1 = vec![0; cfg.expert_hidden * cfg.dim];
-        routed_w.shared_qs1 = vec![1.0; cfg.expert_hidden * (cfg.dim / 32)];
-        routed_w.shared_w2 = vec![0; cfg.dim * cfg.expert_hidden];
-        routed_w.shared_qs2 = vec![1.0; cfg.dim * (cfg.expert_hidden / 32)];
+        routed_w.shared_w1 = Fp8Proj::f32(
+            vec![0; cfg.expert_hidden * cfg.dim],
+            vec![1.0; cfg.expert_hidden * (cfg.dim / 32)],
+        );
+        routed_w.shared_w2 = Fp8Proj::f32(
+            vec![0; cfg.dim * cfg.expert_hidden],
+            vec![1.0; cfg.dim * (cfg.expert_hidden / 32)],
+        );
         let routed_only = forward(&cfg, &routed_w, &routed_x).unwrap();
 
         for i in 0..cfg.dim {
@@ -1251,7 +1246,7 @@ mod tests {
         assert!(forward(&cfg, &bad, &x).is_err());
         // A shared-expert scale that is not a power of two.
         let mut bad = random_moe(&cfg, 1);
-        bad.shared_qs1[0] = 3.0;
+        bad.shared_w1.as_f32_mut().1[0] = 3.0;
         assert!(forward(&cfg, &bad, &x).is_err());
         // No shared expert configured.
         let mut cfg0 = tiny_cfg();

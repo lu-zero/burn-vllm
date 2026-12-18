@@ -5,9 +5,11 @@
 //! block-scaled projections with `srelu` between them.
 
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 
 use super::NemoConfig;
 use super::fp8;
+use super::gdp::{PackedMode, PackedW};
 
 /// Clamp scale `s` of the squared-ReLU activation
 /// (`squared_relu_tanh_clamp_scale`, 16).
@@ -20,14 +22,112 @@ pub const SRELU_CLAMP: f32 = 16.0;
 /// `qs2 [dim, ffn_hidden/32]`).
 #[derive(Debug, Default, Clone)]
 pub struct FfnW {
-    /// `ffn.ffn.w1` BF16 weights.
-    pub w1: Vec<u16>,
-    /// `ffn.ffn.w1` block scales.
-    pub qs1: Vec<f32>,
-    /// `ffn.ffn.w2` BF16 weights.
-    pub w2: Vec<u16>,
-    /// `ffn.ffn.w2` block scales.
-    pub qs2: Vec<f32>,
+    /// `ffn.ffn.w1` `[ffn_hidden, dim]`.
+    pub w1: Fp8Proj,
+    /// `ffn.ffn.w2` `[dim, ffn_hidden]`.
+    pub w2: Fp8Proj,
+}
+
+/// One FP8-block-scaled projection: BF16 bits plus UE8M0 scales, or the
+/// checkpoint's packed GGML blocks (opt-in through `NEMO_PACKED`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fp8Proj {
+    F32 { w: Vec<u16>, qs: Vec<f32> },
+    Packed(PackedW),
+}
+
+impl Default for Fp8Proj {
+    fn default() -> Self {
+        Self::F32 {
+            w: Vec::new(),
+            qs: Vec::new(),
+        }
+    }
+}
+
+impl Fp8Proj {
+    pub fn f32(w: Vec<u16>, qs: Vec<f32>) -> Self {
+        Self::F32 { w, qs }
+    }
+
+    pub fn weights_len(&self) -> usize {
+        match self {
+            Fp8Proj::F32 { w, .. } => w.len(),
+            Fp8Proj::Packed(p) => p.rows() * p.cols(),
+        }
+    }
+
+    pub fn scales_len(&self) -> usize {
+        match self {
+            Fp8Proj::F32 { qs, .. } => qs.len(),
+            Fp8Proj::Packed(p) => p.rows() * (p.cols() / fp8::BLOCK),
+        }
+    }
+
+    /// BF16 bits and scales of the exact representation (tests and references).
+    pub fn as_f32(&self) -> (&[u16], &[f32]) {
+        match self {
+            Fp8Proj::F32 { w, qs } => (w, qs),
+            Fp8Proj::Packed(_) => panic!("packed FP8 rows are not addressable"),
+        }
+    }
+
+    pub fn as_f32_mut(&mut self) -> (&mut [u16], &mut [f32]) {
+        match self {
+            Fp8Proj::F32 { w, qs } => (w, qs),
+            Fp8Proj::Packed(_) => panic!("packed FP8 rows are not addressable"),
+        }
+    }
+
+    /// `out[r] = qscale[r,b] * sum_j bf16(w[r,j]) * x[j]`, or the packed dot.
+    pub fn matvec(&self, rows: usize, cols: usize, x: &[f32], out: &mut [f32]) -> Result<()> {
+        match self {
+            Fp8Proj::F32 { w, qs } => fp8::block_matvec(w, qs, rows, cols, x, out),
+            Fp8Proj::Packed(p) => {
+                ensure!(
+                    p.mode() == PackedMode::Q8,
+                    "nemochonk: exact packing is not supported for FP8-blocked rows"
+                );
+                let qx = crate::cpu_moe::QuantX::from_f32(x);
+                op_rows(out, |r, o| *o = p.q8_row(r, &qx, x));
+                Ok(())
+            }
+        }
+    }
+
+    /// `T` tokens through the same projection.
+    pub fn matvec_tokens<const T: usize>(
+        &self,
+        rows: usize,
+        cols: usize,
+        xs: &[&[f32]; T],
+    ) -> Result<[Vec<f32>; T]> {
+        match self {
+            Fp8Proj::F32 { w, qs } => fp8::block_matmul_tokens(w, qs, rows, cols, xs),
+            Fp8Proj::Packed(p) => {
+                ensure!(
+                    p.mode() == PackedMode::Q8,
+                    "nemochonk: exact packing is not supported for FP8-blocked rows"
+                );
+                let qxs: Vec<crate::cpu_moe::QuantX> = xs
+                    .iter()
+                    .map(|x| crate::cpu_moe::QuantX::from_f32(x))
+                    .collect();
+                let mut out = vec![[0.0f32; T]; rows];
+                out.par_iter_mut().enumerate().for_each(|(r, o)| {
+                    for (t, x) in xs.iter().enumerate() {
+                        o[t] = p.q8_row(r, &qxs[t], x);
+                    }
+                });
+                Ok(std::array::from_fn(|t| out.iter().map(|a| a[t]).collect()))
+            }
+        }
+    }
+}
+
+/// Parallel row map.
+fn op_rows(out: &mut [f32], f: impl Fn(usize, &mut f32) + Sync + Send) {
+    out.par_iter_mut().enumerate().for_each(|(r, o)| f(r, o));
 }
 
 /// `srelu(h) = (s * tanh(relu(h) / s))^2` with `s = 16` (§7.5).
@@ -57,12 +157,12 @@ pub fn forward(cfg: &NemoConfig, w: &FfnW, x: &[f32]) -> Result<Vec<f32>> {
     );
 
     let mut h = vec![0.0f32; hidden];
-    fp8::block_matvec(&w.w1, &w.qs1, hidden, dim, x, &mut h)?;
+    w.w1.matvec(hidden, dim, x, &mut h)?;
     for v in &mut h {
         *v = srelu(*v);
     }
     let mut y = vec![0.0f32; dim];
-    fp8::block_matvec(&w.w2, &w.qs2, dim, hidden, &h, &mut y)?;
+    w.w2.matvec(dim, hidden, &h, &mut y)?;
     Ok(y)
 }
 
@@ -86,14 +186,14 @@ pub fn forward_batch<const T: usize>(
             x.len()
         );
     }
-    let mut hs = fp8::block_matmul_tokens(&w.w1, &w.qs1, hidden, dim, xs)?;
+    let mut hs = w.w1.matvec_tokens(hidden, dim, xs)?;
     for h in &mut hs {
         for v in h.iter_mut() {
             *v = srelu(*v);
         }
     }
     let refs: [&[f32]; T] = std::array::from_fn(|t| hs[t].as_slice());
-    fp8::block_matmul_tokens(&w.w2, &w.qs2, dim, hidden, &refs)
+    w.w2.matvec_tokens(dim, hidden, &refs)
 }
 
 #[cfg(test)]
@@ -141,14 +241,18 @@ mod tests {
     fn weights(c: &NemoConfig, rng: &mut Lcg) -> FfnW {
         let (d, h) = (c.dim, c.ffn_hidden);
         FfnW {
-            w1: (0..h * d).map(|_| to_bf16(rng.f32() * 2.0)).collect(),
-            qs1: (0..h * (d / 32))
-                .map(|i| 2f32.powi(-((i % 5) as i32)))
-                .collect(),
-            w2: (0..d * h).map(|_| to_bf16(rng.f32() * 2.0)).collect(),
-            qs2: (0..d * (h / 32))
-                .map(|i| 2f32.powi(-((i % 4) as i32)))
-                .collect(),
+            w1: Fp8Proj::f32(
+                (0..h * d).map(|_| to_bf16(rng.f32() * 2.0)).collect(),
+                (0..h * (d / 32))
+                    .map(|i| 2f32.powi(-((i % 5) as i32)))
+                    .collect(),
+            ),
+            w2: Fp8Proj::f32(
+                (0..d * h).map(|_| to_bf16(rng.f32() * 2.0)).collect(),
+                (0..d * (h / 32))
+                    .map(|i| 2f32.powi(-((i % 4) as i32)))
+                    .collect(),
+            ),
         }
     }
 
@@ -160,8 +264,8 @@ mod tests {
             .map(|r| {
                 let mut z = 0.0f64;
                 for j in 0..d {
-                    let wq = f64::from(bf16_to_f32(w.w1[r * d + j]))
-                        * f64::from(w.qs1[r * (d / 32) + j / 32]);
+                    let wq = f64::from(bf16_to_f32(w.w1.as_f32().0[r * d + j]))
+                        * f64::from(w.w1.as_f32().1[r * (d / 32) + j / 32]);
                     z += wq * f64::from(x[j]);
                 }
                 let t = s * (z.max(0.0) / s).tanh();
@@ -172,8 +276,8 @@ mod tests {
             .map(|r| {
                 (0..h)
                     .map(|j| {
-                        f64::from(bf16_to_f32(w.w2[r * h + j]))
-                            * f64::from(w.qs2[r * (h / 32) + j / 32])
+                        f64::from(bf16_to_f32(w.w2.as_f32().0[r * h + j]))
+                            * f64::from(w.w2.as_f32().1[r * (h / 32) + j / 32])
                             * act[j]
                     })
                     .sum()
@@ -242,10 +346,8 @@ mod tests {
             .map(|i| if i / 32 == i % 32 { to_bf16(1.0) } else { 0 })
             .collect();
         let w = FfnW {
-            w1: identity.clone(),
-            qs1: vec![1.0; 32],
-            w2: identity,
-            qs2: vec![1.0; 32],
+            w1: Fp8Proj::f32(identity.clone(), vec![1.0; 32]),
+            w2: Fp8Proj::f32(identity, vec![1.0; 32]),
         };
         let x: Vec<f32> = (0..32)
             .map(|i| [-5.0, -1.0, 0.0, 1e-6, 1.0, 16.0, 1e6][i % 7])
@@ -270,28 +372,40 @@ mod tests {
         for (bad, name) in [
             (
                 FfnW {
-                    w1: w.w1[..w.w1.len() - 1].to_vec(),
+                    w1: Fp8Proj::f32(
+                        w.w1.as_f32().0[..w.w1.as_f32().0.len() - 1].to_vec(),
+                        w.w1.as_f32().1.to_vec(),
+                    ),
                     ..w.clone()
                 },
                 "w1",
             ),
             (
                 FfnW {
-                    qs1: w.qs1[..w.qs1.len() - 1].to_vec(),
+                    w1: Fp8Proj::f32(
+                        w.w1.as_f32().0.to_vec(),
+                        w.w1.as_f32().1[..w.w1.as_f32().1.len() - 1].to_vec(),
+                    ),
                     ..w.clone()
                 },
                 "qs1",
             ),
             (
                 FfnW {
-                    w2: w.w2[..w.w2.len() - 1].to_vec(),
+                    w2: Fp8Proj::f32(
+                        w.w2.as_f32().0[..w.w2.as_f32().0.len() - 1].to_vec(),
+                        w.w2.as_f32().1.to_vec(),
+                    ),
                     ..w.clone()
                 },
                 "w2",
             ),
             (
                 FfnW {
-                    qs2: w.qs2[..w.qs2.len() - 1].to_vec(),
+                    w2: Fp8Proj::f32(
+                        w.w2.as_f32().0.to_vec(),
+                        w.w2.as_f32().1[..w.w2.as_f32().1.len() - 1].to_vec(),
+                    ),
                     ..w.clone()
                 },
                 "qs2",
@@ -307,10 +421,8 @@ mod tests {
             ..Default::default()
         };
         let w_odd = FfnW {
-            w1: vec![0; 64 * 30],
-            qs1: vec![1.0; 64],
-            w2: vec![0; 30 * 64],
-            qs2: vec![1.0; 30 * 2],
+            w1: Fp8Proj::f32(vec![0; 64 * 30], vec![1.0; 64]),
+            w2: Fp8Proj::f32(vec![0; 30 * 64], vec![1.0; 30 * 2]),
         };
         assert!(forward(&odd, &w_odd, &vec![0.0; 30]).is_err());
     }

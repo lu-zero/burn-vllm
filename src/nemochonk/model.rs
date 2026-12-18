@@ -43,6 +43,8 @@ use lm_loader::{
 };
 use rayon::prelude::*;
 
+use super::attention::AttnProj;
+use super::ffn::Fp8Proj;
 use super::gdp::{Proj, Rows4};
 use super::moe::ExpertW;
 use super::mtp::{MtpState, SpecTarget, Verify};
@@ -976,10 +978,10 @@ fn load_attn(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str, dsa: bool) 
         }
     };
     Ok(AttnW {
-        wq: load("wq", q, cfg.dim)?,
-        wk: load("wk", kv, cfg.dim)?,
-        wv: load("wv", kv, cfg.dim)?,
-        wo: load("wo", cfg.dim, q)?,
+        wq: AttnProj::F32(load("wq", q, cfg.dim)?),
+        wk: AttnProj::F32(load("wk", kv, cfg.dim)?),
+        wv: AttnProj::F32(load("wv", kv, cfg.dim)?),
+        wo: AttnProj::F32(load("wo", cfg.dim, q)?),
     })
 }
 
@@ -1120,18 +1122,22 @@ fn load_moe(
             d * latent,
         )?,
         experts,
-        shared_w1: bf16_tensor(reader, &format!("{p}shared_experts.w1.weight"), hidden * d)?,
-        shared_qs1: f32_tensor(
-            reader,
-            &format!("{p}shared_experts.w1.qscale_weight"),
-            hidden * (d / fp8::BLOCK),
-        )?,
-        shared_w2: bf16_tensor(reader, &format!("{p}shared_experts.w2.weight"), d * hidden)?,
-        shared_qs2: f32_tensor(
-            reader,
-            &format!("{p}shared_experts.w2.qscale_weight"),
-            d * (hidden / fp8::BLOCK),
-        )?,
+        shared_w1: Fp8Proj::f32(
+            bf16_tensor(reader, &format!("{p}shared_experts.w1.weight"), hidden * d)?,
+            f32_tensor(
+                reader,
+                &format!("{p}shared_experts.w1.qscale_weight"),
+                hidden * (d / fp8::BLOCK),
+            )?,
+        ),
+        shared_w2: Fp8Proj::f32(
+            bf16_tensor(reader, &format!("{p}shared_experts.w2.weight"), d * hidden)?,
+            f32_tensor(
+                reader,
+                &format!("{p}shared_experts.w2.qscale_weight"),
+                d * (hidden / fp8::BLOCK),
+            )?,
+        ),
         shortcut_pre_norm: f32_tensor(reader, &format!("{p}shortcut_moe_pre_norm.weight"), d)?,
         shortcut_reader: if shortcut_reader {
             f32_tensor(
@@ -1185,18 +1191,22 @@ fn load_mtp(
 fn load_dense_ffn(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Result<FfnW> {
     let (d, h) = (cfg.dim, cfg.ffn_hidden);
     Ok(FfnW {
-        w1: bf16_tensor(reader, &format!("{p}ffn.ffn.w1.weight"), h * d)?,
-        qs1: f32_tensor(
-            reader,
-            &format!("{p}ffn.ffn.w1.qscale_weight"),
-            h * (d / fp8::BLOCK),
-        )?,
-        w2: bf16_tensor(reader, &format!("{p}ffn.ffn.w2.weight"), d * h)?,
-        qs2: f32_tensor(
-            reader,
-            &format!("{p}ffn.ffn.w2.qscale_weight"),
-            d * (h / fp8::BLOCK),
-        )?,
+        w1: Fp8Proj::f32(
+            bf16_tensor(reader, &format!("{p}ffn.ffn.w1.weight"), h * d)?,
+            f32_tensor(
+                reader,
+                &format!("{p}ffn.ffn.w1.qscale_weight"),
+                h * (d / fp8::BLOCK),
+            )?,
+        ),
+        w2: Fp8Proj::f32(
+            bf16_tensor(reader, &format!("{p}ffn.ffn.w2.weight"), d * h)?,
+            f32_tensor(
+                reader,
+                &format!("{p}ffn.ffn.w2.qscale_weight"),
+                d * (h / fp8::BLOCK),
+            )?,
+        ),
     })
 }
 

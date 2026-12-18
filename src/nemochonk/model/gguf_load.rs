@@ -24,7 +24,9 @@ use anyhow::{Result, ensure};
 use lm_loader::gguf::TensorSession;
 use lm_loader::{Gguf, LayerSlot, NemoChonkGguf, SlotKind};
 
-use crate::nemochonk::gdp::{self, PackedW, Proj, Rows4};
+use crate::nemochonk::attention::AttnProj;
+use crate::nemochonk::ffn::Fp8Proj;
+use crate::nemochonk::gdp::{self, PackedMode, PackedW, Proj, Rows4};
 use crate::nemochonk::moe::ExpertW;
 use crate::nemochonk::{AttnW, FfnW, GdpW, IndexerW, MoeW, NemoConfig, fp8, moe, mxfp4};
 
@@ -211,11 +213,25 @@ fn load_attn(s: &mut TensorSession<'_>, p: &str, cfg: &NemoConfig) -> Result<Att
     let q = cfg.n_heads * cfg.head_dim;
     let kv = cfg.n_kv_heads * cfg.head_dim;
     Ok(AttnW {
-        wq: f32_tensor(s, &format!("{p}attn_q.weight"), q * cfg.dim)?,
-        wk: f32_tensor(s, &format!("{p}attn_k.weight"), kv * cfg.dim)?,
-        wv: f32_tensor(s, &format!("{p}attn_v.weight"), kv * cfg.dim)?,
-        wo: f32_tensor(s, &format!("{p}attn_output.weight"), cfg.dim * q)?,
+        wq: attn_proj(s, &format!("{p}attn_q.weight"), q, cfg.dim)?,
+        wk: attn_proj(s, &format!("{p}attn_k.weight"), kv, cfg.dim)?,
+        wv: attn_proj(s, &format!("{p}attn_v.weight"), kv, cfg.dim)?,
+        wo: attn_proj(s, &format!("{p}attn_output.weight"), cfg.dim, q)?,
     })
+}
+
+/// One attention projection: packed blocks when the scope asks for it.
+fn attn_proj(s: &mut TensorSession<'_>, name: &str, rows: usize, cols: usize) -> Result<AttnProj> {
+    match gdp::packed_mode().filter(|_| gdp::packed_scope().attn) {
+        Some(mode) => {
+            let info = s.take(name)?;
+            let data = s.gguf().read_tensor_all(info)?.into_owned();
+            Ok(AttnProj::Packed(PackedW::new(
+                info.ty, data, rows, cols, mode,
+            )))
+        }
+        None => Ok(AttnProj::F32(f32_tensor(s, name, rows * cols)?)),
+    }
 }
 
 fn load_indexer(s: &mut TensorSession<'_>, p: &str, cfg: &NemoConfig) -> Result<IndexerW> {
@@ -299,7 +315,7 @@ fn proj(
     cols: usize,
     permute: Option<(usize, usize, usize)>,
 ) -> Result<Proj> {
-    if let Some(mode) = gdp::packed_mode() {
+    if let Some(mode) = gdp::packed_mode().filter(|_| gdp::packed_scope().gdp) {
         let info = s.take(name)?;
         let data = s.gguf().read_tensor_all(info)?.into_owned();
         let mut w = PackedW::new(info.ty, data, rows, cols, mode);
@@ -335,8 +351,8 @@ fn load_moe(s: &mut TensorSession<'_>, p: &str, cfg: &NemoConfig) -> Result<MoeW
         experts.push(ExpertW { w1, s1, w2, s2 });
     }
 
-    let (shared_w1, shared_qs1) = bf16_block(s, &format!("{p}ffn_up_shexp.weight"), hidden, dim)?;
-    let (shared_w2, shared_qs2) = bf16_block(s, &format!("{p}ffn_down_shexp.weight"), dim, hidden)?;
+    let shared_w1 = fp8_proj(s, &format!("{p}ffn_up_shexp.weight"), hidden, dim)?;
+    let shared_w2 = fp8_proj(s, &format!("{p}ffn_down_shexp.weight"), dim, hidden)?;
     Ok(MoeW {
         gate: f32_tensor(s, &format!("{p}ffn_gate_inp.weight"), n * dim)?,
         router_biases: f32_tensor(s, &format!("{p}exp_probs_b.bias"), n)?,
@@ -345,9 +361,7 @@ fn load_moe(s: &mut TensorSession<'_>, p: &str, cfg: &NemoConfig) -> Result<MoeW
         up: f32_tensor(s, &format!("{p}ffn_latent_up.weight"), dim * latent)?,
         experts,
         shared_w1,
-        shared_qs1,
         shared_w2,
-        shared_qs2,
         shortcut_pre_norm: f32_tensor(s, &format!("{p}ffn_pre_exp_norm.weight"), dim)?,
         shortcut_reader: probits(&f32_tensor(s, &format!("{p}hc_moe_read.weight"), streams)?)?,
     })
@@ -355,9 +369,28 @@ fn load_moe(s: &mut TensorSession<'_>, p: &str, cfg: &NemoConfig) -> Result<MoeW
 
 fn load_dense_ffn(s: &mut TensorSession<'_>, p: &str, cfg: &NemoConfig) -> Result<FfnW> {
     let (dim, hidden) = (cfg.dim, cfg.ffn_hidden);
-    let (w1, qs1) = bf16_block(s, &format!("{p}ffn_up.weight"), hidden, dim)?;
-    let (w2, qs2) = bf16_block(s, &format!("{p}ffn_down.weight"), dim, hidden)?;
-    Ok(FfnW { w1, qs1, w2, qs2 })
+    Ok(FfnW {
+        w1: fp8_proj(s, &format!("{p}ffn_up.weight"), hidden, dim)?,
+        w2: fp8_proj(s, &format!("{p}ffn_down.weight"), dim, hidden)?,
+    })
+}
+
+/// One FP8-block-scaled projection: packed blocks when the scope asks for
+/// them, BF16 bits plus unit scales otherwise (a GGUF carries no FP8 scales).
+fn fp8_proj(s: &mut TensorSession<'_>, name: &str, rows: usize, cols: usize) -> Result<Fp8Proj> {
+    match gdp::packed_mode().filter(|m| *m == PackedMode::Q8 && gdp::packed_scope().ffn) {
+        Some(mode) => {
+            let info = s.take(name)?;
+            let data = s.gguf().read_tensor_all(info)?.into_owned();
+            Ok(Fp8Proj::Packed(PackedW::new(
+                info.ty, data, rows, cols, mode,
+            )))
+        }
+        None => {
+            let (w, qs) = bf16_block(s, name, rows, cols)?;
+            Ok(Fp8Proj::f32(w, qs))
+        }
+    }
 }
 
 /// One tensor dequantized to f32, checked to hold `expect` elements.

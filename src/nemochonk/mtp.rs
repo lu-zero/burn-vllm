@@ -505,6 +505,8 @@ fn argmax(x: &[f32]) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nemochonk::attention::AttnProj;
+    use crate::nemochonk::ffn::Fp8Proj;
     use crate::nemochonk::moe::{ExpertW, TOPK};
 
     struct Lcg(u64);
@@ -578,10 +580,10 @@ mod tests {
         let q = cfg.n_heads * cfg.head_dim;
         let kv = cfg.n_kv_heads * cfg.head_dim;
         AttnW {
-            wq: rng.vec(q * cfg.dim, 0.3),
-            wk: rng.vec(kv * cfg.dim, 0.3),
-            wv: rng.vec(kv * cfg.dim, 0.3),
-            wo: rng.vec(cfg.dim * q, 0.3),
+            wq: AttnProj::F32(rng.vec(q * cfg.dim, 0.3)),
+            wk: AttnProj::F32(rng.vec(kv * cfg.dim, 0.3)),
+            wv: AttnProj::F32(rng.vec(kv * cfg.dim, 0.3)),
+            wo: AttnProj::F32(rng.vec(cfg.dim * q, 0.3)),
         }
     }
 
@@ -623,18 +625,22 @@ mod tests {
             routed_norm: (0..latent).map(|_| 1.0 + 0.1 * rng.f32()).collect(),
             up: rng.vec(dim * latent, 0.3),
             experts,
-            shared_w1: (0..hidden * dim)
-                .map(|_| to_bf16(rng.f32() * 0.3))
-                .collect(),
-            shared_qs1: (0..hidden * (dim / fp8::BLOCK))
-                .map(|i| 2f32.powi(-((i % 3) as i32)))
-                .collect(),
-            shared_w2: (0..dim * hidden)
-                .map(|_| to_bf16(rng.f32() * 0.3))
-                .collect(),
-            shared_qs2: (0..dim * (hidden / fp8::BLOCK))
-                .map(|i| 2f32.powi(-((i % 3) as i32)))
-                .collect(),
+            shared_w1: Fp8Proj::f32(
+                (0..hidden * dim)
+                    .map(|_| to_bf16(rng.f32() * 0.3))
+                    .collect(),
+                (0..hidden * (dim / fp8::BLOCK))
+                    .map(|i| 2f32.powi(-((i % 3) as i32)))
+                    .collect(),
+            ),
+            shared_w2: Fp8Proj::f32(
+                (0..dim * hidden)
+                    .map(|_| to_bf16(rng.f32() * 0.3))
+                    .collect(),
+                (0..dim * (hidden / fp8::BLOCK))
+                    .map(|i| 2f32.powi(-((i % 3) as i32)))
+                    .collect(),
+            ),
             shortcut_pre_norm: vec![1.0; dim],
             shortcut_reader: vec![0.0; cfg.wide_streams],
         }
@@ -675,10 +681,10 @@ mod tests {
         let (dim, q) = (cfg.dim, cfg.n_heads * cfg.head_dim);
         let kv = cfg.n_kv_heads * cfg.head_dim;
         w.attn = AttnW {
-            wq: vec![0.0; q * dim],
-            wk: vec![0.0; kv * dim],
-            wv: vec![0.0; kv * dim],
-            wo: vec![0.0; dim * q],
+            wq: AttnProj::F32(vec![0.0; q * dim]),
+            wk: AttnProj::F32(vec![0.0; kv * dim]),
+            wv: AttnProj::F32(vec![0.0; kv * dim]),
+            wo: AttnProj::F32(vec![0.0; dim * q]),
         };
         w.indexer = IndexerW {
             wq_b: vec![0; cfg.dsa_heads * cfg.dsa_head_dim * dim],
@@ -704,10 +710,14 @@ mod tests {
                     s2: vec![127; cfg.expert_latent * cfg.expert_hidden / 32],
                 })
                 .collect(),
-            shared_w1: vec![0; cfg.expert_hidden * dim],
-            shared_qs1: vec![1.0; cfg.expert_hidden * (dim / fp8::BLOCK)],
-            shared_w2: vec![0; dim * cfg.expert_hidden],
-            shared_qs2: vec![1.0; dim * (cfg.expert_hidden / fp8::BLOCK)],
+            shared_w1: Fp8Proj::f32(
+                vec![0; cfg.expert_hidden * dim],
+                vec![1.0; cfg.expert_hidden * (dim / fp8::BLOCK)],
+            ),
+            shared_w2: Fp8Proj::f32(
+                vec![0; dim * cfg.expert_hidden],
+                vec![1.0; dim * (cfg.expert_hidden / fp8::BLOCK)],
+            ),
             shortcut_pre_norm: vec![1.0; dim],
             shortcut_reader: vec![0.0; cfg.wide_streams],
         };
