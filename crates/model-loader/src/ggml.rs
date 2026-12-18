@@ -280,6 +280,83 @@ const KVALUES_IQ4NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 
+/// Scalar Q5_K row dequant, the reference for the NEON version.
+#[cfg(any(not(target_arch = "aarch64"), test))]
+fn dequant_q5k_scalar(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(256).zip(src.chunks_exact(176)) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        let scales = &b[4..16];
+        let qh = &b[16..48];
+        let qs = &b[48..176];
+        for s in 0..8 {
+            let (sc, m) = scale_min_k4(s, scales);
+            let (d1, m1) = (d * sc as f32, dmin * m as f32);
+            let ql = &qs[32 * (s / 2)..];
+            for l in 0..32 {
+                let lo = (ql[l] >> (4 * (s & 1))) & 0xF;
+                let hi = ((qh[l] >> s) & 1) << 4;
+                y[s * 32 + l] = d1 * (lo | hi) as f32 - m1;
+            }
+        }
+    }
+}
+
+/// NEON Q5_K row dequant: the same `d1 * q - m1` per element, with `q` built
+/// from the same nibbles and high bit. Integer extraction is vectorized; the
+/// multiply and subtract are separate (no FMA), so every value is bit-identical
+/// to [`dequant_q5k_scalar`].
+#[cfg(target_arch = "aarch64")]
+fn dequant_q5k_neon(src: &[u8], out: &mut [f32]) {
+    use std::arch::aarch64::*;
+    for (y, b) in out.chunks_exact_mut(256).zip(src.chunks_exact(176)) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        let scales = &b[4..16];
+        let qh = &b[16..48];
+        let qs = &b[48..176];
+        for s in 0..8 {
+            let (sc, m) = scale_min_k4(s, scales);
+            let (d1, m1) = (d * sc as f32, dmin * m as f32);
+            let ql = &qs[32 * (s / 2)..][..32];
+            // SAFETY: NEON is baseline on aarch64; every load/store touches
+            // 16 in-bounds lanes of `ql`/`qh` (32 bytes each) or `y`.
+            unsafe {
+                let d1v = vdupq_n_f32(d1);
+                let m1v = vdupq_n_f32(m1);
+                let qhv = vdupq_n_s8(-(s as i8));
+                for h in 0..2 {
+                    let qlv = vld1q_u8(ql[16 * h..].as_ptr());
+                    let qhi = vld1q_u8(qh[16 * h..].as_ptr());
+                    let nib = if s & 1 == 0 {
+                        qlv
+                    } else {
+                        vshrq_n_u8::<4>(qlv)
+                    };
+                    let lo = vandq_u8(nib, vdupq_n_u8(0xF));
+                    let hi = vshlq_n_u8(vandq_u8(vshlq_u8(qhi, qhv), vdupq_n_u8(1)), 4);
+                    let q = vorrq_u8(lo, hi);
+                    let lo16 = vmovl_u8(vget_low_u8(q));
+                    let hi16 = vmovl_u8(vget_high_u8(q));
+                    let base = s * 32 + 16 * h;
+                    for (i, half) in [lo16, hi16].into_iter().enumerate() {
+                        let f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(half)));
+                        let f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(half)));
+                        vst1q_f32(
+                            y[base + 8 * i..].as_mut_ptr(),
+                            vsubq_f32(vmulq_f32(d1v, f0), m1v),
+                        );
+                        vst1q_f32(
+                            y[base + 8 * i + 4..].as_mut_ptr(),
+                            vsubq_f32(vmulq_f32(d1v, f1), m1v),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
@@ -434,22 +511,13 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), LayoutEr
             }
         }
         GgmlType::Q5K => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
-                let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
-                let scales = &b[4..16];
-                let qh = &b[16..48];
-                let qs = &b[48..176];
-                for s in 0..8 {
-                    let (sc, m) = scale_min_k4(s, scales);
-                    let (d1, m1) = (d * sc as f32, dmin * m as f32);
-                    let ql = &qs[32 * (s / 2)..];
-                    for l in 0..32 {
-                        let lo = (ql[l] >> (4 * (s & 1))) & 0xF;
-                        let hi = ((qh[l] >> s) & 1) << 4;
-                        y[s * 32 + l] = d1 * (lo | hi) as f32 - m1;
-                    }
-                }
+            #[cfg(target_arch = "aarch64")]
+            {
+                dequant_q5k_neon(src, out);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                dequant_q5k_scalar(src, out);
             }
         }
         GgmlType::Q6K => {
@@ -1061,6 +1129,36 @@ mod tests {
         assert_eq!(out[16], -30.0 * -104.0);
         // sub-block 1 has a zero scale -> dl = -32, and a zero nibble -> -127
         assert_eq!(out[32], -32.0 * -127.0);
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn q5k_neon_is_bit_identical_to_scalar() {
+        // Deterministic blocks with finite f16 super-scales and random
+        // scales/quants/high bits.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        };
+        let blocks = 8;
+        let mut src = vec![0u8; blocks * 176];
+        for b in src.chunks_exact_mut(176) {
+            b[0..2].copy_from_slice(&f16::from_f32(0.0137).to_le_bytes());
+            b[2..4].copy_from_slice(&f16::from_f32(0.0071).to_le_bytes());
+            for x in &mut b[4..] {
+                *x = next();
+            }
+        }
+        let mut want = vec![0.0f32; blocks * 256];
+        dequant_q5k_scalar(&src, &mut want);
+        let mut got = vec![0.0f32; blocks * 256];
+        dequant_q5k_neon(&src, &mut got);
+        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "element {i}: {a} vs {b}");
+        }
     }
 
     #[test]
