@@ -274,10 +274,21 @@ pub fn block_matmul_tokens<const T: usize>(
         );
     }
     let nb = cols / BLOCK;
+    // Token-major transpose: `xt[j * T + t] = xs[t][j]`.
+    let xt: Vec<f32> = (0..cols)
+        .flat_map(|j| (0..T).map(move |t| xs[t][j]))
+        .collect();
     let mut out = vec![[0.0f32; T]; rows];
     out.par_iter_mut().enumerate().for_each(|(r, o)| {
         let w_row = &w_bf16[r * cols..(r + 1) * cols];
         let qs_row = &qscale[r * nb..(r + 1) * nb];
+        #[cfg(target_arch = "aarch64")]
+        {
+            if T == 16 {
+                block_dot_t16_neon(w_row, qs_row, &xt, o);
+                return;
+            }
+        }
         let mut y = [0.0f32; T];
         for (b, &scale) in qs_row.iter().enumerate() {
             let mut p = [0.0f32; T];
@@ -294,6 +305,49 @@ pub fn block_matmul_tokens<const T: usize>(
         *o = y;
     });
     Ok(std::array::from_fn(|t| out.iter().map(|a| a[t]).collect()))
+}
+
+/// Sixteen token chains as four NEON vectors, one lane per token: the block
+/// partial and its `* scale` are the same mul-then-add as [`block_dot`].
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn block_dot_t16_neon(w_row: &[u16], qs_row: &[f32], xt: &[f32], out: &mut [f32]) {
+    use std::arch::aarch64::*;
+    debug_assert_eq!(out.len(), 16);
+    debug_assert_eq!(xt.len(), w_row.len() * 16);
+    // SAFETY: NEON is baseline on aarch64; every load/store is four in-bounds
+    // lanes of `xt` (w_row.len() * 16 long) or of `out` (16 long).
+    unsafe {
+        let mut y = [
+            vdupq_n_f32(0.0),
+            vdupq_n_f32(0.0),
+            vdupq_n_f32(0.0),
+            vdupq_n_f32(0.0),
+        ];
+        for (b, &scale) in qs_row.iter().enumerate() {
+            let mut p = [
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+            ];
+            for j in b * BLOCK..(b + 1) * BLOCK {
+                let w = vdupq_n_f32(bf16_to_f32(w_row[j]));
+                let x = xt[j * 16..].as_ptr();
+                for (g, pg) in p.iter_mut().enumerate() {
+                    *pg = vaddq_f32(*pg, vmulq_f32(w, vld1q_f32(x.add(4 * g))));
+                }
+            }
+            let s = vdupq_n_f32(scale);
+            for (g, yg) in y.iter_mut().enumerate() {
+                *yg = vaddq_f32(*yg, vmulq_f32(p[g], s));
+            }
+        }
+        let p = out.as_mut_ptr();
+        for (g, yg) in y.into_iter().enumerate() {
+            vst1q_f32(p.add(4 * g), yg);
+        }
+    }
 }
 
 /// `n = x.len() / cols` independent matvecs, assumes the lengths were checked.

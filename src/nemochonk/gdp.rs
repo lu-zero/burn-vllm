@@ -322,8 +322,20 @@ fn matvec(w: &[f32], cols: usize, x: &[f32]) -> Vec<f32> {
 fn matvec_batch<const T: usize>(w: &[f32], cols: usize, xs: &[&[f32]; T]) -> [Vec<f32>; T] {
     let rows = w.len() / cols;
     let mut out = vec![[0.0f32; T]; rows];
+    // Token-major transpose: `xt[j * T + t] = xs[t][j]`, so the four tokens of
+    // a NEON lane are one contiguous load.
+    let xt: Vec<f32> = (0..cols)
+        .flat_map(|j| (0..T).map(move |t| xs[t][j]))
+        .collect();
     out.par_iter_mut().enumerate().for_each(|(r, o)| {
         let row = &w[r * cols..(r + 1) * cols];
+        #[cfg(target_arch = "aarch64")]
+        {
+            if T == 16 {
+                dot_t16_neon(row, &xt, o);
+                return;
+            }
+        }
         let mut a = [0.0f32; T];
         for (j, &wj) in row.iter().enumerate() {
             for (t, x) in xs.iter().enumerate() {
@@ -333,6 +345,39 @@ fn matvec_batch<const T: usize>(w: &[f32], cols: usize, xs: &[&[f32]; T]) -> [Ve
         *o = a;
     });
     std::array::from_fn(|t| out.iter().map(|a| a[t]).collect())
+}
+
+/// Sixteen token chains as four NEON vectors: each lane is one token's
+/// ascending accumulator, so the per-token result is unchanged.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn dot_t16_neon(row: &[f32], xt: &[f32], out: &mut [f32]) {
+    use std::arch::aarch64::*;
+    debug_assert_eq!(out.len(), 16);
+    debug_assert_eq!(xt.len(), row.len() * 16);
+    // SAFETY: NEON is baseline on aarch64; every load/store is four in-bounds
+    // lanes of `xt` (row.len() * 16 long) or of `out` (16 long).
+    unsafe {
+        let (mut a0, mut a1, mut a2, mut a3) = (
+            vdupq_n_f32(0.0),
+            vdupq_n_f32(0.0),
+            vdupq_n_f32(0.0),
+            vdupq_n_f32(0.0),
+        );
+        for (j, &wj) in row.iter().enumerate() {
+            let w = vdupq_n_f32(wj);
+            let x = xt[j * 16..].as_ptr();
+            a0 = vfmaq_f32(a0, w, vld1q_f32(x));
+            a1 = vfmaq_f32(a1, w, vld1q_f32(x.add(4)));
+            a2 = vfmaq_f32(a2, w, vld1q_f32(x.add(8)));
+            a3 = vfmaq_f32(a3, w, vld1q_f32(x.add(12)));
+        }
+        let p = out.as_mut_ptr();
+        vst1q_f32(p, a0);
+        vst1q_f32(p.add(4), a1);
+        vst1q_f32(p.add(8), a2);
+        vst1q_f32(p.add(12), a3);
+    }
 }
 
 /// Four independent accumulator chains against one activation, interleaved so
