@@ -264,23 +264,27 @@ pub fn forward_split(
         .filter(|&k| weights[k] != 0.0)
         .map(|k| (ids[k] as usize, weights[k]))
         .collect();
-    let mut hiddens = vec![vec![0.0f32; hidden]; selected.len()];
-    hiddens
-        .par_iter_mut()
-        .enumerate()
-        .for_each(|(k, h)| expert_up(cfg, &w.experts[selected[k].0], &xl, h));
-    for h in &mut hiddens {
-        for v in h.iter_mut() {
-            *v = srelu(*v);
-        }
+    // Flat (expert, row) space: hidden and latent are multiples of the FP8
+    // block, so a four-row chunk never crosses an expert.
+    let mut hiddens = vec![0.0f32; selected.len() * hidden];
+    hiddens.par_chunks_mut(4).enumerate().for_each(|(g, out)| {
+        let idx = g * 4;
+        let e = &w.experts[selected[idx / hidden].0];
+        expert_up(cfg, e, &xl, idx % hidden, out);
+    });
+    for v in &mut hiddens {
+        *v = srelu(*v);
     }
-    let mut outs = vec![vec![0.0f32; latent]; selected.len()];
-    outs.par_iter_mut()
-        .enumerate()
-        .for_each(|(k, y)| expert_down(cfg, &w.experts[selected[k].0], &hiddens[k], y));
+    let mut outs = vec![0.0f32; selected.len() * latent];
+    outs.par_chunks_mut(4).enumerate().for_each(|(g, out)| {
+        let idx = g * 4;
+        let (k, r) = (idx / latent, idx % latent);
+        let e = &w.experts[selected[k].0];
+        expert_down(cfg, e, &hiddens[k * hidden..(k + 1) * hidden], r, out);
+    });
     let mut routed = vec![0.0f32; latent];
-    for ((_, weight), yk) in selected.iter().zip(&outs) {
-        for (o, v) in routed.iter_mut().zip(yk) {
+    for (k, (_, weight)) in selected.iter().enumerate() {
+        for (o, v) in routed.iter_mut().zip(&outs[k * latent..(k + 1) * latent]) {
             *o += weight * v;
         }
     }
@@ -303,60 +307,56 @@ pub fn forward_split(
     Ok(y)
 }
 
-/// One MXFP4 expert's up projection: `h = w1 @ xl`.
-fn expert_up(cfg: &NemoConfig, e: &ExpertW, xl: &[f32], h: &mut [f32]) {
+/// Four rows of one MXFP4 expert's up projection, starting at row `r0`:
+/// `h[r0..r0 + 4] = w1 @ xl`. `out.len()` may be shorter at the tail.
+fn expert_up(cfg: &NemoConfig, e: &ExpertW, xl: &[f32], r0: usize, out: &mut [f32]) {
     let wb = cfg.expert_latent / 2;
     let sb = cfg.expert_latent / 32;
-    for (g, out) in h.chunks_mut(4).enumerate() {
-        if out.len() == 4 {
-            let r = g * 4;
-            let w = [
-                &e.w1[r * wb..][..wb],
-                &e.w1[(r + 1) * wb..][..wb],
-                &e.w1[(r + 2) * wb..][..wb],
-                &e.w1[(r + 3) * wb..][..wb],
-            ];
-            let s = [
-                &e.s1[r * sb..][..sb],
-                &e.s1[(r + 1) * sb..][..sb],
-                &e.s1[(r + 2) * sb..][..sb],
-                &e.s1[(r + 3) * sb..][..sb],
-            ];
-            out.copy_from_slice(&mxfp4::mxfp4_hf_dot4(w, s, xl));
-        } else {
-            for (i, o) in out.iter_mut().enumerate() {
-                let r = g * 4 + i;
-                *o = mxfp4::mxfp4_hf_dot(&e.w1[r * wb..][..wb], &e.s1[r * sb..][..sb], xl);
-            }
+    if out.len() == 4 {
+        let w = [
+            &e.w1[r0 * wb..][..wb],
+            &e.w1[(r0 + 1) * wb..][..wb],
+            &e.w1[(r0 + 2) * wb..][..wb],
+            &e.w1[(r0 + 3) * wb..][..wb],
+        ];
+        let s = [
+            &e.s1[r0 * sb..][..sb],
+            &e.s1[(r0 + 1) * sb..][..sb],
+            &e.s1[(r0 + 2) * sb..][..sb],
+            &e.s1[(r0 + 3) * sb..][..sb],
+        ];
+        out.copy_from_slice(&mxfp4::mxfp4_hf_dot4(w, s, xl));
+    } else {
+        for (i, o) in out.iter_mut().enumerate() {
+            let r = r0 + i;
+            *o = mxfp4::mxfp4_hf_dot(&e.w1[r * wb..][..wb], &e.s1[r * sb..][..sb], xl);
         }
     }
 }
 
-/// One MXFP4 expert's down projection: `y = w2 @ h`.
-fn expert_down(cfg: &NemoConfig, e: &ExpertW, h: &[f32], y: &mut [f32]) {
+/// Four rows of one MXFP4 expert's down projection, starting at row `r0`:
+/// `y[r0..r0 + 4] = w2 @ h`.
+fn expert_down(cfg: &NemoConfig, e: &ExpertW, h: &[f32], r0: usize, out: &mut [f32]) {
     let wb = cfg.expert_hidden / 2;
     let sb = cfg.expert_hidden / 32;
-    for (g, out) in y.chunks_mut(4).enumerate() {
-        if out.len() == 4 {
-            let r = g * 4;
-            let w = [
-                &e.w2[r * wb..][..wb],
-                &e.w2[(r + 1) * wb..][..wb],
-                &e.w2[(r + 2) * wb..][..wb],
-                &e.w2[(r + 3) * wb..][..wb],
-            ];
-            let s = [
-                &e.s2[r * sb..][..sb],
-                &e.s2[(r + 1) * sb..][..sb],
-                &e.s2[(r + 2) * sb..][..sb],
-                &e.s2[(r + 3) * sb..][..sb],
-            ];
-            out.copy_from_slice(&mxfp4::mxfp4_hf_dot4(w, s, h));
-        } else {
-            for (i, o) in out.iter_mut().enumerate() {
-                let r = g * 4 + i;
-                *o = mxfp4::mxfp4_hf_dot(&e.w2[r * wb..][..wb], &e.s2[r * sb..][..sb], h);
-            }
+    if out.len() == 4 {
+        let w = [
+            &e.w2[r0 * wb..][..wb],
+            &e.w2[(r0 + 1) * wb..][..wb],
+            &e.w2[(r0 + 2) * wb..][..wb],
+            &e.w2[(r0 + 3) * wb..][..wb],
+        ];
+        let s = [
+            &e.s2[r0 * sb..][..sb],
+            &e.s2[(r0 + 1) * sb..][..sb],
+            &e.s2[(r0 + 2) * sb..][..sb],
+            &e.s2[(r0 + 3) * sb..][..sb],
+        ];
+        out.copy_from_slice(&mxfp4::mxfp4_hf_dot4(w, s, h));
+    } else {
+        for (i, o) in out.iter_mut().enumerate() {
+            let r = r0 + i;
+            *o = mxfp4::mxfp4_hf_dot(&e.w2[r * wb..][..wb], &e.s2[r * sb..][..sb], h);
         }
     }
 }
