@@ -19,7 +19,7 @@ const E2M1: [f32; 16] = [
 
 /// E8M0 scale byte -> `2^(e - 127)`. `e == 0` is `2^-127`, a subnormal and the
 /// legal encoding of zero; `e == 255` is NaN per OCP MX, not `2^128`.
-pub fn e8m0_to_f32(e: u8) -> f32 {
+pub const fn e8m0_to_f32(e: u8) -> f32 {
     match e {
         // 2^-127 = 0.5 * 2^-126, i.e. the subnormal with mantissa 0x400000.
         0 => f32::from_bits(0x0040_0000),
@@ -27,6 +27,19 @@ pub fn e8m0_to_f32(e: u8) -> f32 {
         _ => f32::from_bits((e as u32) << 23),
     }
 }
+
+/// `0.5 * e8m0_to_f32(e)`: exactly representable (a power of two, or the
+/// subnormal 2^-128 / NaN), so `E8M0_HALF[e] * d` rounds exactly like the
+/// reference `0.5 * e8m0_to_f32(e) * d`.
+const E8M0_HALF: [f32; 256] = {
+    let mut t = [0.0f32; 256];
+    let mut e = 0;
+    while e < 256 {
+        t[e] = 0.5 * e8m0_to_f32(e as u8);
+        e += 1;
+    }
+    t
+};
 
 /// Element `j` of a packed row: the low nibble of byte `j / 2` for even `j`, the
 /// high nibble for odd `j`.
@@ -153,24 +166,41 @@ unsafe fn mxfp4_q8_dot4_vdot(w: &[u8], s: &[u8], qs: &[i8], ds: &[f32], cols: us
     let table = vld1q_u8(E2M1_INT.as_ptr() as *const u8);
     let mask = vdupq_n_u8(0xF);
     let zero = vdupq_n_s32(0);
-    let mut acc = [0.0f32; 4];
+    // One f32 accumulator per row, as four lanes: lane `r` is updated once per
+    // block in ascending block order, so it is bit-identical to the scalar
+    // reference's per-row chain.
+    let mut acc = vdupq_n_f32(0.0);
     for b in 0..sb {
-        let q0 = vld1q_s8(qs[b * 32..].as_ptr());
-        let q1 = vld1q_s8(qs[b * 32 + 16..].as_ptr());
-        let d = ds[b];
-        for (r, a) in acc.iter_mut().enumerate() {
-            let bytes = vld1q_u8(w[r * wb + b * 16..].as_ptr());
+        let q0 = vld1q_s8(qs.as_ptr().add(b * 32));
+        let q1 = vld1q_s8(qs.as_ptr().add(b * 32 + 16));
+        // The low/high nibble streams are the even/odd elements, so the
+        // activation is deinterleaved once per block instead of zipping every
+        // row's decode.
+        let qe = vuzp1q_s8(q0, q1);
+        let qo = vuzp2q_s8(q0, q1);
+        let d = *ds.get_unchecked(b);
+        let e0 = *E8M0_HALF.get_unchecked(*s.get_unchecked(b) as usize) * d;
+        let e1 = *E8M0_HALF.get_unchecked(*s.get_unchecked(sb + b) as usize) * d;
+        let e2 = *E8M0_HALF.get_unchecked(*s.get_unchecked(2 * sb + b) as usize) * d;
+        let e3 = *E8M0_HALF.get_unchecked(*s.get_unchecked(3 * sb + b) as usize) * d;
+
+        let dec = |px: *const u8| {
+            let bytes = vld1q_u8(px);
             let lo = vreinterpretq_s8_u8(vqtbl1q_u8(table, vandq_u8(bytes, mask)));
             let hi = vreinterpretq_s8_u8(vqtbl1q_u8(table, vshrq_n_u8::<4>(bytes)));
-            let idot = vaddvq_s32(vaddq_s32(
-                vdotq_s32(zero, vzip1q_s8(lo, hi), q0),
-                vdotq_s32(zero, vzip2q_s8(lo, hi), q1),
-            ));
-            let scale = 0.5 * e8m0_to_f32(s[r * sb + b]) * d;
-            *a += idot as f32 * scale;
-        }
+            vdotq_s32(vdotq_s32(zero, lo, qe), hi, qo)
+        };
+        let v0 = dec(w.as_ptr().add(b * 16));
+        let v1 = dec(w.as_ptr().add(wb + b * 16));
+        let v2 = dec(w.as_ptr().add(2 * wb + b * 16));
+        let v3 = dec(w.as_ptr().add(3 * wb + b * 16));
+        let idot = vpaddq_s32(vpaddq_s32(v0, v1), vpaddq_s32(v2, v3));
+        let scale = vld1q_f32([e0, e1, e2, e3].as_ptr());
+        acc = vaddq_f32(acc, vmulq_f32(vcvtq_f32_s32(idot), scale));
     }
-    acc
+    let mut out = [0.0f32; 4];
+    vst1q_f32(out.as_mut_ptr(), acc);
+    out
 }
 
 /// Four independent MXFP4 row dots interleaved, one accumulator chain per row.
@@ -656,6 +686,37 @@ mod tests {
     #[should_panic(expected = "scale bytes")]
     fn rejects_short_scales() {
         pack_mxfp4_hf_to_gpu(&[0; 16], &[], 1, 32);
+    }
+
+    /// The vdot path must reproduce the scalar reference bit for bit: same
+    /// exact integer block sums, same scale, same ascending-block f32 chain.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn q8_dot4_vdot_matches_the_ordered_scalar_bit_exactly() {
+        if !crate::q8k::dotprod_available() {
+            return;
+        }
+        let (rows, cols) = (4, 256);
+        let mut st = 7u64;
+        let w: Vec<u8> = (0..rows * cols / 2).map(|_| lcg(&mut st)).collect();
+        let mut s: Vec<u8> = (0..rows * cols / 32)
+            .map(|_| 100 + (lcg(&mut st) % 60))
+            .collect();
+        // The two special E8M0 encodings: zero (subnormal) and NaN.
+        s[0] = 0;
+        s[1] = 0xFF;
+        s[cols / 32] = 0;
+        let qs: Vec<i8> = (0..cols).map(|_| lcg(&mut st) as i8).collect();
+        let ds: Vec<f32> = (0..cols / 32).map(|i| 0.001 * (i as f32 + 1.0)).collect();
+        let got = mxfp4_q8_dot4(&w, &s, &qs, &ds, cols);
+        let want = mxfp4_q8_dot4_scalar(&w, &s, &qs, &ds, cols);
+        for r in 0..4 {
+            if want[r].is_nan() {
+                assert!(got[r].is_nan(), "row {r}");
+            } else {
+                assert_eq!(got[r].to_bits(), want[r].to_bits(), "row {r}");
+            }
+        }
     }
 
     #[test]
