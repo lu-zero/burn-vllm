@@ -86,18 +86,29 @@ internals. Region count: per slot, GDP 3, attention 5, MoE ~7, dense FFN 2
 (statically counted); with 44 populated slots that is ~180 regions per
 16-token group, i.e. ~5,800 per 512-token prompt. A ubatch-wide design would
 enter Rayon once per projection per layer, on the order of ~70 regions per
-prompt - two orders of magnitude fewer. **Verdict: strongest surviving
-hypothesis.** It is consistent with the flat scaling in rounds 10-18: every
-experiment that reduced work per region or grew regions barely moved wall
-time because the barrier/steal cost per region dominates the small ones.
+prompt - two orders of magnitude fewer.
+
+**Verdict: FALSIFIED.** Grouping 64 tokens per walk (4x fewer regions,
+~1,440 per prompt) is bit-identical (64-token prompt logits byte-equal
+between group 16 and group 64) but not faster: pp64 over four reps measured
+12.375 and 12.700 tok/s at group 16 versus 12.475 and 12.575 at group 64.
+The Rayon samples are spin/imbalance that does not cost wall time, matching
+every scheduling experiment since round 10. Region amortization is not the
+lever.
 
 ### Conclusion
 
-The 5.8x is a compound of (a) arithmetic efficiency (integer tiles, batched
-experts) worth maybe 1.5-2x, and (b) the per-group execution structure
-(barriers, repeated activation quantization, many small dispatches) worth the
-rest. A rewrite whose only goal is less weight traffic would not move the
-needle; one that turns each projection into a single ubatch-wide GEMM could.
+After falsifying H5, the surviving explanation is arithmetic efficiency
+(H4): the machine's MAC capability is spread over many small stages, each
+realizing a small fraction of it. Concretely, the dense SMMLA tile reaches
+~57% of the SMMLA issue peak in isolation, the MXFP4 expert dot is vdot-bound
+at a lower MAC/instr, and the whole model converts that into only a small
+fraction of the machine's throughput because each stage also pays its scale,
+tail and dispatch arithmetic. Bandwidth (H1-H3) is ruled out: neither engine
+is memory-bound, and the traffic differences between them do not correlate
+with the gap. The rewrite should therefore target per-MAC efficiency
+(integer kernels at issue peak over larger tiles, experts grouped so a weight
+tile serves several tokens), not the region count.
 
 ## 2. Rewritten prefill architecture
 
