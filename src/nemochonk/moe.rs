@@ -350,6 +350,13 @@ fn expert_major_order(selected: &[Vec<(usize, f32)>], off: &[usize], width: usiz
     order
 }
 
+/// `(token, expert slot, row block)` of a routed row-group start.
+fn decode_group(off: &[usize], width: usize, idx: usize) -> (usize, usize, usize) {
+    let t = off.partition_point(|&o| o <= idx) - 1;
+    let local = idx - off[t];
+    (t, local / width, local % width)
+}
+
 /// Output base shared by a permuted dispatch: `order` is a bijection over
 /// disjoint row groups, so each participant owns the range it writes.
 struct OutRows {
@@ -440,22 +447,66 @@ pub fn forward_split_batch<const T: usize>(
     let up_out = OutRows {
         ptr: hiddens.as_mut_ptr(),
     };
+    let (wb_up, sb_up) = (latent / 2, latent / 32);
     crate::core::stage("moe.expert_up", || {
-        crate::core::for_each_row_mut(&mut order, |_, idx| {
-            let idx = *idx as usize;
-            let t = up_off.partition_point(|&o| o <= idx) - 1;
-            let local = idx - up_off[t];
-            // SAFETY: `order` is a bijection over the 4-row groups of
-            // `hiddens`, and each group is dispatched exactly once.
-            let out = unsafe { up_out.rows(idx) };
-            expert_up(
-                cfg,
-                &w.experts[selected[t][local / hidden].0],
-                &xls[t],
-                local % hidden,
-                out,
-                qx_up.get(t).map(|q| (q.qs_q8.as_slice(), q.d.as_slice())),
-            );
+        crate::core::for_each_chunk_mut(&mut order, 4, |_, chunk| {
+            let mut i = 0;
+            while i < chunk.len() {
+                let (t0, k0, r0) = decode_group(&up_off, hidden, chunk[i] as usize);
+                let e = selected[t0][k0].0;
+                let mut j = i + 1;
+                while j < chunk.len() {
+                    let (t, k, r) = decode_group(&up_off, hidden, chunk[j] as usize);
+                    if r != r0 || selected[t][k].0 != e {
+                        break;
+                    }
+                    j += 1;
+                }
+                if q8 && j - i == 4 {
+                    // One weight decode for four tokens of this expert.
+                    let qs: [&[i8]; 4] = std::array::from_fn(|x| {
+                        qx_up[decode_group(&up_off, hidden, chunk[i + x] as usize).0]
+                            .qs_q8
+                            .as_slice()
+                    });
+                    let ds: [&[f32]; 4] = std::array::from_fn(|x| {
+                        qx_up[decode_group(&up_off, hidden, chunk[i + x] as usize).0]
+                            .d
+                            .as_slice()
+                    });
+                    let ex = &w.experts[e];
+                    let mut res = mxfp4::mxfp4_q8_dot4_quad(
+                        &ex.w1[r0 * wb_up..],
+                        &ex.s1[r0 * sb_up..],
+                        qs,
+                        ds,
+                        latent,
+                    );
+                    for (x, row) in res.iter_mut().enumerate() {
+                        for v in row.iter_mut() {
+                            *v = srelu(*v);
+                        }
+                        // SAFETY: each order entry is dispatched once.
+                        unsafe { up_out.rows(chunk[i + x] as usize) }.copy_from_slice(row);
+                    }
+                } else {
+                    for &idx in &chunk[i..j] {
+                        let idx = idx as usize;
+                        let (t, k, r) = decode_group(&up_off, hidden, idx);
+                        expert_up(
+                            cfg,
+                            &w.experts[selected[t][k].0],
+                            &xls[t],
+                            r,
+                            // SAFETY: `order` is a bijection over the 4-row
+                            // groups of `hiddens`, dispatched exactly once.
+                            unsafe { up_out.rows(idx) },
+                            qx_up.get(t).map(|q| (q.qs_q8.as_slice(), q.d.as_slice())),
+                        );
+                    }
+                }
+                i = j;
+            }
         });
     });
     let down_off = offsets(selected.iter().map(|s| s.len() * latent));
@@ -465,26 +516,64 @@ pub fn forward_split_batch<const T: usize>(
     let down_out = OutRows {
         ptr: outs.as_mut_ptr(),
     };
+    let (wb_down, sb_down) = (hidden / 2, hidden / 32);
     crate::core::stage("moe.expert_down", || {
-        crate::core::for_each_row_mut(&mut order, |_, idx| {
-            let idx = *idx as usize;
-            let t = down_off.partition_point(|&o| o <= idx) - 1;
-            let local = idx - down_off[t];
-            let k = local / latent;
-            let start = up_off[t] + k * hidden;
-            // SAFETY: `order` is a bijection over the 4-row groups of `outs`,
-            // and each group is dispatched exactly once.
-            let out = unsafe { down_out.rows(idx) };
-            expert_down(
-                cfg,
-                &w.experts[selected[t][k].0],
-                &hiddens[start..][..hidden],
-                local % latent,
-                out,
-                qx_down
-                    .as_ref()
-                    .map(|q| (&q.qs_q8[start..], &q.d[start / 32..])),
-            );
+        crate::core::for_each_chunk_mut(&mut order, 4, |_, chunk| {
+            let mut i = 0;
+            while i < chunk.len() {
+                let (t0, k0, r0) = decode_group(&down_off, latent, chunk[i] as usize);
+                let e = selected[t0][k0].0;
+                let mut j = i + 1;
+                while j < chunk.len() {
+                    let (t, k, r) = decode_group(&down_off, latent, chunk[j] as usize);
+                    if r != r0 || selected[t][k].0 != e {
+                        break;
+                    }
+                    j += 1;
+                }
+                if let (Some(q), 4) = (qx_down.as_ref(), j - i) {
+                    // One weight decode for four tokens of this expert.
+                    let mut qs: [&[i8]; 4] = [&[]; 4];
+                    let mut ds: [&[f32]; 4] = [&[]; 4];
+                    for x in 0..4 {
+                        let (t, k, _) = decode_group(&down_off, latent, chunk[i + x] as usize);
+                        let start = up_off[t] + k * hidden;
+                        qs[x] = &q.qs_q8[start..];
+                        ds[x] = &q.d[start / 32..];
+                    }
+                    let ex = &w.experts[e];
+                    let res = mxfp4::mxfp4_q8_dot4_quad(
+                        &ex.w2[r0 * wb_down..],
+                        &ex.s2[r0 * sb_down..],
+                        qs,
+                        ds,
+                        hidden,
+                    );
+                    for (x, row) in res.iter().enumerate() {
+                        // SAFETY: each order entry is dispatched once.
+                        unsafe { down_out.rows(chunk[i + x] as usize) }.copy_from_slice(row);
+                    }
+                } else {
+                    for &idx in &chunk[i..j] {
+                        let idx = idx as usize;
+                        let (t, k, r) = decode_group(&down_off, latent, idx);
+                        let start = up_off[t] + k * hidden;
+                        expert_down(
+                            cfg,
+                            &w.experts[selected[t][k].0],
+                            &hiddens[start..][..hidden],
+                            r,
+                            // SAFETY: `order` is a bijection over the 4-row
+                            // groups of `outs`, dispatched exactly once.
+                            unsafe { down_out.rows(idx) },
+                            qx_down
+                                .as_ref()
+                                .map(|q| (&q.qs_q8[start..], &q.d[start / 32..])),
+                        );
+                    }
+                }
+                i = j;
+            }
         });
     });
     let yrs: Vec<Vec<f32>> = crate::core::stage("moe.combine", || {

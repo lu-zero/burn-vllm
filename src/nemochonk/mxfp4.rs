@@ -134,6 +134,99 @@ pub fn mxfp4_q8_dot4(w: &[u8], s: &[u8], qs: &[i8], ds: &[f32], cols: usize) -> 
     mxfp4_q8_dot4_scalar(w, s, qs, ds, cols)
 }
 
+/// Four MXFP4 row dots for up to four Q8-quantized activations at once: the
+/// weight bytes are loaded and decoded once per block and reused by every
+/// token, which is the instruction-bound part of the expert dots. Each
+/// `(token, row)` keeps its own ascending-block f32 chain, so every output is
+/// bit-identical to [`mxfp4_q8_dot4`].
+pub fn mxfp4_q8_dot4_quad(
+    w: &[u8],
+    s: &[u8],
+    qs: [&[i8]; 4],
+    ds: [&[f32]; 4],
+    cols: usize,
+) -> [[f32; 4]; 4] {
+    assert!(
+        cols.is_multiple_of(32),
+        "nemochonk: MXFP4 columns {cols} are not a multiple of 32"
+    );
+    let (wb, sb) = (cols / 2, cols / 32);
+    assert!(w.len() >= 4 * wb, "nemochonk: MXFP4 rows too short");
+    assert!(s.len() >= 4 * sb, "nemochonk: MXFP4 scales too short");
+    for t in 0..4 {
+        assert!(qs[t].len() >= cols && ds[t].len() >= sb);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::q8k::dotprod_available() {
+            // SAFETY: dotprod was detected and the bounds were checked above.
+            return unsafe { mxfp4_q8_dot4_quad_vdot(w, s, qs, ds, cols) };
+        }
+    }
+    std::array::from_fn(|t| mxfp4_q8_dot4(w, s, qs[t], ds[t], cols))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn mxfp4_q8_dot4_quad_vdot(
+    w: &[u8],
+    s: &[u8],
+    qs: [&[i8]; 4],
+    ds: [&[f32]; 4],
+    cols: usize,
+) -> [[f32; 4]; 4] {
+    use std::arch::aarch64::*;
+    let wb = cols / 2;
+    let sb = cols / 32;
+    let table = vld1q_u8(E2M1_INT.as_ptr() as *const u8);
+    let mask = vdupq_n_u8(0xF);
+    let zero = vdupq_n_s32(0);
+    let mut acc = [vdupq_n_f32(0.0); 4];
+    for b in 0..sb {
+        // Activation streams deinterleaved once per token and block.
+        let mut qe = [vdupq_n_s8(0); 4];
+        let mut qo = [vdupq_n_s8(0); 4];
+        for (t, qst) in qs.iter().enumerate() {
+            let q0 = vld1q_s8(qst.as_ptr().add(b * 32));
+            let q1 = vld1q_s8(qst.as_ptr().add(b * 32 + 16));
+            qe[t] = vuzp1q_s8(q0, q1);
+            qo[t] = vuzp2q_s8(q0, q1);
+        }
+        // Weight bytes: one load, one nibble split, shared by the four tokens.
+        let mut lo = [vdupq_n_s8(0); 4];
+        let mut hi = [vdupq_n_s8(0); 4];
+        for r in 0..4 {
+            let bytes = vld1q_u8(w.as_ptr().add(r * wb + b * 16));
+            lo[r] = vreinterpretq_s8_u8(vqtbl1q_u8(table, vandq_u8(bytes, mask)));
+            hi[r] = vreinterpretq_s8_u8(vqtbl1q_u8(table, vshrq_n_u8::<4>(bytes)));
+        }
+        for t in 0..4 {
+            let d = *ds[t].get_unchecked(b);
+            let e: [f32; 4] = std::array::from_fn(|r| {
+                *E8M0_HALF.get_unchecked(*s.get_unchecked(r * sb + b) as usize) * d
+            });
+            let v0 = vdotq_s32(zero, lo[0], qe[t]);
+            let v1 = vdotq_s32(zero, lo[1], qe[t]);
+            let v2 = vdotq_s32(zero, lo[2], qe[t]);
+            let v3 = vdotq_s32(zero, lo[3], qe[t]);
+            let v0 = vdotq_s32(v0, hi[0], qo[t]);
+            let v1 = vdotq_s32(v1, hi[1], qo[t]);
+            let v2 = vdotq_s32(v2, hi[2], qo[t]);
+            let v3 = vdotq_s32(v3, hi[3], qo[t]);
+            let idot = vpaddq_s32(vpaddq_s32(v0, v1), vpaddq_s32(v2, v3));
+            acc[t] = vaddq_f32(
+                acc[t],
+                vmulq_f32(vcvtq_f32_s32(idot), vld1q_f32(e.as_ptr())),
+            );
+        }
+    }
+    let mut out = [[0.0f32; 4]; 4];
+    for t in 0..4 {
+        vst1q_f32(out[t].as_mut_ptr(), acc[t]);
+    }
+    out
+}
+
 fn mxfp4_q8_dot4_scalar(w: &[u8], s: &[u8], qs: &[i8], ds: &[f32], cols: usize) -> [f32; 4] {
     let wb = cols / 2;
     let sb = cols / 32;
