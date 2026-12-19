@@ -966,6 +966,9 @@ fn run_ffn_pass(
         16 => run_ffn_group::<16>(cfg, block, wides),
         32 => run_ffn_group::<32>(cfg, block, wides),
         64 => run_ffn_group::<64>(cfg, block, wides),
+        128 => run_ffn_group::<128>(cfg, block, wides),
+        256 => run_ffn_group::<256>(cfg, block, wides),
+        512 => run_ffn_group::<512>(cfg, block, wides),
         _ => {
             for wide in wides.iter_mut() {
                 run_ffn(cfg, block, bs, wide, slot)?;
@@ -977,7 +980,7 @@ fn run_ffn_pass(
 
 /// Layer-major FFN width from `NEMO_LAYER_MAJOR` (tokens per FFN call).
 /// Unset or 0 keeps the group-major order.
-fn layer_major_width() -> Option<usize> {
+pub(crate) fn layer_major_width() -> Option<usize> {
     static WIDTH: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *WIDTH.get_or_init(|| {
         std::env::var("NEMO_LAYER_MAJOR")

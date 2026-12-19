@@ -181,8 +181,15 @@ fn run_model(args: &Cli, mut model: NemoModel, tok: Option<tokenizer::Tokenizer>
         } else {
             let st = st.as_mut().expect("state is not taken yet");
             let all = std::env::var_os("NEMO_LOGITS_ALL").is_some();
-            let chunks = prompt.len().div_ceil(args.chunk.max(1));
-            for (i, chunk) in prompt.chunks(args.chunk.max(1)).enumerate() {
+            // Layer-major wants the whole prompt in one call: its per-layer
+            // sweep is what keeps the weights resident across token blocks.
+            let chunk = if !all && super::model::layer_major_width().is_some() {
+                prompt.len()
+            } else {
+                args.chunk.max(1)
+            };
+            let chunks = prompt.len().div_ceil(chunk);
+            for (i, chunk) in prompt.chunks(chunk).enumerate() {
                 if all {
                     // Every prompt position, for a teacher-forced logits dump.
                     let rows = model.forward_hidden_all(st, chunk)?;
