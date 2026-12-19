@@ -319,6 +319,57 @@ fn quantize_par(x: &[f32]) -> crate::cpu_moe::QuantX {
     q
 }
 
+/// Expert-major order of the 4-row groups of a routed stage: every token's
+/// rows for one expert are adjacent, so the expert's weights are fetched once
+/// per group instead of once per selecting token. Entry `c` is the row start
+/// of the group the dispatch's chunk `c` handles.
+fn expert_major_order(selected: &[Vec<(usize, f32)>], off: &[usize], width: usize) -> Vec<u32> {
+    let n_experts = selected
+        .iter()
+        .flatten()
+        .map(|&(e, _)| e)
+        .max()
+        .map_or(0, |e| e + 1);
+    let mut pairs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_experts];
+    for (t, sel) in selected.iter().enumerate() {
+        for (k, &(e, _)) in sel.iter().enumerate() {
+            pairs[e].push((t, k));
+        }
+    }
+    let mut order = Vec::with_capacity(off[selected.len()] / 4);
+    for ps in &pairs {
+        if ps.is_empty() {
+            continue;
+        }
+        for r in (0..width).step_by(4) {
+            for &(t, k) in ps {
+                order.push((off[t] + k * width + r) as u32);
+            }
+        }
+    }
+    order
+}
+
+/// Output base shared by a permuted dispatch: `order` is a bijection over
+/// disjoint row groups, so each participant owns the range it writes.
+struct OutRows {
+    ptr: *mut f32,
+}
+
+// SAFETY: expert_major_order visits every row group exactly once, and a group
+// is only handled by the participant that the partition gave it to.
+unsafe impl Sync for OutRows {}
+
+impl OutRows {
+    /// The 4-row group at `idx`.
+    ///
+    /// # Safety
+    /// `idx` must be a group the caller owns for the whole dispatch.
+    unsafe fn rows(&self, idx: usize) -> &mut [f32] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(idx), 4) }
+    }
+}
+
 /// `T` tokens through one MoE block: the router, the selected experts and every
 /// shared projection run as one flat task space per stage, and each token keeps
 /// its own accumulator order.
@@ -385,11 +436,18 @@ pub fn forward_split_batch<const T: usize>(
         Vec::new()
     };
     let mut hiddens = vec![0.0f32; up_off[T]];
+    let mut order = expert_major_order(&selected, &up_off, hidden);
+    let up_out = OutRows {
+        ptr: hiddens.as_mut_ptr(),
+    };
     crate::core::stage("moe.expert_up", || {
-        crate::core::for_each_chunk_mut(&mut hiddens, 4, |g, out| {
-            let idx = g * 4;
+        crate::core::for_each_row_mut(&mut order, |_, idx| {
+            let idx = *idx as usize;
             let t = up_off.partition_point(|&o| o <= idx) - 1;
             let local = idx - up_off[t];
+            // SAFETY: `order` is a bijection over the 4-row groups of
+            // `hiddens`, and each group is dispatched exactly once.
+            let out = unsafe { up_out.rows(idx) };
             expert_up(
                 cfg,
                 &w.experts[selected[t][local / hidden].0],
@@ -403,13 +461,20 @@ pub fn forward_split_batch<const T: usize>(
     let down_off = offsets(selected.iter().map(|s| s.len() * latent));
     let qx_down = q8.then(|| crate::core::stage("moe.quant", || quantize_par(&hiddens)));
     let mut outs = vec![0.0f32; down_off[T]];
+    let mut order = expert_major_order(&selected, &down_off, latent);
+    let down_out = OutRows {
+        ptr: outs.as_mut_ptr(),
+    };
     crate::core::stage("moe.expert_down", || {
-        crate::core::for_each_chunk_mut(&mut outs, 4, |g, out| {
-            let idx = g * 4;
+        crate::core::for_each_row_mut(&mut order, |_, idx| {
+            let idx = *idx as usize;
             let t = down_off.partition_point(|&o| o <= idx) - 1;
             let local = idx - down_off[t];
             let k = local / latent;
             let start = up_off[t] + k * hidden;
+            // SAFETY: `order` is a bijection over the 4-row groups of `outs`,
+            // and each group is dispatched exactly once.
+            let out = unsafe { down_out.rows(idx) };
             expert_down(
                 cfg,
                 &w.experts[selected[t][k].0],
