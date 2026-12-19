@@ -116,15 +116,33 @@ impl WideResidual {
             self.streams.len()
         );
 
+        ensure!(
+            self.read_logit.len() == self.streams.len(),
+            "nemochonk: wide residual has {} read logits for {} streams",
+            self.read_logit.len(),
+            self.streams.len()
+        );
         let u: Vec<f32> = self.write_logit.iter().map(|&z| 2.0 * sigmoid(z)).collect();
+        let p: Vec<f32> = self.read_logit.iter().map(|&z| sigmoid(z)).collect();
         let max_forget = self.max_forget;
-        for ((stream, &us), &z) in self.streams.iter_mut().zip(&u).zip(&self.retention_logit) {
+        // Fused update and read: stream `s` is updated then mixed into `h` in
+        // ascending `s`, the same order `read()` uses, so `h` is bit-identical
+        // to update-all-then-read.
+        let mut h = vec![0.0f32; dim];
+        for (((stream, &us), &z), &ps) in self
+            .streams
+            .iter_mut()
+            .zip(&u)
+            .zip(&self.retention_logit)
+            .zip(&p)
+        {
             let r = 1.0 - max_forget * sigmoid(-z);
-            for (s, &v) in stream.iter_mut().zip(x) {
+            for ((s, acc), &v) in stream.iter_mut().zip(h.iter_mut()).zip(x) {
                 *s = r * *s + us * v;
+                *acc += ps * *s;
             }
         }
-        self.read()
+        Ok(h)
     }
 
     /// Per-stream retention `r_s = 1 - max_forget * sigmoid(-retention_logit_s)`.
