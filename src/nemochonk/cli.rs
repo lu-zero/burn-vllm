@@ -181,7 +181,8 @@ fn run_model(args: &Cli, mut model: NemoModel, tok: Option<tokenizer::Tokenizer>
         } else {
             let st = st.as_mut().expect("state is not taken yet");
             let all = std::env::var_os("NEMO_LOGITS_ALL").is_some();
-            for chunk in prompt.chunks(args.chunk.max(1)) {
+            let chunks = prompt.len().div_ceil(args.chunk.max(1));
+            for (i, chunk) in prompt.chunks(args.chunk.max(1)).enumerate() {
                 if all {
                     // Every prompt position, for a teacher-forced logits dump.
                     let rows = model.forward_hidden_all(st, chunk)?;
@@ -189,8 +190,12 @@ fn run_model(args: &Cli, mut model: NemoModel, tok: Option<tokenizer::Tokenizer>
                         dump_logits(&model.logits(row)?);
                     }
                     logits = model.logits(&rows[rows.len() - cfg.dim..])?;
-                } else {
+                } else if i + 1 == chunks {
+                    // Only the last chunk's logits are read or dumped; the head
+                    // over the earlier chunks was a full weight pass per chunk.
                     logits = model.forward(st, chunk)?;
+                } else {
+                    model.forward_hidden(st, chunk)?;
                 }
             }
         }
