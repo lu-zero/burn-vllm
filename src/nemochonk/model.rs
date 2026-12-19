@@ -295,6 +295,9 @@ impl NemoModel {
         );
 
         if tokens.len() > 1 && !dump_enabled() {
+            if let Some(width) = layer_major_width() {
+                return self.run_layer_major(st, tokens, &mut all_hidden, width);
+            }
             let mut last = vec![0.0f32; cfg.dim];
             for group in tokens.chunks(GROUP_TOKENS) {
                 last = self.run_group(st, group, &mut all_hidden)?;
@@ -415,6 +418,102 @@ impl NemoModel {
         }
         st.pos = base + tokens.len();
         st.wide = wides.pop().expect("a group has at least one token");
+        Ok(last)
+    }
+
+    /// Runs `tokens` layer-major: every token goes through slot `l` before
+    /// slot `l + 1`, so a layer's weights are swept over the whole prompt once
+    /// instead of once per 16-token group.
+    ///
+    /// The mixer still walks 16-token groups in token order (its GDP scan and
+    /// KV writes are sequential state), while the FFN half - where the routed
+    /// experts dominate the weight traffic - runs `width` tokens per call.
+    /// Per-token arithmetic is the group path's: the same batch functions on
+    /// the same per-token inputs.
+    fn run_layer_major(
+        &self,
+        st: &mut NemoState,
+        tokens: &[u32],
+        all_hidden: &mut Option<&mut Vec<f32>>,
+        width: usize,
+    ) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let n = tokens.len();
+        let base = st.pos;
+        let mut wides: Vec<WideResidual> = Vec::with_capacity(n);
+        crate::core::stage("glue.init", || -> Result<()> {
+            for (i, &tok) in tokens.iter().enumerate() {
+                ensure!(
+                    (tok as usize) < cfg.vocab,
+                    "nemochonk: token {tok} is outside the vocabulary of {}",
+                    cfg.vocab
+                );
+                ensure!(
+                    base + i < cfg.max_pos,
+                    "nemochonk: position {} is beyond max_position_embeddings {}",
+                    base + i,
+                    cfg.max_pos
+                );
+                let emb = &self.embed[tok as usize * cfg.dim..(tok as usize + 1) * cfg.dim];
+                let mut wide = WideResidual::new(cfg)?;
+                init_streams(&mut wide, emb)?;
+                wide.readout_logit.clone_from(&self.wide_readout);
+                wides.push(wide);
+            }
+            Ok(())
+        })?;
+
+        for (slot, block) in self.blocks.iter().enumerate() {
+            let NemoState { blocks, pos, .. } = st;
+            let bs = &mut blocks[slot];
+            // Mixer: 16-token groups in token order; the batch state is a scan.
+            let mut g0 = 0;
+            while g0 < n {
+                let len = (n - g0).min(GROUP_TOKENS);
+                *pos = base + g0;
+                let group = &mut wides[g0..g0 + len];
+                match (&block.mixer, len) {
+                    (Some(Mixer::Gdp(w)), 4) => run_gdp_group::<4>(cfg, block, w, bs, group)?,
+                    (Some(Mixer::Gdp(w)), 8) => run_gdp_group::<8>(cfg, block, w, bs, group)?,
+                    (Some(Mixer::Gdp(w)), 16) => run_gdp_group::<16>(cfg, block, w, bs, group)?,
+                    (Some(Mixer::Attn { w, indexer }), 4) => {
+                        run_attn_group::<4>(cfg, block, w, indexer.as_ref(), bs, group, base + g0)?
+                    }
+                    (Some(Mixer::Attn { w, indexer }), 8) => {
+                        run_attn_group::<8>(cfg, block, w, indexer.as_ref(), bs, group, base + g0)?
+                    }
+                    (Some(Mixer::Attn { w, indexer }), 16) => {
+                        run_attn_group::<16>(cfg, block, w, indexer.as_ref(), bs, group, base + g0)?
+                    }
+                    _ => {
+                        for (i, wide) in group.iter_mut().enumerate() {
+                            run_mixer(cfg, block, bs, wide, base + g0 + i, slot)?;
+                        }
+                    }
+                }
+                g0 += len;
+            }
+            *pos = base + n;
+
+            // FFN: the whole prompt (in `width` blocks) before the next layer.
+            let mut g0 = 0;
+            while g0 < n {
+                let len = (n - g0).min(width);
+                let group = &mut wides[g0..g0 + len];
+                run_ffn_pass(cfg, block, bs, group, slot)?;
+                g0 += len;
+            }
+        }
+
+        st.pos = base + n;
+        let mut last = vec![0.0f32; cfg.dim];
+        for wide in &wides {
+            last = wide.readout()?;
+            if let Some(all) = all_hidden.as_deref_mut() {
+                all.extend_from_slice(&last);
+            }
+        }
+        st.wide = wides.pop().expect("a prompt has at least one token");
         Ok(last)
     }
 
@@ -850,6 +949,42 @@ fn run_ffn_group<const T: usize>(
         }
         None => Ok(()),
     }
+}
+
+/// FFN half of the layer-major pass over one token block; blocks without a
+/// monomorphized width fall back to the per-token path.
+fn run_ffn_pass(
+    cfg: &NemoConfig,
+    block: &Block,
+    bs: &mut super::state::BlockState,
+    wides: &mut [WideResidual],
+    slot: usize,
+) -> Result<()> {
+    match wides.len() {
+        4 => run_ffn_group::<4>(cfg, block, wides),
+        8 => run_ffn_group::<8>(cfg, block, wides),
+        16 => run_ffn_group::<16>(cfg, block, wides),
+        32 => run_ffn_group::<32>(cfg, block, wides),
+        64 => run_ffn_group::<64>(cfg, block, wides),
+        _ => {
+            for wide in wides.iter_mut() {
+                run_ffn(cfg, block, bs, wide, slot)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Layer-major FFN width from `NEMO_LAYER_MAJOR` (tokens per FFN call).
+/// Unset or 0 keeps the group-major order.
+fn layer_major_width() -> Option<usize> {
+    static WIDTH: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        std::env::var("NEMO_LAYER_MAJOR")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    })
 }
 
 /// Restarts the wide-residual streams from one token embedding (Q10): every
