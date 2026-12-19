@@ -940,6 +940,12 @@ mod neon {
                 }
                 let d: [f32; 8] = std::array::from_fn(|r| f16_at(w, r * rb + bi * Q6_K_SIZE + 208));
                 for tt in 0..n / 8 {
+                    // Column addresses of this (bi, tt) step, resolved once
+                    // instead of a multiply per 8-byte load.
+                    let qp: [*const i8; 8] =
+                        std::array::from_fn(|t| q[(tt * 8 + t) * nb + bi].qs.as_ptr());
+                    let scp: [*const u8; 8] =
+                        std::array::from_fn(|r| w.as_ptr().add(r * rb + bi * Q6_K_SIZE + 192));
                     let qd: [f32; 8] = std::array::from_fn(|t| q[(tt * 8 + t) * nb + bi].d);
                     let mut acc = [vdupq_n_s32(0); 16];
                     for grp in 0..16 {
@@ -948,8 +954,8 @@ mod neon {
                             let k0 = grp * 16 + half * 8;
                             let ap: [int8x16_t; 4] = std::array::from_fn(|tp| {
                                 vcombine_s8(
-                                    vld1_s8(q[(tt * 8 + 2 * tp) * nb + bi].qs.as_ptr().add(k0)),
-                                    vld1_s8(q[(tt * 8 + 2 * tp + 1) * nb + bi].qs.as_ptr().add(k0)),
+                                    vld1_s8(qp[2 * tp].add(k0)),
+                                    vld1_s8(qp[2 * tp + 1].add(k0)),
                                 )
                             });
                             let bp: [int8x16_t; 4] = std::array::from_fn(|rp| {
@@ -976,11 +982,8 @@ mod neon {
                             tile[15] = smmla(tile[15], ap[3], bp[3]);
                         }
                         let scv: [int32x4_t; 4] = std::array::from_fn(|rp| {
-                            let s0 = *w.get_unchecked((2 * rp) * rb + bi * Q6_K_SIZE + 192 + grp)
-                                as i8 as i32;
-                            let s1 = *w
-                                .get_unchecked((2 * rp + 1) * rb + bi * Q6_K_SIZE + 192 + grp)
-                                as i8 as i32;
+                            let s0 = *scp[2 * rp].add(grp) as i8 as i32;
+                            let s1 = *scp[2 * rp + 1].add(grp) as i8 as i32;
                             vld1q_s32([s0, s1, s0, s1].as_ptr())
                         });
                         acc[0] = vmlaq_s32(acc[0], tile[0], scv[0]);
@@ -1263,6 +1266,11 @@ mod neon {
                 let dmin: [f32; 8] =
                     std::array::from_fn(|r| f16_at(w, r * rb + bi * Q5_K_SIZE + 2));
                 for tt in 0..n / 8 {
+                    // The 8 token blocks and the row scale bytes of this
+                    // (bi, tt) step are column addresses: resolve them once
+                    // instead of a multiply per 8-byte load.
+                    let qp: [*const i8; 8] =
+                        std::array::from_fn(|t| q[(tt * 8 + t) * nb + bi].qs.as_ptr());
                     let qd: [f32; 8] = std::array::from_fn(|t| q[(tt * 8 + t) * nb + bi].d);
                     let mut acc = [vdupq_n_s32(0); 16];
                     for sg in 0..8 {
@@ -1271,8 +1279,8 @@ mod neon {
                             let k0 = sg * 32 + chunk * 8;
                             let ap: [int8x16_t; 4] = std::array::from_fn(|tp| {
                                 vcombine_s8(
-                                    vld1_s8(q[(tt * 8 + 2 * tp) * nb + bi].qs.as_ptr().add(k0)),
-                                    vld1_s8(q[(tt * 8 + 2 * tp + 1) * nb + bi].qs.as_ptr().add(k0)),
+                                    vld1_s8(qp[2 * tp].add(k0)),
+                                    vld1_s8(qp[2 * tp + 1].add(k0)),
                                 )
                             });
                             let bp: [int8x16_t; 4] = std::array::from_fn(|rp| {
