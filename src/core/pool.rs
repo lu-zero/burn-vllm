@@ -202,6 +202,7 @@ impl Pool {
         }
         // Every participant has stopped touching `job`, so it may be dropped.
         hint::black_box(job);
+        super::pmu::charge_dispatch();
         let worker_panic = inner.panic.lock().unwrap().take();
         if let Some(p) = worker_panic {
             panic::resume_unwind(p);
@@ -213,6 +214,7 @@ impl Pool {
 }
 
 fn worker(inner: Arc<Inner>, p: usize) {
+    let pmu = super::pmu::register();
     let mut seen = 0u64;
     loop {
         // Wait for the next generation, spinning for a bounded time first.
@@ -238,6 +240,9 @@ fn worker(inner: Arc<Inner>, p: usize) {
             && let Ok(mut slot) = inner.panic.lock()
         {
             slot.get_or_insert(payload);
+        }
+        if let Some(slot) = &pmu {
+            super::pmu::read_slot(slot);
         }
         drop(guard);
     }

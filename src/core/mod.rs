@@ -7,6 +7,7 @@
 //! Rayon), so one call site serves both A/B sides.
 
 pub mod arena;
+pub mod pmu;
 pub mod pool;
 pub mod stats;
 pub mod work;

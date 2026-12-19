@@ -69,24 +69,27 @@ const MAX_EVENTS: usize = 4_000_000;
 
 /// Times one stage and attributes it to `name` when `CORE_STATS` is set.
 pub fn stage<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
-    if !stage_timing() {
+    if !stage_timing() && !super::pmu::enabled() {
         return f();
     }
-    let start = now_ns();
+    let _pmu = super::pmu::scope(name);
+    let start = stage_timing().then(now_ns);
     let out = f();
-    let end = now_ns();
-    STAGES.with(|s| {
-        let mut map = s.borrow_mut();
-        let entry = map.entry(name).or_insert((0, 0));
-        entry.0 += end - start;
-        entry.1 += 1;
-    });
-    EVENTS.with(|e| {
-        let mut events = e.borrow_mut();
-        if events.len() < MAX_EVENTS {
-            events.push(StageEvent { name, start, end });
-        }
-    });
+    if let Some(start) = start {
+        let end = now_ns();
+        STAGES.with(|s| {
+            let mut map = s.borrow_mut();
+            let entry = map.entry(name).or_insert((0, 0));
+            entry.0 += end - start;
+            entry.1 += 1;
+        });
+        EVENTS.with(|e| {
+            let mut events = e.borrow_mut();
+            if events.len() < MAX_EVENTS {
+                events.push(StageEvent { name, start, end });
+            }
+        });
+    }
     out
 }
 
@@ -323,7 +326,7 @@ pub fn classify_slices(
 /// Prints the collected stage and sampling data for one run and resets the
 /// stage events. `sampling` is the guard the run started with, if any.
 pub fn report(window: Duration, sampling: Option<Sampling>) {
-    if !stage_timing() && !sampling_enabled() {
+    if !stage_timing() && !sampling_enabled() && !super::pmu::enabled() {
         return;
     }
     let sampled = sampling.and_then(|s| {
@@ -355,6 +358,7 @@ pub fn report(window: Duration, sampling: Option<Sampling>) {
     }
 
     let Some(sampled) = sampled else {
+        super::pmu::report();
         return;
     };
     let Sampled {
@@ -489,6 +493,7 @@ pub fn report(window: Duration, sampling: Option<Sampling>) {
     if let Some(numa) = numa {
         eprintln!("  numa_maps: {numa}");
     }
+    super::pmu::report();
 }
 
 /// Mean number of distinct running threads per 1 ms slice.
