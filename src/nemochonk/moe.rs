@@ -269,6 +269,56 @@ fn check_moe(cfg: &NemoConfig, w: &MoeW) -> Result<()> {
     Ok(())
 }
 
+/// [`crate::cpu_moe::QuantX::from_f32`] across the pool. Every 32-value block
+/// is quantized independently (its own max, scale, codes and sum), so chunks
+/// fill disjoint output ranges with arithmetic identical to the serial path.
+fn quantize_par(x: &[f32]) -> crate::cpu_moe::QuantX {
+    /// 32-value blocks per parallel unit.
+    const BLOCKS: usize = 32;
+    debug_assert_eq!(x.len() % 32, 0);
+    let nb = x.len() / 32;
+    let mut q = crate::cpu_moe::QuantX {
+        qs: vec![0; x.len()],
+        qs_q8: vec![0; x.len()],
+        d: vec![0.0; nb],
+        bsum: vec![0.0; nb],
+    };
+    // Disjoint mutable slices of the four outputs, one tuple per chunk: the
+    // tuples are the dispatch's rows, so no raw pointers are needed.
+    let crate::cpu_moe::QuantX { qs, qs_q8, d, bsum } = &mut q;
+    let (mut qs, mut q8, mut d, mut bs) = (
+        qs.as_mut_slice(),
+        qs_q8.as_mut_slice(),
+        d.as_mut_slice(),
+        bsum.as_mut_slice(),
+    );
+    let mut chunks = Vec::with_capacity(nb.div_ceil(BLOCKS));
+    while !qs.is_empty() {
+        let blocks = (qs.len() / 32).min(BLOCKS);
+        let (a, qs_rest) = qs.split_at_mut(blocks * 32);
+        let (b, q8_rest) = q8.split_at_mut(blocks * 32);
+        let (c, d_rest) = d.split_at_mut(blocks);
+        let (e, bs_rest) = bs.split_at_mut(blocks);
+        chunks.push((a, b, c, e));
+        qs = qs_rest;
+        q8 = q8_rest;
+        d = d_rest;
+        bs = bs_rest;
+    }
+    crate::core::for_each_chunk_mut(&mut chunks[..], 1, |ci, chunk| {
+        let (qsc, q8c, dc, bsc) = &mut chunk[0];
+        let xc = &x[ci * BLOCKS * 32..][..qsc.len()];
+        crate::vec::backend().quantize_into(xc, qsc, dc, bsc);
+        for (bi, x32) in xc.chunks_exact(32).enumerate() {
+            let inv = if dc[bi] > 0.0 { 1.0 / dc[bi] } else { 0.0 };
+            for (o, &v) in q8c[bi * 32..(bi + 1) * 32].iter_mut().zip(x32) {
+                *o = (v * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+            }
+        }
+    });
+    q
+}
+
 /// `T` tokens through one MoE block: the router, the selected experts and every
 /// shared projection run as one flat task space per stage, and each token keeps
 /// its own accumulator order.
@@ -351,8 +401,7 @@ pub fn forward_split_batch<const T: usize>(
         });
     });
     let down_off = offsets(selected.iter().map(|s| s.len() * latent));
-    let qx_down =
-        q8.then(|| crate::core::stage("moe.quant", || crate::cpu_moe::QuantX::from_f32(&hiddens)));
+    let qx_down = q8.then(|| crate::core::stage("moe.quant", || quantize_par(&hiddens)));
     let mut outs = vec![0.0f32; down_off[T]];
     crate::core::stage("moe.expert_down", || {
         crate::core::for_each_chunk_mut(&mut outs, 4, |g, out| {
@@ -1360,5 +1409,21 @@ mod tests {
         let mut bad = random_moe(&cfg, 1);
         bad.router_biases.pop();
         assert!(bad.route(&cfg, &x).is_err());
+    }
+
+    #[test]
+    fn parallel_quantize_matches_serial() {
+        // Chunk-boundary sizes: empty, exact, and a short tail.
+        for len in [0usize, 1024, 1056, 40 * 1024] {
+            let x: Vec<f32> = (0..len)
+                .map(|i| ((i.wrapping_mul(2_654_435_761) % 2001) as f32 / 1000.0) - 1.0)
+                .collect();
+            let serial = crate::cpu_moe::QuantX::from_f32(&x);
+            let par = quantize_par(&x);
+            assert_eq!(serial.qs, par.qs, "len {len}");
+            assert_eq!(serial.qs_q8, par.qs_q8, "len {len}");
+            assert_eq!(serial.d, par.d, "len {len}");
+            assert_eq!(serial.bsum, par.bsum, "len {len}");
+        }
     }
 }
