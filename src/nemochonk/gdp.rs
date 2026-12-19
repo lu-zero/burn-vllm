@@ -1062,6 +1062,12 @@ pub(crate) fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R 
     })
 }
 
+/// Token block of the packed tile: a thread's 8-row weight tile (16.9 KB at
+/// K=3072) plus this much Q8_K activation (418 KB) stays well inside the 2 MB
+/// L2, so the activation block is never evicted mid-sweep. At T <= 128 this is
+/// the old single-block walk.
+const TILE_TOKENS: usize = 128;
+
 /// Runs the 8x8 SMMLA tile over packed Q6_K rows when the stage applies,
 /// filling `out` `[rows][T]` row-major. Returns whether it ran.
 fn tile_into<const T: usize>(p: &PackedW, q: &[crate::q8k::Q8K], out: &mut [[f32; T]]) -> bool {
@@ -1073,15 +1079,22 @@ fn tile_into<const T: usize>(p: &PackedW, q: &[crate::q8k::Q8K], out: &mut [[f32
         crate::quant::GgmlType::Q5K => crate::q8k::dot_q5_k_q8_k_tile8,
         _ => return false,
     };
+    let nb = q.len() / T;
     crate::core::stage("gdp.tile", || {
-        crate::core::for_each_chunk_mut(&mut out[..], 8, |g, o8| {
-            with_scratch(8 * T, |tile_buf| {
-                tile(p.rows_from(g * 8), q, T, tile_buf).expect("checked tile shapes");
-                for (r, row) in o8.iter_mut().enumerate() {
-                    row.copy_from_slice(&tile_buf[r * T..(r + 1) * T]);
-                }
+        // Token block outer: each block's activation slice is read once per
+        // row sweep instead of the whole [T, K] batch being re-read.
+        for t0 in (0..T).step_by(TILE_TOKENS) {
+            let n = (T - t0).min(TILE_TOKENS);
+            let qt = &q[t0 * nb..(t0 + n) * nb];
+            crate::core::for_each_chunk_mut(&mut out[..], 8, |g, o8| {
+                with_scratch(8 * n, |tile_buf| {
+                    tile(p.rows_from(g * 8), qt, n, tile_buf).expect("checked tile shapes");
+                    for (r, row) in o8.iter_mut().enumerate() {
+                        row[t0..t0 + n].copy_from_slice(&tile_buf[r * n..(r + 1) * n]);
+                    }
+                });
             });
-        });
+        }
     });
     true
 }
