@@ -357,6 +357,47 @@ fn decode_group(off: &[usize], width: usize, idx: usize) -> (usize, usize, usize
     (t, local / width, local % width)
 }
 
+/// Chunk ranges of a routed stage's expert-major order, one per participant,
+/// split by routed-token cost instead of chunk count: an expert's cost is its
+/// token count times its weight bytes (equal across experts), so ranges are
+/// equal in work and each stays contiguous in memory.
+fn cost_ranges(selected: &[Vec<(usize, f32)>], width: usize) -> Vec<(u32, u32)> {
+    let n_experts = selected
+        .iter()
+        .flatten()
+        .map(|&(e, _)| e)
+        .max()
+        .map_or(0, |e| e + 1);
+    let mut tokens = vec![0u64; n_experts];
+    for sel in selected {
+        for &(e, _) in sel {
+            tokens[e] += 1;
+        }
+    }
+    let entries: u64 = tokens.iter().map(|&c| c * (width as u64 / 4)).sum();
+    let chunks = entries.div_ceil(4);
+    let parts = crate::core::width().max(1);
+    let target = entries as f64 / parts as f64;
+    let mut bounds: Vec<u32> = Vec::with_capacity(parts);
+    let mut acc = 0u64;
+    let mut next = target;
+    for &c in &tokens {
+        acc += c * (width as u64 / 4);
+        if acc as f64 >= next && bounds.len() + 1 < parts {
+            bounds.push((acc as usize).div_ceil(4) as u32);
+            next += target;
+        }
+    }
+    let mut ranges = Vec::with_capacity(bounds.len() + 1);
+    let mut prev = 0u32;
+    for b in bounds {
+        ranges.push((prev, b.max(prev)));
+        prev = b;
+    }
+    ranges.push((prev, chunks as u32));
+    ranges
+}
+
 /// Output base shared by a permuted dispatch: `order` is a bijection over
 /// disjoint row groups, so each participant owns the range it writes.
 struct OutRows {
@@ -448,8 +489,10 @@ pub fn forward_split_batch<const T: usize>(
         ptr: hiddens.as_mut_ptr(),
     };
     let (wb_up, sb_up) = (latent / 2, latent / 32);
-    crate::core::stage("moe.expert_up", || {
-        crate::core::for_each_chunk_mut(&mut order, 4, |_, chunk| {
+    let mut ranges = cost_ranges(&selected, hidden);
+    let order_ref = &order[..];
+    let process = |chunk: &[u32]| {
+        {
             let mut i = 0;
             while i < chunk.len() {
                 let (t0, k0, r0) = decode_group(&up_off, hidden, chunk[i] as usize);
@@ -507,6 +550,13 @@ pub fn forward_split_batch<const T: usize>(
                 }
                 i = j;
             }
+        }
+    };
+    crate::core::stage("moe.expert_up", || {
+        crate::core::for_each_row_mut(&mut ranges, |_, r| {
+            for c in r.0..r.1 {
+                process(&order_ref[c as usize * 4..][..4]);
+            }
         });
     });
     let down_off = offsets(selected.iter().map(|s| s.len() * latent));
@@ -517,8 +567,10 @@ pub fn forward_split_batch<const T: usize>(
         ptr: outs.as_mut_ptr(),
     };
     let (wb_down, sb_down) = (hidden / 2, hidden / 32);
-    crate::core::stage("moe.expert_down", || {
-        crate::core::for_each_chunk_mut(&mut order, 4, |_, chunk| {
+    let mut ranges = cost_ranges(&selected, latent);
+    let order_ref = &order[..];
+    let process = |chunk: &[u32]| {
+        {
             let mut i = 0;
             while i < chunk.len() {
                 let (t0, k0, r0) = decode_group(&down_off, latent, chunk[i] as usize);
@@ -573,6 +625,13 @@ pub fn forward_split_batch<const T: usize>(
                     }
                 }
                 i = j;
+            }
+        }
+    };
+    crate::core::stage("moe.expert_down", || {
+        crate::core::for_each_row_mut(&mut ranges, |_, r| {
+            for c in r.0..r.1 {
+                process(&order_ref[c as usize * 4..][..4]);
             }
         });
     });
